@@ -1,0 +1,1814 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { readJsonSafe, writeAtomic } from "../persist/atomic.ts";
+import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import type { Engine } from "../server/engine.ts";
+import type { Collector } from "../data/collector.ts";
+import { askLadder, assessEdge, fillCost, type Side } from "../kalshi/liquidity.ts";
+import { allocate, buildBuy, evaluateCandidate, DEFAULT_TRADE_CONFIG, RISK_PRESETS, SUPER_CONF, type BuyPlan, type Candidate, type Risk, type RiskPreset, type TradeConfig } from "./strategy.ts";
+import { TradeClient, TradeError, type AccountSnapshot } from "./tradeClient.ts";
+import { orderFee } from "../kalshi/fees.ts";
+import { settlementPrice, tradeProfit } from "../ledger/profit.ts";
+import { SniperJournal, type SniperCheck } from "./sniperjournal.ts";
+import { TakeProfit, PAPER_TP, SPICY_TP, MARKET_TP } from "./takeprofit.ts";
+import { MP, QuoteHistory, chartMove, trendSignal, mayRebuy } from "./marketplayer.ts";
+import { AM, Council } from "./amalgamation.ts";
+import { WarnGate, LATE_SECS, HIGH_PRICE, judge } from "./warngate.ts";
+import { signAt, minuteMove, SHARP_SD, BROAD_MIN } from "../analysis/snapshots.ts";
+import { windowGate } from "../windowclock.ts";
+import { feePerContract, type EntryNote, type Learner, type PatternNote, type WindowInfo } from "../learning/learner.ts";
+import type { LocalResolution } from "../learning/localResolve.ts";
+
+export type TradeMode = "off" | "paper" | "live";
+
+export interface LogEntry {
+  at: number;
+  mode: "paper" | "live";
+  asset: string;
+  ticker: string;
+  side: Side;
+  tier: "confident" | "super" | "no-edge";
+  requested: number;
+  limitPrice: number;
+  filled: number;
+  avgPrice: number | null;
+  feeUsd: number | null;
+  orderId: string | null;
+  status: "filled" | "partial" | "nofill" | "error" | "blocked";
+  note: string;
+  /** Set on a protected buy (the "Both" algorithm): sold if the bid falls to this before the window is about to settle. */
+  stop?: { stopBid: number; closeMs: number; thesis?: { strike: number }; tp?: boolean; noStop?: boolean; exitSecs?: number };
+}
+
+/** A sale that closes a trade early (a stop-loss), paper or real (the order log is the record: there is no settlement for it). */
+export interface SellEntry {
+  kind: "sell";
+  at: number;
+  mode: "paper" | "live";
+  asset: string;
+  ticker: string;
+  side: Side;
+  contracts: number;
+  /** Bid it sold at. */
+  price: number;
+  buyAt: number;
+  feeUsd: number;
+  reason: string;
+  pnlUsd: number;
+}
+
+export interface AssetView {
+  engine: Engine;
+  collector: Collector;
+}
+
+/** What the model knew when it decided, kept so a loss can be explained afterwards. */
+export interface TradeCtx {
+  closeMs: number;
+  winRaw: number;
+  winCal: number;
+  secs: number;
+  favSigma: number | null;
+  agree: number;
+  price0: number;
+  sd: number;
+  strikeGap: number | null;
+  /** Written at decision time so the trade can be explained and reviewed later. */
+  patterns: PatternNote[];
+  why: string[];
+  context: string[];
+}
+
+export interface TraderDeps {
+  learner?: Learner;
+  /** Open/close time and target of a window, if known. */
+  windowInfo?: (ticker: string) => WindowInfo | undefined;
+  /** Ask for a window's details to be looked up (account positions we did not open ourselves). */
+  ensureWindow?: (ticker: string) => void;
+  /** Kalshi's official result for a closed window if already known (looked up in the background when not). */
+  officialResult?: (ticker: string) => "yes" | "no" | null;
+  /** Settle a closed window from our own price feed. */
+  localResolve?: (w: WindowInfo) => LocalResolution | null;
+  /** Paper results so far (from the ledger): profit already made and money still riding on undecided windows. */
+  /** Contracts assumed when judging prices (as the engine does). */
+  tradeSize?: number;
+  /** true while Machine Learning mode is on: paper only, the goal is lessons, not profit. */
+  learning?: () => boolean;
+  /** Paper trades before this time were set aside by a reset. */
+  paperSince?: () => number;
+  /** What a paper account starts with: $1,000, or your connected account's balance when you chose that. */
+  paperStartUsd?: () => number;
+  paperAccount?: () => { realizedUsd: number; atWorkUsd: number; open: number; pending: number };
+  getAsset: (symbol: string) => AssetView | undefined;
+  listAssets: () => string[];
+  env: string;
+  logPath: string;
+  /** Where risk level and the other options are kept so they survive a restart. Trading mode is deliberately never saved: it always starts OFF. */
+  settingsPath?: string;
+  /** The "Both" algorithm: every paper buy is protected by a stop-loss (sold if the contract's bid collapses), otherwise held to settlement like PUT THE HOUSE DOWN. */
+  /** Trade a market only while it is the current 15-minute window's market (shared clock), and count time from the wall clock. On in the server. */
+  windowClock?: boolean;
+  /** The Paper trader's take-profit for buys in the first 5 minutes of a window, learned from how each would have done at other targets. On in the server for the main trader. */
+  takeProfit?: boolean;
+  takeProfitPath?: string | null;
+  /** Do not trade into a sudden move until the projection has caught up with it (fresh projection, price settled). On in the server. */
+  dipGuard?: boolean;
+  /** The "Sniper" algorithm: only the last 5 minutes, only contracts priced 88-99¢, only when the projected graph is aligned with the prediction. Paper, or real money when you start it that way (buy-only, same rules).
+   *  "spicy" is Spicy Sniper: Sniper's brain, but 95% sure is enough for it and it bets 2.5x as much (SPICY_CONF, spicyLimits).
+   *  "market" is Market Player: no prediction; it buys the market's trend and sells at a profit, a stop, or a minute before the close (marketplayer.ts). */
+  sniper?: "sniper" | "sniper2" | "spicy" | "market" | "amalgam";
+  /** Amalgamation ("amalgam"): the other traders it asks for their opinion before a buy, and where it keeps what it has learned about them. */
+  advisers?: () => { key: string; name: string; trader: Trader }[];
+  councilPath?: string | null;
+  /** Where the Sniper journal (each Sniper trade, why, what happened, what to think next time) is kept. */
+  sniperJournalPath?: string;
+  /** Where this trader's warning-sign gate keeps its record (see warngate.ts). */
+  warnGatePath?: string;
+  now?: () => number;
+}
+
+export interface AccountView {
+  source: "live" | "paper";
+  balanceUsd: number | null;
+  cashUsd: number;
+  equityUsd: number;
+  deployedUsd: number;
+  positions: number;
+  resting: number;
+  ageMs: number;
+  /** Profit/loss already banked (paper: settled paper trades). */
+  realizedUsd?: number | null;
+  /** What the paper account started with. */
+  startUsd?: number;
+  /** true = the total uses Kalshi's own value of the positions; false = positions counted at what they cost. */
+  marked?: boolean;
+}
+
+export interface PlanRow {
+  asset: string;
+  ticker: string;
+  /** will-buy: queued to be ordered; ordering: being sent now; at-target / blocked / no-call / waiting: nothing to buy, with the reason. */
+  state: "will-buy" | "ordering" | "cooling" | "at-target" | "blocked" | "no-call" | "waiting";
+  side?: Side;
+  contracts?: number;
+  limitPrice?: number;
+  expectedAvg?: number;
+  costUsd?: number;
+  tier?: "confident" | "super" | "no-edge";
+  winProb?: number;
+  secondsToClose?: number;
+  reason: string;
+}
+
+export const PAPER_EQUITY_USD = 1000;
+
+/** Spicy Sniper trusts itself to be right 95% of the time: where Sniper's brain asks the model for more (up to 99.5%), 95% is enough for it. */
+export const SPICY_CONF = 0.95;
+/** Spicy Sniper's limits at a risk level: 2.5x Sniper's stake in one market (at most half its account), and 25 points more of its account at work at once (at most 95%). */
+export function spicyLimits(rp: RiskPreset) {
+  const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
+  return { perMarket: r4(Math.min(0.5, Math.min(0.2, rp.perMarket * 1.5) * 2.5)), deployed: r4(Math.min(0.95, rp.deployed + 0.25)) };
+}
+
+/** What a Sniper buy carries to its execution and its journal. */
+export interface SniperMeta {
+  stopBid: number;
+  strike: number;
+  checks: SniperCheck[];
+  why: string;
+  favSigma: number | null;
+  pSide: number;
+  tightest: number | null;
+  /** Also sell if the price crosses the line (Sniper); Sniper 2 uses its price stop only. */
+  thesis?: boolean;
+  /** Market Player: how it will sell (in words, for its journal) and the trend it bought. */
+  exitPlan?: string;
+  trend?: { move60: number; move15: number; rise: number; riseSecs: number; spread: number };
+}
+
+/** Where the stop-loss sits for a buy at this price: 35% of the price below it, but never closer than 6¢ or further than 30¢ (a one-cent wobble must not stop it out, and a stop 60¢ away protects nothing). */
+/** A buy protected by a stop-loss, paper or real. A real one is sold (immediate-or-cancel) when the stop is hit; only the contracts this bot bought. */
+export interface Guard {
+  mode: "paper" | "live";
+  ticker: string;
+  asset: string;
+  side: Side;
+  contracts: number;
+  entry: number;
+  stopBid: number;
+  closeMs: number;
+  buyAt: number;
+  thesis?: { strike: number };
+  /** The waiting stage: when the stop was hit (the confirm time counts from here). */
+  belowSince?: number;
+  /** The chart check: since when it has been holding off the sale (the chart turning back), the bid it would have sold at then, and the latest read. */
+  heldSince?: number;
+  holdBid?: number;
+  chart?: ChartRead;
+  /** Also sell at the take-profit target (learned; Paper trader, first-5-minute buys). */
+  tp?: boolean;
+  /** Only a take-profit, no stop-loss (the stop-loss option is off). */
+  noStop?: boolean;
+  /** Market Player: whatever is left is sold at the bid this many seconds before the close (it never rides into the settlement on purpose). */
+  exitSecs?: number;
+  /** Real sales: an order is in flight / when to try again after an error / what has been sold so far. */
+  selling?: boolean;
+  retryAt?: number;
+  sellFilled?: number;
+  sellProceeds?: number;
+}
+
+/**
+ * The chart check while a hit stop waits to sell. The chart's move over the last 5 seconds toward the position's side, in the coin's own one-minute
+ * moves (the unit of the chart snapshots): +0.15 or more is a clear turn back (in the real stop-outs studied, 9 of 12 stopped during a turn that
+ * strong would have won if held; a smaller turn was no better than average), -0.03 or less means it is still moving against the position.
+ */
+export const CHART_BACK = 0.15;
+export const CHART_AGAINST = -0.03;
+/** The longest the chart check holds off one stop, and how far under the stop the bid may go before it sells anyway. */
+export const CHART_HOLD_MAX_SEC = 30;
+export const CHART_FLOOR = 0.1;
+/**
+ * The trend stop (the `stopTrend` setting): instead of the contract's price it watches the coin's chart. It sells when the coin has moved the set number
+ * of its one-minute moves against the position over the last 60 s and at least this much the same way in the last 15 s (the move is still going).
+ */
+export const TREND_STOP_SECS = 60;
+export const TREND_STOP_STILL_SECS = 15;
+export const TREND_STOP_STILL = 0.3;
+export const TREND_STOP_MIN = 0.3;
+export const TREND_STOP_MAX = 10;
+export interface TrendRead {
+  /** The coin's move toward the position's side (negative = against it) over the last 60 s and the last 15 s, in its one-minute moves. */
+  move60: number;
+  move15: number;
+  against: boolean;
+}
+export interface ChartRead {
+  move: number;
+  verdict: "back" | "against" | "flat";
+}
+
+export function stopFor(entry: number): number {
+  const w = Math.min(0.3, Math.max(0.06, 0.35 * entry));
+  return Math.max(0.01, Math.round((entry - w) * 100) / 100);
+}
+const ACCOUNT_MAX_AGE_MS = 20_000;
+const ACCOUNT_REFRESH_MS = 5_000;
+const ACCOUNT_IDLE_REFRESH_MS = 15_000;
+const dayKey = (t: number) => new Date(t).toDateString();
+
+/**
+ * Buy-only auto trader. Mode starts OFF on every launch. Stake sizes come from the account itself (fractional Kelly,
+ * capped per market and in total), and it reads your positions and resting orders so it never fights them.
+ * "paper" simulates fills against the real order book with a virtual $1,000; "live" sends immediate-or-cancel buys.
+ */
+export class Trader {
+  mode: TradeMode = "off";
+  /** Your saved options. The settings actually used are `cfg`, which Machine Learning mode / profit focus adjust (see below). */
+  private base: TradeConfig = { ...DEFAULT_TRADE_CONFIG, assets: [] };
+
+  /**
+   * The settings in force. Normally the focus is steady profit: a buy needs positive expected profit after Kalshi's fee, however small, with
+   * fractional-Kelly stakes (no chasing big or quick wins). In Machine Learning mode the focus is learning: small paper stakes that also buy leans
+   * with no expected profit, so more outcomes (and lessons) are produced.
+   */
+  get cfg(): TradeConfig {
+    if (this.deps.learning?.()) return { ...this.base, requireEdge: false, risk: "cautious" };
+    // untick "only buy with expected profit" to test committing to the prediction without an edge: paper only, real money always requires one
+    return { ...this.base, requireEdge: this.mode === "live" ? true : this.base.requireEdge };
+  }
+
+  set cfg(v: TradeConfig) {
+    this.base = v;
+  }
+
+  /** Your saved options, without the mode's adjustments. */
+  get savedCfg(): TradeConfig {
+    return this.base;
+  }
+  client: TradeClient | null = null;
+  snapshot: AccountSnapshot | null = null;
+  accountError: string | null = null;
+  log: LogEntry[] = [];
+  lastDecision: Record<string, string> = {};
+  plan: PlanRow[] = [];
+  private ledger = new Map<string, { side: Side; contracts: number; spentUsd: number }>(); // `${mode}:${ticker}`
+  private cooldown = new Map<string, number>();
+  /** Each coin's one-minute move (the chart check's unit), refreshed every minute. */
+  private units = new Map<string, { at: number; unit: number | null }>();
+  /** Market Player: every market's prices over the last minutes (what "the contract has been rising" is measured from). */
+  private hist = new QuoteHistory();
+  sells: SellEntry[] = [];
+  /** Protected buys waiting for their stop or their settlement (stop-loss algorithm). */
+  guards = new Map<string, Guard>();
+  /** Windows where a stop-loss already sold out: not bought again. */
+  private stoppedTickers = new Set<string>();
+  /** The Sniper journal and its learned requirements. */
+  snj: SniperJournal;
+  /** Late, high-price buys right after a sharp or market-wide move: bought only while that setup has been paying (see warngate.ts). */
+  gate: WarnGate;
+  /** The take-profit and what it has learned: Paper's (first-5-minute buys), Spicy Sniper's (every buy, never above 99¢) and Market Player's (every buy; it also learns its stop width); null on the other traders. */
+  tp: TakeProfit | null;
+  /** Amalgamation only: the other traders' answers, how much each is trusted and how much agreement it needs (see amalgamation.ts). */
+  council: Council | null;
+  private inflight = false;
+  private refreshing = false;
+  private deps: TraderDeps;
+
+  constructor(deps: TraderDeps) {
+    this.deps = deps;
+    const tpRules = deps.sniper === "spicy" ? SPICY_TP : deps.sniper === "market" ? MARKET_TP : !deps.sniper ? PAPER_TP : null;
+    this.tp = deps.takeProfit && tpRules ? new TakeProfit(deps.takeProfitPath ?? null, () => this.now(), tpRules) : null;
+    this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : deps.sniper === "market" ? "market" : deps.sniper === "amalgam" ? "amalgam" : "sniper");
+    this.council = deps.sniper === "amalgam" ? new Council(deps.councilPath ?? null, () => this.now()) : null;
+    if (deps.sniper === "spicy") this.snj.capP = SPICY_CONF;
+    this.gate = new WarnGate(deps.warnGatePath ?? null, () => this.now());
+    this.loadLog();
+    this.loadSettings();
+  }
+
+  private loadSettings() {
+    const p = this.deps.settingsPath;
+    if (!p) return;
+    const r = readJsonSafe<{ risk?: string; requireEdge?: boolean; assets?: string[]; stopLoss?: boolean; stopCents?: number | null; thesisStop?: boolean; thesisSd?: number; stopHoldSec?: number; stopChart?: boolean; stopTrend?: boolean; stopTrendMoves?: number }>(p);
+    if (!r) return;
+    const v = r.value;
+    if (typeof v.stopLoss === "boolean") this.base = { ...this.base, stopLoss: v.stopLoss };
+    if (typeof v.stopChart === "boolean") this.base = { ...this.base, stopChart: v.stopChart };
+    if (typeof v.stopTrend === "boolean") this.base = { ...this.base, stopTrend: v.stopTrend };
+    if (typeof v.stopTrendMoves === "number" && v.stopTrendMoves >= TREND_STOP_MIN && v.stopTrendMoves <= TREND_STOP_MAX) this.base = { ...this.base, stopTrendMoves: v.stopTrendMoves };
+    if (v.stopCents === null || (typeof v.stopCents === "number" && v.stopCents >= 1 && v.stopCents <= 95)) this.base = { ...this.base, stopCents: v.stopCents };
+    if (typeof v.thesisStop === "boolean") this.base = { ...this.base, thesisStop: v.thesisStop };
+    if (typeof v.thesisSd === "number" && v.thesisSd >= 0.05 && v.thesisSd <= 5) this.base = { ...this.base, thesisSd: v.thesisSd };
+    if (typeof v.stopHoldSec === "number" && v.stopHoldSec >= 0 && v.stopHoldSec <= 60) this.base = { ...this.base, stopHoldSec: v.stopHoldSec };
+    if (v.risk && v.risk in RISK_PRESETS) this.base = { ...this.base, risk: v.risk as Risk };
+    if (typeof v.requireEdge === "boolean") this.base = { ...this.base, requireEdge: v.requireEdge };
+    if (Array.isArray(v.assets)) this.base = { ...this.base, assets: v.assets.filter((x) => typeof x === "string") };
+  }
+
+  saveSettings() {
+    const p = this.deps.settingsPath;
+    if (!p) return;
+    try {
+      writeAtomic(p, JSON.stringify({ risk: this.base.risk, requireEdge: this.base.requireEdge, assets: this.base.assets, stopLoss: this.base.stopLoss, stopCents: this.base.stopCents, thesisStop: this.base.thesisStop, thesisSd: this.base.thesisSd, stopHoldSec: this.base.stopHoldSec, stopChart: this.base.stopChart, stopTrend: this.base.stopTrend, stopTrendMoves: this.base.stopTrendMoves }));
+    } catch {}
+  }
+
+  /** After a paper reset the old plan rows are stale. */
+  clearPaperPlan() {
+    this.plan = [];
+    this.lastDecision = {};
+  }
+
+  /** Stop-losses on or off (paper and real money: a real stop sells the contracts this bot bought). It applies at once, also to positions already open. */
+  setStopLoss(b: boolean) {
+    this.base = { ...this.base, stopLoss: b };
+    this.saveSettings();
+  }
+
+  /** Manual stop-loss tuning. Every field is optional; stopCents null goes back to the automatic width. Open protected buys follow the new values at once. */
+  setStopTuning(t: { stopCents?: number | null; thesisStop?: boolean; thesisSd?: number; stopHoldSec?: number; stopChart?: boolean; stopTrend?: boolean; stopTrendMoves?: number }) {
+    const next = { ...this.base };
+    if (t.stopTrend !== undefined) next.stopTrend = !!t.stopTrend;
+    if (t.stopTrendMoves !== undefined) {
+      if (!(Number.isFinite(t.stopTrendMoves) && t.stopTrendMoves >= TREND_STOP_MIN && t.stopTrendMoves <= TREND_STOP_MAX)) throw new Error(`the trend stop must be between ${TREND_STOP_MIN} and ${TREND_STOP_MAX} one-minute moves`);
+      next.stopTrendMoves = Math.round(t.stopTrendMoves * 100) / 100;
+    }
+    if (t.stopChart !== undefined) next.stopChart = !!t.stopChart;
+    if (t.stopCents !== undefined) {
+      if (t.stopCents !== null && !(Number.isFinite(t.stopCents) && t.stopCents >= 1 && t.stopCents <= 95)) throw new Error("the stop distance must be between 1 and 95 cents below the price paid (or empty for automatic)");
+      next.stopCents = t.stopCents === null ? null : Math.round(t.stopCents);
+    }
+    if (t.thesisStop !== undefined) next.thesisStop = !!t.thesisStop;
+    if (t.thesisSd !== undefined) {
+      if (!(Number.isFinite(t.thesisSd) && t.thesisSd >= 0.05 && t.thesisSd <= 5)) throw new Error("the line-crossing distance must be between 0.05 and 5 standard deviations");
+      next.thesisSd = t.thesisSd;
+    }
+    if (t.stopHoldSec !== undefined) {
+      if (!(Number.isFinite(t.stopHoldSec) && t.stopHoldSec >= 0 && t.stopHoldSec <= 60)) throw new Error("the confirm time must be between 0 and 60 seconds");
+      next.stopHoldSec = Math.round(t.stopHoldSec);
+    }
+    this.base = next;
+    this.saveSettings();
+  }
+
+  /** The stop price for a buy at `entry`: the manual distance when one is set, else the automatic one. */
+  private stopAt(entry: number, auto: number) {
+    const c = this.base.stopCents;
+    if (c === null || c === undefined) {
+      // the automatic width of a trader whose take-profit also learns its stop (Paper, Market Player) follows what the replays learned: a multiple of its basic width
+      const tp = this.tp && this.tp.rules.stopLearning ? this.tp : null;
+      const m = tp && tp.params.stopAuto ? tp.params.stopMult : 1;
+      return !tp || m === 1 ? auto : Math.max(0.01, Math.round((entry - tp.baseStopWidth(entry) * m) * 100) / 100);
+    }
+    return Math.max(0.01, Math.round((entry - c / 100) * 100) / 100);
+  }
+
+  setRequireEdge(b: boolean) {
+    this.base = { ...this.base, requireEdge: b };
+    this.saveSettings();
+  }
+
+  private now() {
+    return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  private loadLog() {
+    if (!existsSync(this.deps.logPath)) return;
+    for (const line of readFileSync(this.deps.logPath, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line) as LogEntry | SellEntry;
+        if ((e as SellEntry).kind === "sell") {
+          this.sells.push(e as SellEntry);
+          continue;
+        }
+        this.log.push(e as LogEntry);
+        this.applyToLedger(e as LogEntry);
+      } catch {}
+    }
+    this.log = this.log.slice(-500);
+    // stop-loss protected buys still open from before a restart are guarded again
+    {
+      const t = this.now();
+      for (const s of this.sells) if (s.reason.startsWith("stop-loss") || s.reason.startsWith("take-profit") || s.reason.startsWith("time exit")) this.stoppedTickers.add(s.ticker);
+      // top-ups of one market share one guard (average price, all contracts), as they did before the restart
+      const dist = new Map<string, number>();
+      for (const e of this.log) {
+        if (!e.stop || e.filled <= 0 || e.avgPrice === null) continue;
+        const sold = this.sells.some((s) => s.ticker === e.ticker && (s.buyAt === e.at || s.at >= e.at));
+        if (sold || e.stop.closeMs <= t) continue;
+        const g = this.guards.get(e.ticker);
+        if (g && g.mode !== e.mode) continue;
+        const contracts = (g?.contracts ?? 0) + e.filled;
+        const entry = g ? (g.entry * g.contracts + e.avgPrice * e.filled) / contracts : e.avgPrice;
+        if (!e.stop.noStop) dist.set(e.ticker, e.avgPrice - e.stop.stopBid);
+        const d = dist.get(e.ticker);
+        this.guards.set(e.ticker, { mode: e.mode, ticker: e.ticker, asset: e.asset, side: e.side, contracts, entry, stopBid: d !== undefined ? Math.max(0.01, Math.round((entry - d) * 100) / 100) : e.stop.stopBid, closeMs: e.stop.closeMs, buyAt: g?.buyAt ?? e.at, thesis: e.stop.thesis ?? g?.thesis, tp: e.stop.tp || g?.tp, ...(e.stop.noStop && (!g || g.noStop) ? { noStop: true } : {}), ...((e.stop.exitSecs ?? g?.exitSecs) !== undefined ? { exitSecs: e.stop.exitSecs ?? g?.exitSecs } : {}) });
+      }
+    }
+  }
+
+  private applyToLedger(e: LogEntry) {
+    if (e.filled <= 0 || e.avgPrice === null) return;
+    const k = `${e.mode}:${e.ticker}`;
+    const h = this.ledger.get(k) ?? { side: e.side, contracts: 0, spentUsd: 0 };
+    h.contracts += e.filled;
+    h.spentUsd += e.filled * e.avgPrice + (e.feeUsd ?? 0) * e.filled;
+    this.ledger.set(k, h);
+  }
+
+  private record(e: LogEntry) {
+    this.log.push(e);
+    if (this.log.length > 500) this.log.shift();
+    this.applyToLedger(e);
+    try {
+      mkdirSync(dirname(this.deps.logPath), { recursive: true });
+      appendFileSync(this.deps.logPath, JSON.stringify(e) + "\n");
+    } catch {}
+  }
+
+  private recordSell(s: SellEntry) {
+    this.sells.push(s);
+    try {
+      mkdirSync(dirname(this.deps.logPath), { recursive: true });
+      appendFileSync(this.deps.logPath, JSON.stringify(s) + "\n");
+    } catch {}
+  }
+
+  /** What each side of a market costs to buy now (ask) and could be sold for now (bid), from the order book. */
+  /** What an open position is worth right now: the bid to sell into, and the profit or loss if it is sold now, if it wins, if it loses (all after fees). */
+  private bidNow(p: { asset: string; ticker: string; side: Side; contracts: number; avgPrice: number }) {
+    const book = this.deps.getAsset(p.asset)?.collector.bookFor(p.ticker);
+    const q = book ? this.quotes(book) : null;
+    const bid = q ? (p.side === "YES" ? q.bidYes : q.bidNo) : null;
+    const buyFee = orderFee(p.contracts, p.avgPrice);
+    const net = (end: number, sell: boolean) => tradeProfit({ contracts: p.contracts, buyPrice: p.avgPrice, endPrice: end, buyFee, sellFee: sell ? orderFee(p.contracts, end) : 0 }).netUsd;
+    return { bid, ifSoldUsd: bid === null ? null : net(bid, true), ifWinUsd: net(1, false), ifLoseUsd: net(0, false) };
+  }
+
+  private quotes(book: NonNullable<ReturnType<Collector["bookFor"]>>) {
+    const top = (l: { price: number }[]) => (l.length ? Math.max(...l.map((x) => x.price)) : null);
+    const yb = top(book.yesBids);
+    const nb = top(book.noBids);
+    return { askYes: nb === null ? null : 1 - nb, askNo: yb === null ? null : 1 - yb, bidYes: yb, bidNo: nb };
+  }
+
+  /** How obvious the finish is, and how sure the model is, that SNIPER needs, which rise with the time left: the less time, the more confident it can be. */
+  private sniperNeed(secs: number, prm: { minP: number; minFav: number }) {
+    const timeFactor = Math.min(1.75, Math.max(0.6, 0.5 + secs / 240));
+    return { timeFactor, minP: Math.min(0.995, Math.max(0.9, 0.93 + 0.06 * Math.min(1, secs / 300) + (prm.minP - 0.95))), mult: prm.minFav };
+  }
+
+  /** The distance (in the crypto's price) between each projection line and the line to beat, on the side's winning direction. */
+  private lineMargins(rt: AssetView, sig: NonNullable<Engine["signal"]>, strike: number, secs: number, side: Side) {
+    const pr = rt.engine.projection;
+    if (!pr || pr.insufficient || !pr.pts.length) return null;
+    const pts = pr.pts.filter((p) => p.s <= secs);
+    const use = pts.length ? pts : pr.pts.slice(-1);
+    const sgn = side === "YES" ? 1 : -1;
+    const m1 = (f: (p: (typeof use)[number]) => number) => Math.min(...use.map((p) => sgn * (f(p) - strike)));
+    const ghost = rt.engine.ghost;
+    const gEnd = ghost && !ghost.insufficient && ghost.pts.length ? sgn * (ghost.pts[ghost.pts.length - 1].med - strike) : null;
+    return { med: m1((p) => p.med), band: m1((p) => (side === "YES" ? p.lo : p.hi)), extreme: m1((p) => (side === "YES" ? p.xlo : p.xhi)), ghost: gEnd, now: sig.price0 != null ? sgn * (sig.price0 - strike) : null };
+  }
+
+  /**
+   * SNIPER: the last minutes of a window are very obvious. It looks for contracts hovering at 87-98¢ and buys one only when EVERY projection line (typical
+   * path, middle-half band, extreme-volatility edge, the earlier projection) and the price itself sit on the winning side of the line, so the finish cannot go
+   * the other way. The less time is left, the surer it can be: the margin and the model confidence it needs shrink with the seconds left. 88-93¢ needs the
+   * trend to be 100% obvious; 80-85¢ is bought only when it is extremely obvious and close to the end.
+   *
+   * SPICY SNIPER runs these same checks, but trusts itself to be right 95% of the time (it never asks the model for more than 95%) and bets 2.5x
+   * Sniper's stake.
+   */
+  private trySniper(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
+    const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
+    const no = (reason: string, state: PlanRow["state"] = "no-call") => rows.push({ asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose });
+    const secs = sig.secondsToClose;
+    const prm = this.snj.params;
+    const spicy = this.deps.sniper === "spicy";
+    if (secs > 300 || secs < 15) return no(secs > 300 ? `not in the last 5 minutes yet (${Math.round(secs)}s left)` : "too close to the close");
+    const ms = this.marketState(m.ticker, x.planMode);
+    if (ms.exposure > 0) return no("already holding this window", "at-target");
+    const c = rt.engine.contract;
+    const strike = c?.strikeGraph ?? m.strike;
+    const sd = sig.sd;
+    if (strike === null || strike === undefined || !sd || !(sd > 0)) return no("no projected graph to check against");
+    // 1) which side do ALL the projection lines fit?
+    const fits = (["YES", "NO"] as const).map((sd2) => ({ side: sd2 as Side, mg: this.lineMargins(rt, sig, strike, secs, sd2 as Side) })).filter((f) => f.mg && f.mg.med > 0 && f.mg.band > 0 && f.mg.extreme > 0 && (f.mg.ghost === null || f.mg.ghost > 0) && (f.mg.now === null || f.mg.now > 0));
+    if (!rt.engine.projection || rt.engine.projection.insufficient) return no("no projected graph to check against");
+    const predSide: Side = pUse >= 0.5 ? "YES" : "NO";
+    if (!fits.length) return no("not obvious: the projection lines (typical, band, extreme) and the price do not all stay on one side of the line");
+    const fit = fits.find((f) => f.side === predSide);
+    if (!fit || !fit.mg) return no(`the projection lines fit ${fits[0].side} but the prediction says ${predSide}: they disagree, no buy`);
+    const side = predSide;
+    const mg = fit.mg;
+    const tightest = Math.min(mg.med, mg.band, mg.extreme, mg.now ?? Infinity, mg.ghost ?? Infinity);
+    const obv = tightest / sd; // how obvious, in standard deviations of where the price can still end up
+    // 2) the price it costs
+    const q = this.quotes(book);
+    const ask = side === "YES" ? q.askYes : q.askNo;
+    if (ask === null) return no(`no ${side} price on offer`);
+    if (ask >= 1 || ask < 0.8) return no(`${side} costs ${Math.round(ask * 100)}¢, outside the 80-99¢ range`);
+    // 3) time-scaled confidence
+    const need = this.sniperNeed(secs, prm);
+    const tier = ask >= 0.94 ? { name: "hovering 94-99¢", mult: 1.0 } : ask >= 0.87 ? { name: "87-93¢ (must be 100% obvious)", mult: 1.4 } : { name: "80-86¢ (extremely obvious, near the end)", mult: 2.0 };
+    const reqObv = tier.mult * need.timeFactor * need.mult;
+    if (ask < 0.87 && secs > 150) return no(`${side} costs only ${Math.round(ask * 100)}¢: waiting until the last 2.5 minutes before sniping below 87¢ (${Math.round(secs - 150)}s more)`);
+    if (obv < reqObv) return no(`${side} at ${Math.round(ask * 100)}¢ is ${obv.toFixed(2)} SD clear of the line, and with ${Math.round(secs)}s left it needs ${reqObv.toFixed(2)} for the ${tier.name} range: not obvious enough yet`);
+    const pSide = side === "YES" ? pUse : 1 - pUse;
+    // Spicy Sniper trusts itself to be right 95% of the time: it never asks the model for more than that
+    const needP = spicy ? Math.min(need.minP, SPICY_CONF) : need.minP;
+    const easier = spicy && need.minP - needP > 0.0005 ? ` (Sniper would need ${(need.minP * 100).toFixed(1)}%)` : "";
+    if (pSide < needP) return no(`only ${(pSide * 100).toFixed(1)}% sure: with ${Math.round(secs)}s left it needs ${(needP * 100).toFixed(1)}%${easier}`);
+    const rp = RISK_PRESETS[this.cfg.risk];
+    // Sniper puts 1.5x the risk level's per-market share into one market (at most 20%); Spicy Sniper 2.5x that, with more of its account at work at once
+    const lim = spicy ? spicyLimits(rp) : { perMarket: Math.min(0.2, rp.perMarket * 1.5), deployed: rp.deployed };
+    const room = Math.max(0, lim.deployed * acct.equityUsd - acct.deployedUsd);
+    const spend = Math.min(acct.cashUsd, room, acct.equityUsd * lim.perMarket);
+    const n = Math.floor(spend / (ask + 0.01));
+    if (n < 1) return no("not enough cash or room for a contract", "blocked");
+    const fee = orderFee(n, ask) / n;
+    if (1 - ask - fee <= 0) return no(`${side} at ${Math.round(ask * 100)}¢ plus the ${(fee * 100).toFixed(1)}¢ fee leaves no profit even if it wins`);
+    if (this.cfg.requireEdge && pSide - ask - fee <= 0) return no(`${side} at ${Math.round(ask * 100)}¢ plus the fee is above the ${(pSide * 100).toFixed(1)}% chance: no expected profit (only buy when profit is expected is on)`);
+    // 4) the stop-loss (paper): a price stop plus the thesis stop
+    const width = Math.min(0.3, Math.max(0.08, 0.18 * prm.stopMult));
+    const stopBid = this.stopAt(ask, Math.max(0.01, Math.round((ask - width) * 100) / 100));
+    const closeMs = Date.parse(m.closeTime);
+    const d2 = (v: number | null) => (v === null ? "n/a" : (v >= 0 ? "+" : "") + v.toFixed(2));
+    const checks: SniperCheck[] = [
+      { name: "time", ok: true, detail: `${Math.round(secs)}s left (time factor ${need.timeFactor.toFixed(2)}: less time, more confidence allowed)` },
+      { name: `price band: ${tier.name}`, ok: true, detail: `${side} costs ${Math.round(ask * 100)}¢ (wins ${Math.round((1 - ask) * 100)}¢, risks ${Math.round(ask * 100)}¢)` },
+      { name: "typical projected path on the winning side", ok: true, detail: `tightest point ${d2(mg.med)} from the line at ${strike.toFixed(2)}` },
+      { name: "middle-half band on the winning side", ok: true, detail: `tightest ${d2(mg.band)}` },
+      { name: "extreme-volatility edge on the winning side", ok: true, detail: `tightest ${d2(mg.extreme)}` },
+      { name: "earlier projection agrees", ok: true, detail: mg.ghost === null ? "none to compare" : `ends ${d2(mg.ghost)} from the line` },
+      { name: "price on the right side now", ok: true, detail: mg.now === null ? "n/a" : `${d2(mg.now)} from the line` },
+      { name: "obviousness (tightest line ÷ model SD)", ok: true, detail: `${obv.toFixed(2)} SD vs ${reqObv.toFixed(2)} needed` },
+      { name: spicy ? "model sure enough (95% is enough for Spicy Sniper)" : "model sure enough for the time left", ok: true, detail: `${(pSide * 100).toFixed(1)}% vs ${(needP * 100).toFixed(1)}% needed${easier}` },
+      { name: "profit possible after the fee", ok: true, detail: `+${((1 - ask - fee) * 100).toFixed(1)}¢ a contract if it wins` },
+    ];
+    const stake = spicy ? ` Stake $${spend.toFixed(2)}, ${Math.round((spend / acct.equityUsd) * 100)}% of its account (up to ${Math.round(lim.perMarket * 100)}% in one market, 2.5x Sniper's).` : "";
+    const reason = `${spicy ? "SPICY SNIPER" : "SNIPER"}: ${Math.round(secs)}s left, ${side} at ${Math.round(ask * 100)}¢ (${tier.name}). Every projection line stays on the ${side} side of the line at ${strike.toFixed(2)} (typical ${d2(mg.med)}, band ${d2(mg.band)}, extreme edge ${d2(mg.extreme)}), ${obv.toFixed(2)} SD clear (needs ${reqObv.toFixed(2)} at this time), model ${(pSide * 100).toFixed(1)}% sure${easier ? `, and 95% is enough for it${easier}` : ""}.${stake} ${this.cfg.stopLoss ? `${this.stopWords(stopBid, true)}, or sooner if the price crosses the line` : "No stop-loss (switched off): held to the end"}`;
+    this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike, tightest, fav: sig.favSigma ?? null });
+  }
+
+  /**
+   * SNIPER 2: wait until a contract reaches 85¢, then look at how far the price is from the target and how much time is left. With under 2 minutes to go
+   * and the model's chance for that side above its threshold (60% to start; the journal moves it between 50% and 90% from what the trades teach), buy and
+   * put a stop-loss 20-30¢ below the price paid.
+   */
+  private trySniper2(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
+    const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
+    const no = (reason: string, state: PlanRow["state"] = "no-call") => rows.push({ asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose });
+    const secs = sig.secondsToClose;
+    const prm = this.snj.params;
+    if (secs >= 120 || secs < 10) return no(secs >= 120 ? `not under 2 minutes yet (${Math.round(secs)}s left)` : "too close to the close");
+    const ms = this.marketState(m.ticker, x.planMode);
+    if (ms.exposure > 0) return no("already holding this window", "at-target");
+    const q = this.quotes(book);
+    const side: Side | null = q.askYes !== null && q.askYes >= 0.85 ? "YES" : q.askNo !== null && q.askNo >= 0.85 ? "NO" : null;
+    if (!side) return no(`waiting for a contract to reach 85¢ (YES ${q.askYes === null ? "—" : Math.round(q.askYes * 100) + "¢"}, NO ${q.askNo === null ? "—" : Math.round(q.askNo * 100) + "¢"})`);
+    const ask = (side === "YES" ? q.askYes : q.askNo) as number;
+    if (ask >= 1) return no(`${side} is at ${Math.round(ask * 100)}¢: nothing left to win`);
+    const c = rt.engine.contract;
+    const strike = c?.strikeGraph ?? m.strike;
+    const sd = sig.sd;
+    const px = sig.price0;
+    if (strike === null || strike === undefined || px === null || px === undefined || !sd || !(sd > 0)) return no("no price or target to measure from");
+    const dist = ((side === "YES" ? 1 : -1) * (px - strike)) / sd;
+    const pSide = side === "YES" ? pUse : 1 - pUse;
+    if (dist <= 0) return no(`${side} is ${Math.round(ask * 100)}¢ but the price is on the wrong side of the line (${dist.toFixed(2)} SD): not buying`);
+    if (pSide < prm.minP) return no(`${side} at ${Math.round(ask * 100)}¢, ${dist.toFixed(2)} SD from the line, but only ${(pSide * 100).toFixed(0)}% sure (needs ${Math.round(prm.minP * 100)}%)`);
+    const rp = RISK_PRESETS[this.cfg.risk];
+    const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
+    const spend = Math.min(acct.cashUsd, room, acct.equityUsd * Math.min(0.2, rp.perMarket * 1.5));
+    const n = Math.floor(spend / (ask + 0.01));
+    if (n < 1) return no("not enough cash or room for a contract", "blocked");
+    const fee = orderFee(n, ask) / n;
+    if (1 - ask - fee <= 0) return no(`${side} at ${Math.round(ask * 100)}¢ plus the fee leaves no profit even if it wins`);
+    if (this.cfg.requireEdge && pSide - ask - fee <= 0) return no(`${side} at ${Math.round(ask * 100)}¢ plus the fee is above the ${(pSide * 100).toFixed(1)}% chance: no expected profit (only buy when profit is expected is on)`);
+    const width = Math.min(0.3, Math.max(0.2, 0.25 * prm.stopMult));
+    const stopBid = this.stopAt(ask, Math.max(0.01, Math.round((ask - width) * 100) / 100));
+    const closeMs = Date.parse(m.closeTime);
+    const checks: SniperCheck[] = [
+      { name: "a contract reached 85¢", ok: true, detail: `${side} costs ${Math.round(ask * 100)}¢ (wins ${Math.round((1 - ask) * 100)}¢, risks ${Math.round(ask * 100)}¢)` },
+      { name: "under 2 minutes left", ok: true, detail: `${Math.round(secs)}s left` },
+      { name: "price on the right side of the target", ok: true, detail: `${dist.toFixed(2)} SD from the line at ${strike.toFixed(2)}` },
+      { name: `model chance above ${Math.round(prm.minP * 100)}%`, ok: true, detail: `${(pSide * 100).toFixed(1)}%` },
+      { name: "profit possible after the fee", ok: true, detail: `+${((1 - ask - fee) * 100).toFixed(1)}¢ a contract if it wins` },
+    ];
+    const reason = `SNIPER 2: ${side} reached ${Math.round(ask * 100)}¢ with ${Math.round(secs)}s left, ${dist.toFixed(2)} SD from the line on the right side, model ${(pSide * 100).toFixed(1)}% sure (needs ${Math.round(prm.minP * 100)}%). ${this.cfg.stopLoss ? (this.base.stopTrend ? this.stopWords(stopBid, true) : `Stop-loss at ${Math.round(stopBid * 100)}¢ (${Math.round((ask - stopBid) * 100)}¢ below)`) : "No stop-loss (switched off): held to the end"}`;
+    this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike, tightest: dist * sd, fav: dist, noThesis: true });
+  }
+
+  /** The coin's one-minute move (the unit its chart moves are measured in), worked out once a minute. */
+  private unitOf(asset: string, sr: { slice: (a: number, b?: number) => { t: number; v: number }[] }, t: number): number | null {
+    let u = this.units.get(asset);
+    if (!u || Math.abs(t - u.at) >= 60_000) {
+      u = { at: t, unit: minuteMove((a, b) => sr.slice(a, b), t) };
+      this.units.set(asset, u);
+    }
+    return u.unit;
+  }
+
+  /**
+   * MARKET PLAYER (see marketplayer.ts): it does not predict how the window settles. In the last 5 minutes it buys a side whose contract has been
+   * rising when the coin makes a strong move the same way, and sells at its take-profit, its stop-loss, or a minute before the close. It does not use
+   * the model, "only buy when profit is expected" or the dip guard (which waits out exactly the sudden moves it buys).
+   */
+  private tryMarket(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
+    const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
+    const secs = sig.secondsToClose;
+    const no = (reason: string, state: PlanRow["state"] = "no-call", side?: Side) => rows.push({ asset: symbol, ticker: m.ticker, state, reason, secondsToClose: secs, ...(side ? { side } : {}) });
+    const now = this.now();
+    const cents = (v: number) => `${Math.round(v * 100)}¢`;
+    // holding it already: it is waiting for its target, its stop, or the minute before the close
+    const g = this.guards.get(m.ticker);
+    if (g) return no(`holding ${g.contracts} ${g.side} bought at ${cents(g.entry)}: it sells at its take-profit, its stop-loss, or ${MP.exitSecs}s before the close`, "at-target", g.side);
+    if (x.planMode === "live") {
+      const ms = this.marketState(m.ticker, "live");
+      if (ms.conflict) return no(ms.conflict, "blocked");
+      if (this.snapshot?.positions.some((p) => p.ticker === m.ticker)) return no("the account already holds this market", "at-target");
+    }
+    // bought and sold here already in this window? After a take-profit it may come back; after a stop or a sale before the close it does not
+    const mine = (e: { ticker: string; mode: string }) => e.ticker === m.ticker && e.mode === x.planMode;
+    const lastSale = this.sells.filter(mine).at(-1) ?? null;
+    const buys = this.log.filter((e) => mine(e) && e.filled > 0).length;
+    if (buys > 0 && !lastSale) return no("already bought this market in this window", "at-target");
+    const re = mayRebuy(buys, lastSale, now);
+    if (!re.ok) return no(re.why, "at-target");
+    // the coin's chart: its move over the last 60 s and the last 15 s, in its own one-minute moves
+    const sr = rt.collector.series as { lastT: number | null; slice: (a: number, b?: number) => { t: number; v: number }[] } | undefined;
+    const lastT = sr?.lastT ?? null;
+    let move60: number | null = null;
+    let move15: number | null = null;
+    if (sr && lastT !== null && now - lastT <= 15_000) {
+      const unit = this.unitOf(symbol, sr, lastT);
+      move60 = chartMove(sr.slice(lastT - MP.burstSecs * 1000, lastT), lastT, MP.burstSecs, unit);
+      move15 = chartMove(sr.slice(lastT - MP.stillSecs * 1000, lastT), lastT, MP.stillSecs, unit);
+    }
+    const v = trendSignal({ secs, move60, move15, quote: { t: book.fetchedAt, ...this.quotes(book) }, bookAgeMs: now - book.fetchedAt, before: this.hist.around(m.ticker, book.fetchedAt, MP.riseSecs, MP.riseMinSecs, MP.riseMaxSecs) });
+    // everything says buy but the prices are a few seconds old: fetch the newest order book and decide on the next tick
+    if (!v.buy && v.refresh) void (rt.collector as { refreshBook?: () => Promise<unknown> }).refreshBook?.();
+    if (!v.buy) return no(v.reason, v.state, v.side);
+    const { side, ask } = v;
+    // how much: the risk level's share of its account in one market, under its cap on money at work
+    const rp = RISK_PRESETS[this.cfg.risk];
+    const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
+    const spend = Math.min(acct.cashUsd, room, acct.equityUsd * rp.perMarket);
+    const n = Math.floor(spend / (ask + 0.01));
+    if (n < 1) return no("not enough cash or room for a contract", "blocked", side);
+    // how it gets out: its take-profit, its stop-loss, and whatever is left a minute before the close
+    const target = this.tp ? this.tp.targetFor(ask, secs) : null;
+    const stopBid = this.stopAt(ask, Math.max(0.01, Math.round((ask - MP.stopBase) * 100) / 100));
+    if (target !== null && target - ask - orderFee(n, ask) / n - orderFee(n, target) / n <= 0) return no(`${side} at ${cents(ask)}: selling at its target of ${cents(target)} would leave no profit after both fees`, "no-call", side);
+    const exitPlan = `${target !== null ? `Take-profit at ${cents(target)}. ` : "No take-profit (switched off). "}${this.cfg.stopLoss ? `${this.stopWords(stopBid, true)}. ` : "No stop-loss (switched off). "}Whatever is left is sold ${MP.exitSecs}s before the close.`;
+    const reason = `${v.reason} Stake $${spend.toFixed(2)}, ${Math.round((spend / acct.equityUsd) * 100)}% of its account. ${exitPlan}`;
+    const strike = rt.engine.contract?.strikeGraph ?? m.strike ?? 0;
+    this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide: side === "YES" ? pUse : 1 - pUse, pUse, secs, sig, note0, closeMs: Date.parse(m.closeTime), reason, checks: v.checks, stopBid, strike, tightest: null, fav: null, noThesis: true, trendBuy: true, exitPlan, trend: { move60: v.move60, move15: v.move15, rise: v.rise, riseSecs: v.riseSecs, spread: v.spread } });
+  }
+
+
+  /** The coin's chart move over the last `secs` seconds in its one-minute moves (positive = up), or null when the feed is stale or too short. */
+  private coinMove(symbol: string, rt: AssetView, secs: number): number | null {
+    const sr = rt.collector.series as { lastT: number | null; slice: (a: number, b?: number) => { t: number; v: number }[] } | undefined;
+    const lastT = sr?.lastT ?? null;
+    if (!sr || lastT === null || this.now() - lastT > 15_000) return null;
+    return chartMove(sr.slice(lastT - secs * 1000, lastT), lastT, secs, this.unitOf(symbol, sr, lastT));
+  }
+
+  /**
+   * What this trader thinks of buying `side` of the coin's current market right now, by its own way of thinking and with what it has learned, for
+   * Amalgamation to weigh. It answers the question "is this a good trade?", not "would I buy it this second": its own timetable, price band, cash and
+   * positions are left out, so each trader can be asked at any time in the window.
+   *  - Paper: its prediction is for that side and is worth more than the price plus the fee (expected profit).
+   *  - Sniper / Spicy Sniper: every projection line and the price stay on that side of the line, clear enough for the time left, and the model is as
+   *    sure as it asks for at that time (Spicy Sniper never asks for more than 95%).
+   *  - Sniper 2: the price is on that side of the line and the model's chance reaches its learned threshold.
+   *  - Market Player: the coin's trend is with that side (half its buying burst over the last 60 s, and not turning back in the last 15 s).
+   */
+  opinion(symbol: string, side: Side): { good: boolean; why: string } {
+    const bad = (why: string) => ({ good: false, why });
+    const ok = (why: string) => ({ good: true, why });
+    const rt = this.deps.getAsset(symbol);
+    const sig = rt?.engine.signal;
+    const m = rt?.engine.contract?.market;
+    if (!rt || !sig || !m) return bad("it has no data to judge with");
+    const secs = Math.max(0, Math.min(sig.secondsToClose, (Date.parse(m.closeTime) - this.now()) / 1000));
+    const pSide = side === "YES" ? sig.p : 1 - sig.p;
+    const pc = (v: number) => `${(v * 100).toFixed(0)}%`;
+    const strike = rt.engine.contract?.strikeGraph ?? m.strike;
+    const sd = sig.sd;
+    const k = this.deps.sniper;
+    if (!k) {
+      const book = rt.collector.bookFor(m.ticker);
+      const q = book ? this.quotes(book) : null;
+      const ask = q ? (side === "YES" ? q.askYes : q.askNo) : null;
+      if (ask === null) return bad(`no ${side} price on offer`);
+      if (pSide < 0.53) return bad(`its prediction gives ${side} only ${pc(pSide)}`);
+      const ev = pSide - ask - orderFee(100, ask) / 100;
+      return ev > 0 ? ok(`its prediction gives ${side} ${pc(pSide)}, more than the ${Math.round(ask * 100)}¢ price plus the fee: +${(ev * 100).toFixed(1)}¢ expected a contract`) : bad(`its prediction gives ${side} ${pc(pSide)}, not more than the ${Math.round(ask * 100)}¢ price plus the fee: no expected profit`);
+    }
+    if (k === "sniper" || k === "spicy") {
+      if (strike === null || strike === undefined || !sd || !(sd > 0)) return bad("no projected graph to check against");
+      const mg = this.lineMargins(rt, sig, strike, secs, side);
+      if (!mg) return bad("no projected graph to check against");
+      if (!(mg.med > 0 && mg.band > 0 && mg.extreme > 0 && (mg.ghost === null || mg.ghost > 0) && (mg.now === null || mg.now > 0))) return bad(`the projection lines and the price do not all stay on the ${side} side of the line`);
+      const need = this.sniperNeed(secs, this.snj.params);
+      const obv = Math.min(mg.med, mg.band, mg.extreme, mg.now ?? Infinity, mg.ghost ?? Infinity) / sd;
+      const reqObv = need.timeFactor * need.mult;
+      if (obv < reqObv) return bad(`every line is on the ${side} side but only ${obv.toFixed(2)} SD clear of the line: with ${Math.round(secs)}s left it wants ${reqObv.toFixed(2)}`);
+      const needP = k === "spicy" ? Math.min(need.minP, SPICY_CONF) : need.minP;
+      if (pSide < needP) return bad(`every line is on the ${side} side, but the model is ${(pSide * 100).toFixed(1)}% sure and it wants ${(needP * 100).toFixed(1)}% with ${Math.round(secs)}s left`);
+      return ok(`every projection line stays on the ${side} side, ${obv.toFixed(2)} SD clear (wants ${reqObv.toFixed(2)}), model ${(pSide * 100).toFixed(1)}% sure (wants ${(needP * 100).toFixed(1)}%)`);
+    }
+    if (k === "sniper2") {
+      const px = sig.price0;
+      if (strike === null || strike === undefined || px === null || px === undefined || !sd || !(sd > 0)) return bad("no price or target to measure from");
+      const dist = ((side === "YES" ? 1 : -1) * (px - strike)) / sd;
+      const minP = this.snj.params.minP;
+      if (dist <= 0) return bad(`the price is on the wrong side of the line for ${side} (${dist.toFixed(2)} SD)`);
+      return pSide >= minP ? ok(`the price is ${dist.toFixed(2)} SD on the ${side} side of the line and the model is ${pc(pSide)} sure (it wants ${pc(minP)})`) : bad(`the price is on the ${side} side but the model is only ${pc(pSide)} sure (it wants ${pc(minP)})`);
+    }
+    if (k === "market") {
+      const sgn = side === "YES" ? 1 : -1;
+      const m60 = this.coinMove(symbol, rt, MP.burstSecs);
+      const m15 = this.coinMove(symbol, rt, MP.stillSecs);
+      if (m60 === null || m15 === null) return bad("the coin's chart is too short or stale to read a trend");
+      const want = MP.burst / 2;
+      const a = sgn * m60;
+      const b = sgn * m15;
+      if (a < want) return bad(`no trend toward ${side}: the coin moved ${a >= 0 ? "+" : ""}${a.toFixed(2)} one-minute moves its way in 60 s (it wants ${want})`);
+      return b >= 0 ? ok(`the trend is with ${side}: the coin moved +${a.toFixed(2)} one-minute moves its way in 60 s and is not turning back`) : bad(`the coin moved +${a.toFixed(2)} toward ${side} in 60 s but is turning back in the last 15 s (${b.toFixed(2)})`);
+    }
+    return bad("it does not give opinions");
+  }
+
+  /**
+   * AMALGAMATION (see amalgamation.ts): its own mind picks a side (the model's chance, nudged by the coin's trend), then every other trader is asked
+   * whether that is a good trade. It buys when the trusted share of "good trade" answers reaches what it has learned to need, and holds to the end
+   * under the usual stop-loss. Every call of its own mind is remembered with the answers, bought or not, so the result can teach it whom to trust and
+   * how much agreement to ask for.
+   */
+  private tryAmalgam(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
+    const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
+    const no = (reason: string, state: PlanRow["state"] = "no-call", side?: Side) => rows.push({ asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose, ...(side ? { side } : {}) });
+    const council = this.council;
+    if (!council) return no("no council");
+    const secs = sig.secondsToClose;
+    const pc = (v: number) => `${Math.round(v * 100)}%`;
+    const cents = (v: number) => `${Math.round(v * 100)}¢`;
+    if (secs > AM.maxSecs || secs < AM.minSecs) return no(secs > AM.maxSecs ? `the window has just opened: it decides from ${Math.round(AM.maxSecs / 60)} minutes before the close (${Math.round(secs)}s left)` : "under a minute left: too late to ask around");
+    const ms = this.marketState(m.ticker, x.planMode);
+    if (ms.exposure > 0) return no("already holding this window", "at-target");
+    if (x.planMode === "live" && ms.conflict) return no(ms.conflict, "blocked");
+    // 1) its own mind: the model's chance, nudged by the coin's trend over the last minute
+    const up = this.coinMove(symbol, rt, AM.trendSecs);
+    const nudge = up === null ? 0 : AM.trendNudge * Math.max(-AM.trendCap, Math.min(AM.trendCap, up));
+    const pUp = Math.max(0.01, Math.min(0.99, pUse + nudge));
+    const side: Side = pUp >= 0.5 ? "YES" : "NO";
+    const pOwn = side === "YES" ? pUp : 1 - pUp;
+    const mind = `Its own mind says ${side} at ${pc(pOwn)} (model ${pc(side === "YES" ? pUse : 1 - pUse)}${up === null ? ", no trend read" : `, the coin moved ${Math.abs(up).toFixed(2)} one-minute moves ${up >= 0 ? "up" : "down"} in ${AM.trendSecs} s`})`;
+    if (pOwn < AM.minP) return no(`${mind}: it needs ${pc(AM.minP)} before it asks the other traders`);
+    const q = this.quotes(book);
+    const ask = side === "YES" ? q.askYes : q.askNo;
+    if (ask === null) return no(`${mind}, but there is no ${side} price on offer`, "no-call", side);
+    if (ask < AM.askMin || ask > AM.askMax) return no(`${mind}, but ${side} costs ${cents(ask)}: it pays between ${cents(AM.askMin)} and ${cents(AM.askMax)}`, "no-call", side);
+    // 2) ask every other trader whether this is a good trade, and weigh the answers by how much each is trusted
+    const answers = (this.deps.advisers?.() ?? []).map((a) => ({ key: a.key, name: a.name, ...a.trader.opinion(symbol, side) }));
+    if (!answers.length) return no("there are no other traders to ask", "blocked", side);
+    const w = council.weigh(answers);
+    const closeMs = Date.parse(m.closeTime);
+    const snap = { asset: symbol, ticker: m.ticker, side, ask, secsLeft: secs, closeMs, pOwn, votes: w.votes, share: w.share, need: w.need };
+    const list = (good: boolean) => w.votes.filter((v) => v.good === good).map((v) => `${v.name} (${pc(v.trust)})`).join(", ") || "nobody";
+    const tally = `Good trade: ${list(true)}. Not a good trade: ${list(false)}. That is ${pc(w.share)} of the trust; it needs ${pc(w.need)}`;
+    if (!w.pass) {
+      if (this.mode !== "off") council.note(snap);
+      return no(`${mind}. ${tally}: not buying`, "blocked", side);
+    }
+    // 3) how much: the risk level's share of its account in one market, under its cap on money at work
+    const rp = RISK_PRESETS[this.cfg.risk];
+    const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
+    const spend = Math.min(acct.cashUsd, room, acct.equityUsd * rp.perMarket);
+    const n = Math.floor(spend / (ask + 0.01));
+    if (n < 1) return no("not enough cash or room for a contract", "blocked", side);
+    const fee = orderFee(n, ask) / n;
+    if (1 - ask - fee <= 0) return no(`${side} at ${cents(ask)} plus the fee leaves no profit even if it wins`, "no-call", side);
+    if (this.cfg.requireEdge && pOwn - ask - fee <= 0) {
+      if (this.mode !== "off") council.note(snap);
+      return no(`${mind}. ${tally}, but ${side} at ${cents(ask)} plus the fee is above its own ${pc(pOwn)} chance: no expected profit (only buy when profit is expected is on)`, "blocked", side);
+    }
+    if (this.mode !== "off") council.note({ ...snap, final: true });
+    const stopBid = this.stopAt(ask, stopFor(ask));
+    const checks: SniperCheck[] = [
+      { name: `its own mind: ${side} at ${pc(pOwn)}`, ok: true, detail: `model ${pc(side === "YES" ? pUse : 1 - pUse)}${up === null ? "" : `, coin ${up >= 0 ? "+" : ""}${up.toFixed(2)} one-minute moves in ${AM.trendSecs} s`}; needs ${pc(AM.minP)}` },
+      ...w.votes.map((v) => ({ name: `${v.name} (trusted ${pc(v.trust)}): ${v.good ? "good trade" : "not a good trade"}`, ok: v.good, detail: v.why })),
+      { name: `enough of the council agrees: ${pc(w.share)} of the trust`, ok: true, detail: `needs ${pc(w.need)}` },
+    ];
+    const reason = `AMALGAMATION: ${Math.round(secs)}s left, ${side} at ${cents(ask)}. ${mind}. ${tally}: buying. Stake $${spend.toFixed(2)}, ${Math.round((spend / acct.equityUsd) * 100)}% of its account. ${this.cfg.stopLoss ? `${this.stopWords(stopBid, true)}` : "No stop-loss (switched off)"}; otherwise held to the end.`;
+    this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide: pOwn, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike: rt.engine.contract?.strikeGraph ?? m.strike ?? 0, tightest: null, fav: sig.favSigma ?? null, noThesis: true });
+  }
+
+  /** Queue a Sniper buy (shared by the Snipers, Market Player and Amalgamation). */
+  private queueSniper(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], o: { symbol: string; m: { ticker: string }; book: NonNullable<ReturnType<Collector["bookFor"]>>; ask: number; side: Side; n: number; spend: number; pSide: number; pUse: number; secs: number; sig: NonNullable<Engine["signal"]>; note0: { patterns: PatternNote[]; context: string[] }; closeMs: number; reason: string; checks: SniperCheck[]; stopBid: number; strike: number; tightest: number | null; fav: number | null; noThesis?: boolean; trendBuy?: boolean; exitPlan?: string; trend?: SniperMeta["trend"] }) {
+    const { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike } = o;
+    const plan = { action: "buy" as const, side, contracts: n, limitPrice: Math.min(0.99, Math.round((ask + 0.01) * 100) / 100), expectedAvg: ask, costUsd: n * ask } as Extract<BuyPlan, { action: "buy" }>;
+    // a trend buy (Market Player) claims no confidence and no price edge: it is logged as "no-edge" and shows no win chance
+    const tier = o.trendBuy ? ("no-edge" as const) : ("super" as const);
+    const cs = { ok: true, side, tier, hasEdge: false, price: ask, pEff: pUse, kelly: 0.001, targetUsd: spend, wantUsd: spend, winProb: pSide, reason } as Extract<Candidate, { ok: true }>;
+    const row: PlanRow = { asset: symbol, ticker: m.ticker, state: "will-buy", side, contracts: n, limitPrice: plan.limitPrice, expectedAvg: ask, costUsd: plan.costUsd, tier, ...(o.trendBuy ? {} : { winProb: pSide }), secondsToClose: secs, reason };
+    rows.push(row);
+    const ctx: TradeCtx = { closeMs, winRaw: pSide, winCal: pSide, secs, favSigma: o.fav, agree: sig.agree ?? 0, price0: sig.price0 ?? 0, sd: sig.sd ?? 0, strikeGap: sig.strikeGap ?? null, patterns: note0.patterns, why: [reason], context: note0.context };
+    queue.push({ row, ticker: m.ticker, symbol, c: cs, book, plan, ctx, sn: { stopBid, strike, checks, why: reason, favSigma: o.fav, pSide, tightest: o.tightest, thesis: !o.noThesis, ...(o.exitPlan ? { exitPlan: o.exitPlan } : {}), ...(o.trend ? { trend: o.trend } : {}) } });
+  }
+
+  /**
+   * The projection is built from the newest price, but it is recomputed every second or two, so right after a sudden move it still describes the price
+   * from before it. A buy decided from that is the classic mistake: it sees a dip as free profit. So: (1) the projection must have been issued from the
+   * newest observation, and (2) after a sudden move (a range of a full model standard deviation within 30 s) the price must settle (under a quarter of
+   * one in the last 8 s) and a projection must have been issued AFTER the move's extreme before any buy.
+   */
+  private dipGuard(rt: AssetView, sig: NonNullable<Engine["signal"]>): string | null {
+    const series = rt.collector.series as { lastT: number | null; slice: (a: number, b?: number) => { t: number; v: number }[] } | undefined;
+    const pr = rt.engine.projection;
+    const lastT = series?.lastT ?? null;
+    if (!series || lastT === null) return null;
+    if (pr && !pr.insufficient && typeof pr.issuedAt === "number" && lastT - pr.issuedAt > 3500) return `the projection is ${((lastT - pr.issuedAt) / 1000).toFixed(1)}s behind the price: waiting for the next projection`;
+    const sd = sig.sd;
+    if (!sd || !(sd > 0)) return null;
+    const recent = series.slice(lastT - 30_000);
+    if (recent.length < 3) return null;
+    let hi = -Infinity;
+    let lo = Infinity;
+    let tHi = 0;
+    let tLo = 0;
+    for (const p of recent) {
+      if (p.v > hi) { hi = p.v; tHi = p.t; }
+      if (p.v < lo) { lo = p.v; tLo = p.t; }
+    }
+    if (hi - lo < sd) return null; // no sudden move
+    const extremeT = Math.abs(hi - recent[recent.length - 1].v) > Math.abs(lo - recent[recent.length - 1].v) ? tHi : tLo;
+    const last8 = recent.filter((p) => p.t >= lastT - 8000).map((p) => p.v);
+    const settled = last8.length > 0 && Math.max(...last8) - Math.min(...last8) <= 0.25 * sd;
+    const projected = !pr || pr.insufficient || (typeof pr.issuedAt === "number" && pr.issuedAt >= extremeT + 2000);
+    if (!settled) return `the price just moved ${((hi - lo) / sd).toFixed(1)} model standard deviations in 30s and is still moving: waiting for it to settle`;
+    if (!projected) return "the price just made a sudden move: waiting for the next projection to account for it";
+    return null;
+  }
+
+  /** Sell protected buys (paper, and real money too) whose bid has fallen to the stop. With under 45 s left the position is simply held to settlement. */
+  private manageGuards() {
+    const now = this.now();
+    for (const [ticker, g] of [...this.guards]) {
+      if (now >= g.closeMs) {
+        this.guards.delete(ticker);
+        continue;
+      }
+      const left = g.closeMs - now;
+      const rt = this.deps.getAsset(g.asset);
+      const book = rt?.collector.bookFor(ticker);
+      const q = book ? this.quotes(book) : null;
+      const bid = q ? (g.side === "YES" ? q.bidYes : q.bidNo) : null;
+      if (bid === null) continue;
+      // real money: needs the connected key (also in Machine Learning mode: a stop only sells what the bot already bought) and waits while an order is in flight or after an error
+      if (g.mode === "live" && (!this.client || g.selling || (g.retryAt ?? 0) > now)) continue;
+      let why: string | null = null;
+      let isTp = false;
+      let isExit = false;
+      let isTrend = false;
+      const stopBid = this.stopAt(g.entry, g.stopBid);
+      // the stop-loss switch applies at once: while it is off, open positions are not sold by a stop either (a take-profit still sells)
+      const stopsOn = this.base.stopLoss;
+      // the trend stop replaces the price stop: it sells on the coin's chart moving against the position, whatever the contract costs right now
+      const trendOn = this.base.stopTrend;
+      if (stopsOn && trendOn && !g.noStop && left > 45_000) {
+        const tr = this.trendRead(g, rt);
+        if (tr?.against) {
+          why = `stop-loss (trend): the coin moved ${Math.abs(tr.move60).toFixed(2)} one-minute moves against ${g.side} in ${TREND_STOP_SECS} s (${Math.abs(tr.move15).toFixed(2)} in the last ${TREND_STOP_STILL_SECS} s; it sells at ${this.base.stopTrendMoves}), sold at the bid of ${Math.round(bid * 100)}¢ (bought at ${Math.round(g.entry * 100)}¢)`;
+          isTrend = true;
+        }
+      }
+      if (stopsOn && !trendOn && !g.noStop && left > 45_000 && bid <= stopBid) why = `stop-loss: the bid fell to ${Math.round(bid * 100)}¢ (bought at ${Math.round(g.entry * 100)}¢, stop at ${Math.round(stopBid * 100)}¢)`;
+      // Sniper's thesis stop: the whole reason for the buy was "the price stays on this side of the line", so if it has clearly crossed to the other side, get out
+      if (!why && stopsOn && !g.noStop && g.thesis && this.base.thesisStop && left > 20_000) {
+        const sig = rt?.engine.signal;
+        const px = sig?.price0;
+        const sd = sig?.sd;
+        if (px !== undefined && px !== null && sd && sd > 0) {
+          const wrong = g.side === "YES" ? px < g.thesis.strike : px > g.thesis.strike;
+          if (wrong && Math.abs(px - g.thesis.strike) >= this.base.thesisSd * sd) why = `stop-loss (thesis broken): the price crossed to the wrong side of the line (${(Math.abs(px - g.thesis.strike) / sd).toFixed(1)} standard deviations), the bid is ${Math.round(bid * 100)}¢`;
+        }
+      }
+      // the take-profit (Paper: bought in the first 5 minutes; Spicy Sniper and Market Player: every buy): sell when the bid reaches the target, which follows what has been learned
+      if (!why && g.tp && this.tp && this.tp.params.on && left > 20_000) {
+        const target = this.tp.targetFor(g.entry);
+        if (target !== null && bid >= target) {
+          why = `take-profit: the bid reached ${Math.round(bid * 100)}¢ (bought at ${Math.round(g.entry * 100)}¢, target ${Math.round(target * 100)}¢)`;
+          isTp = true;
+        }
+      }
+      // Market Player never rides a position into the settlement on purpose: whatever is left is sold at the bid this long before the close
+      if (!why && g.exitSecs !== undefined && left <= g.exitSecs * 1000) {
+        why = `time exit: ${Math.round(left / 1000)}s before the close it sells what is left at ${Math.round(bid * 100)}¢ (bought at ${Math.round(g.entry * 100)}¢)`;
+        isExit = true;
+      }
+      // the waiting stage: the stop is hit. It sells after the confirm time (a thin book can flash a low bid for a moment), and with the chart check on it
+      // watches the chart meanwhile: while the chart clearly turns back toward the position's side it holds off the sale (at most 30 s, never once the bid
+      // is 10¢ under the stop); while the chart keeps moving against it, it sells at once without waiting out the confirm time
+      if (why && !isTp && !isExit && !isTrend) {
+        g.belowSince ??= now;
+        const ch = this.base.stopChart ? this.chartRead(g, rt) : null;
+        g.chart = ch ?? undefined;
+        const heldSec = g.heldSince === undefined ? 0 : (now - g.heldSince) / 1000;
+        const floorHit = bid <= stopBid - CHART_FLOOR + 1e-9;
+        const read = ch ? ` (chart ${ch.move >= 0 ? "+" : ""}${ch.move.toFixed(2)} one-minute moves in 5 s)` : "";
+        if (ch?.verdict === "back" && heldSec < CHART_HOLD_MAX_SEC && !floorHit) {
+          if (g.heldSince === undefined) {
+            g.heldSince = now;
+            g.holdBid = bid;
+            this.snj.heldOff(ticker, { at: now, bid, move: ch.move });
+            this.tp?.heldOff(ticker, { at: now, bid, move: ch.move });
+          }
+          why = null;
+        } else if (g.heldSince !== undefined) why += `; it held off ${Math.round(heldSec)}s while the chart turned back, ${heldSec >= CHART_HOLD_MAX_SEC ? "the most it holds off" : floorHit ? `until the bid was ${Math.round(CHART_FLOOR * 100)}¢ under the stop` : "until the turn faded"}${read}`;
+        else if (ch?.verdict === "against") why += `; the chart is still moving against it${read}, so it sold without waiting`;
+        else if (this.base.stopHoldSec > 0 && now - g.belowSince < this.base.stopHoldSec * 1000) why = null;
+      } else if (!why || isTrend) {
+        g.belowSince = undefined;
+        g.heldSince = undefined;
+        g.holdBid = undefined;
+        g.chart = undefined;
+      }
+      if (!why) continue;
+      if (g.mode === "live") {
+        void this.sellLive(g, bid, why);
+        continue;
+      }
+      const buyFee = orderFee(g.contracts, g.entry);
+      const sellFee = orderFee(g.contracts, bid);
+      const pr = tradeProfit({ contracts: g.contracts, buyPrice: g.entry, endPrice: bid, buyFee, sellFee });
+      this.recordSell({ kind: "sell", at: now, mode: "paper", asset: g.asset, ticker, side: g.side, contracts: g.contracts, price: bid, buyAt: g.buyAt, feeUsd: sellFee, reason: why, pnlUsd: pr.netUsd });
+      this.snj.sold(ticker, { at: now, price: bid, reason: why, sellFee });
+      this.tp?.exited(ticker, isTp ? "take-profit" : isExit ? "time-exit" : "stop-loss", bid, now, isTrend);
+      this.stoppedTickers.add(ticker);
+      this.guards.delete(ticker);
+    }
+  }
+
+  /** The trend stop's read: the coin's move toward the position's side over the last 60 s and 15 s, in its one-minute moves (null when the feed is stale or short). */
+  private trendRead(g: Guard, rt: AssetView | undefined): TrendRead | null {
+    const sr = rt?.collector.series as { lastT: number | null; slice: (a: number, b?: number) => { t: number; v: number }[] } | undefined;
+    const t = sr?.lastT;
+    if (!sr || t === null || t === undefined || this.now() - t > 15_000) return null;
+    const unit = this.unitOf(g.asset, sr, t);
+    const sgn = g.side === "YES" ? 1 : -1;
+    const m60 = chartMove(sr.slice(t - TREND_STOP_SECS * 1000, t), t, TREND_STOP_SECS, unit);
+    const m15 = chartMove(sr.slice(t - TREND_STOP_STILL_SECS * 1000, t), t, TREND_STOP_STILL_SECS, unit);
+    if (m60 === null || m15 === null) return null;
+    const move60 = sgn * m60;
+    const move15 = sgn * m15;
+    return { move60, move15, against: move60 <= -this.base.stopTrendMoves + 1e-9 && move15 <= -TREND_STOP_STILL + 1e-9 };
+  }
+
+  /** How a buy's stop-loss reads in its note: the price it sells at, or the trend rule when the trend stop is on. */
+  private stopWords(stopBid: number, cap = false): string {
+    const s = this.base.stopTrend ? `trend stop-loss (sells when the coin moves ${this.base.stopTrendMoves} one-minute moves against it in ${TREND_STOP_SECS} s)` : `stop-loss at ${Math.round(stopBid * 100)}¢`;
+    return cap ? s[0].toUpperCase() + s.slice(1) : s;
+  }
+
+  /** The chart check: the chart's move over the last 5 seconds toward the position's side, in the coin's own one-minute moves (null when the feed is stale or short). */
+  private chartRead(g: Guard, rt: AssetView | undefined): ChartRead | null {
+    const sr = rt?.collector.series as { lastT: number | null; slice: (a: number, b?: number) => { t: number; v: number }[] } | undefined;
+    const t = sr?.lastT;
+    if (!sr || t === null || t === undefined || this.now() - t > 15_000) return null;
+    const unit = this.unitOf(g.asset, sr, t);
+    const pts = sr.slice(t - 5000, t);
+    if (!unit || pts.length < 3 || pts[pts.length - 1].t - pts[0].t < 3000) return null;
+    const move = ((g.side === "YES" ? 1 : -1) * (pts[pts.length - 1].v - pts[0].v)) / unit;
+    return { move, verdict: move >= CHART_BACK ? "back" : move <= CHART_AGAINST ? "against" : "flat" };
+  }
+
+  /** Real stop-loss: sell the contracts this bot bought (never more than the account holds), immediate-or-cancel a few cents under the bid. */
+  private async sellLive(g: Guard, bid: number, why: string) {
+    const client = this.client;
+    if (!client || g.selling) return;
+    g.selling = true;
+    const left = g.contracts - (g.sellFilled ?? 0);
+    const floor = Math.max(0.01, Math.round((bid - 0.05) * 100) / 100);
+    const base = { at: this.now(), mode: "live" as const, asset: g.asset, ticker: g.ticker, side: g.side, tier: "no-edge" as const, requested: left, limitPrice: floor };
+    try {
+      const net = await client.netYesPosition(g.ticker);
+      const held = Math.floor(g.side === "YES" ? net : -net);
+      const n = Math.min(left, held);
+      if (n < 1) {
+        // nothing of it left on the account (sold elsewhere, or already settled): the guard is done
+        this.guards.delete(g.ticker);
+        return;
+      }
+      const r = await client.placeSell({ ticker: g.ticker, side: g.side, contracts: n, minPrice: floor, clientOrderId: randomUUID() });
+      if (r.filled > 0) {
+        g.sellFilled = (g.sellFilled ?? 0) + r.filled;
+        g.sellProceeds = (g.sellProceeds ?? 0) + r.filled * (r.avgPrice ?? bid);
+      }
+      if ((g.sellFilled ?? 0) >= g.contracts - 1e-9) {
+        const avg = (g.sellProceeds ?? 0) / (g.sellFilled ?? 1);
+        const buyFee = orderFee(g.contracts, g.entry);
+        const sellFee = orderFee(g.contracts, avg);
+        const pr = tradeProfit({ contracts: g.contracts, buyPrice: g.entry, endPrice: avg, buyFee, sellFee });
+        this.recordSell({ kind: "sell", at: this.now(), mode: "live", asset: g.asset, ticker: g.ticker, side: g.side, contracts: g.contracts, price: avg, buyAt: g.buyAt, feeUsd: sellFee, reason: why, pnlUsd: pr.netUsd });
+        this.snj.sold(g.ticker, { at: this.now(), price: avg, reason: why, sellFee });
+        this.tp?.exited(g.ticker, why.startsWith("take-profit") ? "take-profit" : why.startsWith("time exit") ? "time-exit" : "stop-loss", avg, this.now(), why.startsWith("stop-loss (trend)"));
+        this.stoppedTickers.add(g.ticker);
+        this.guards.delete(g.ticker);
+      } else {
+        g.retryAt = this.now() + 3000; // partly sold: try the rest soon
+        this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: r.orderId, status: "nofill", note: `STOP-LOSS SELL: sold ${r.filled} of ${n}, trying the rest: ${why}`.slice(0, 300) });
+      }
+      void this.refreshAccount();
+    } catch (e) {
+      g.retryAt = this.now() + 5000;
+      const msg = e instanceof TradeError ? `${e.message}: ${e.body}` : e instanceof Error ? e.message : String(e);
+      this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "error", note: `STOP-LOSS SELL failed (retrying): ${msg}`.slice(0, 300) });
+    } finally {
+      g.selling = false;
+    }
+  }
+
+  /** A guard for a real buy (top-ups of the same window share one: average price, total contracts). */
+  private addLiveGuard(ticker: string, asset: string, side: Side, filled: number, avg: number, at: number, stop: NonNullable<LogEntry["stop"]>) {
+    const g = this.guards.get(ticker);
+    const same = g && g.mode === "live";
+    const contracts = (same ? g.contracts : 0) + filled;
+    const entry = same ? (g.entry * g.contracts + avg * filled) / contracts : avg;
+    this.guards.set(ticker, { mode: "live", ticker, asset, side, contracts, entry, stopBid: this.stopAt(entry, stop.noStop && same && !g.noStop ? Math.max(0.01, entry - (g.entry - g.stopBid)) : stop.stopBid), closeMs: stop.closeMs, buyAt: same ? g.buyAt : at, thesis: stop.thesis ?? (same ? g.thesis : undefined), tp: stop.tp || (same ? g.tp : undefined), ...(stop.noStop && (!same || g.noStop) ? { noStop: true } : {}), ...((stop.exitSecs ?? (same ? g.exitSecs : undefined)) !== undefined ? { exitSecs: stop.exitSecs ?? (same ? g.exitSecs : undefined) } : {}) });
+  }
+
+  /**
+   * The warning-sign gate (see warngate.ts). A buy at 88¢+ with 3 minutes or less left, made right after a sharp move its way or while 3+ other coins made
+   * the same move, goes ahead only while that setup has been paying for this trader. Otherwise it is skipped, and the market is left alone for the rest
+   * of its window; either way the setup is watched and scored once the window's result is known, so the trader buys them again when they pay.
+   */
+  private gateVerdict(symbol: string, ticker: string, side: Side, price: number, secs: number, closeMs: number, mode: TradeMode): { block: string | null; note: string | null } {
+    if (secs > LATE_SECS || price < HIGH_PRICE) return { block: null, note: null };
+    const g = this.gate;
+    const now = this.now();
+    const before = g.skippedHere(ticker, side);
+    const sliceOf = (a: string) => {
+      const sr = this.deps.getAsset(a)?.collector.series;
+      return sr ? (from: number, to: number) => sr.slice(from, to) : null;
+    };
+    const sg = before ? null : signAt(sliceOf, this.deps.listAssets(), symbol, side, now);
+    if (!before && !sg?.sign) return { block: null, note: null };
+    const j = judge(g.record);
+    const rec = j.n && j.winRate !== null && j.needs !== null ? `the last ${j.n} such setups were right ${j.won} times (${Math.round(j.winRate * 100)}%), their prices need ${(j.needs * 100).toFixed(1)}%` : "no record of them yet";
+    const what = sg ? [sg.own5m !== null && sg.own5m >= SHARP_SD ? `it moved ${sg.own5m.toFixed(1)} SD its way in the last 5 minutes` : "", sg.broad >= BROAD_MIN ? `${sg.broad} of ${sg.broadOf} other coins moved the same way` : ""].filter(Boolean).join(" and ") : "";
+    if (sg && mode !== "off") g.note({ at: now, asset: symbol, ticker, side, price, closeMs, own5m: sg.own5m, broad: sg.broad, broadOf: sg.broadOf, bought: g.allows() });
+    if (!before && g.allows()) return { block: null, note: `⚠ warning sign (${what}), buying anyway: lately this setup pays (${rec})` };
+    return {
+      block: before
+        ? "⚠ warning sign earlier in this window: this market is left alone for the rest of it (still watched)"
+        : !g.seeded
+          ? `⚠ warning sign (${what}): skipped while the record of such setups is read from past trades`
+          : `⚠ warning sign (${what}): skipped, lately this setup loses (${rec}). Still watched and scored as if bought: it buys them again once the record says they pay.`,
+      note: null,
+    };
+  }
+
+  /** The Snipers queue their buys directly: the same gate, applied to the queue. */
+  private applyGate(queue: { row: PlanRow; ticker: string; symbol: string; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx }[], mode: TradeMode) {
+    if (!this.deps.sniper || !queue.length) return;
+    const keep: typeof queue = [];
+    for (const q of queue) {
+      const v = q.row.side ? this.gateVerdict(q.symbol, q.ticker, q.row.side, q.plan.expectedAvg, q.ctx.secs, q.ctx.closeMs, mode) : { block: null, note: null };
+      if (v.block) {
+        q.row.state = "blocked";
+        q.row.reason = v.block;
+        continue;
+      }
+      if (v.note) q.row.reason = `${q.row.reason} · ${v.note}`;
+      keep.push(q);
+    }
+    queue.splice(0, queue.length, ...keep);
+  }
+
+  /** Watch the bid of every first-5-minute Paper buy until its window closes, so the result can say which take-profit would have done best. */
+  private watchTp() {
+    const tp = this.tp;
+    if (!tp) return;
+    const now = this.now();
+    for (const e of tp.openTickers()) {
+      if (now >= e.closeMs) continue;
+      const book = this.deps.getAsset(e.asset)?.collector.bookFor(e.ticker);
+      const q = book ? this.quotes(book) : null;
+      const bid = q ? (e.side === "YES" ? q.bidYes : q.bidNo) : null;
+      if (bid !== null) tp.sample(e.ticker, (e.closeMs - now) / 1000, bid);
+    }
+  }
+
+  /** The same watching for Sniper and Sniper 2, so a stop-loss can be replayed at other distances once the window is over. */
+  private watchSn() {
+    if (!this.deps.sniper) return;
+    const now = this.now();
+    for (const e of this.snj.openTickers()) {
+      if (now >= e.closeMs) continue;
+      const book = this.deps.getAsset(e.asset)?.collector.bookFor(e.ticker);
+      const q = book ? this.quotes(book) : null;
+      const bid = q ? (e.side === "YES" ? q.bidYes : q.bidNo) : null;
+      if (bid !== null) this.snj.sample(e.ticker, (e.closeMs - now) / 1000, bid);
+    }
+  }
+
+  /** For the Positions tab: where an open protected buy will be stopped. */
+  private guardInfo(ticker: string) {
+    const g = this.guards.get(ticker);
+    if (!g) return undefined;
+    const book = this.deps.getAsset(g.asset)?.collector.bookFor(ticker);
+    const q = book ? this.quotes(book) : null;
+    const take = g.tp && this.tp ? this.tp.targetFor(g.entry) : null;
+    const takeBid = take === null ? null : Math.round(take * 100) / 100;
+    // the waiting stage of a hit stop: how long it has waited, whether the chart check is holding it off, and what the chart is doing
+    const now = this.now();
+    const wait = g.belowSince === undefined ? null : { sinceSec: (now - g.belowSince) / 1000, heldSec: g.heldSince === undefined ? null : (now - g.heldSince) / 1000, maxSec: CHART_HOLD_MAX_SEC, confirmSec: this.base.stopHoldSec, verdict: g.chart?.verdict ?? null, move: g.chart?.move ?? null };
+    const trendOn = this.base.stopTrend && this.base.stopLoss && !g.noStop;
+    const tr = trendOn ? this.trendRead(g, this.deps.getAsset(g.asset)) : null;
+    return { stopBid: g.noStop || !this.base.stopLoss || trendOn ? null : this.stopAt(g.entry, g.stopBid), trend: trendOn ? { moves: this.base.stopTrendMoves, secs: TREND_STOP_SECS, move60: tr?.move60 ?? null, move15: tr?.move15 ?? null } : null, takeBid, bid: q ? (g.side === "YES" ? q.bidYes : q.bidNo) : null, entry: g.entry, chart: this.base.stopChart, wait, exitSecs: g.exitSecs ?? null };
+  }
+
+  spentToday(mode: "paper" | "live"): number {
+    const today = dayKey(this.now());
+    let s = 0;
+    const since = this.deps.paperSince?.() ?? 0;
+    for (const e of this.log) if (e.mode === mode && e.filled > 0 && e.avgPrice !== null && dayKey(e.at) === today && !(e.mode === "paper" && e.at < since)) s += e.filled * e.avgPrice + (e.feeUsd ?? 0) * e.filled;
+    return s;
+  }
+
+  setClient(c: TradeClient | null) {
+    this.client = c;
+    this.snapshot = null;
+    this.accountError = null;
+    if (!c && this.mode === "live") this.mode = "off";
+  }
+
+  setRisk(r: Risk) {
+    if (!(r in RISK_PRESETS)) throw new Error("risk must be cautious, balanced or aggressive");
+    this.base = { ...this.base, risk: r };
+    this.saveSettings();
+  }
+
+  setMode(m: TradeMode) {
+    if (m === "live" && this.deps.learning?.()) throw new Error("Machine Learning mode is on: real-money trading is disabled until you turn it off");
+    if (m === "live" && !this.client) throw new Error("connect an API key first");
+    this.mode = m;
+    this.lastDecision = {};
+  }
+
+  /** Pull cash, positions and resting orders from the account. Never throws. */
+  async refreshAccount(): Promise<void> {
+    if (!this.client || this.refreshing) return;
+    this.refreshing = true;
+    try {
+      this.snapshot = await this.client.account(this.now());
+      this.accountError = null;
+    } catch (e) {
+      this.accountError = e instanceof TradeError ? `${e.message} ${e.body}`.slice(0, 220) : e instanceof Error ? e.message : String(e);
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  private openTickers(): Set<string> {
+    const s = new Set<string>();
+    for (const sym of this.deps.listAssets()) {
+      const t = this.deps.getAsset(sym)?.engine.contract?.market?.ticker;
+      if (t) s.add(t);
+    }
+    return s;
+  }
+
+  /** The account as the sizing sees it. Live = from Kalshi; paper = a virtual $1,000 whose open windows count as deployed. */
+  accountView(): AccountView | null {
+    return this.accountViewFor(this.mode === "paper" ? "paper" : this.mode === "live" ? "live" : this.client ? "live" : "paper");
+  }
+
+  accountViewFor(which: "paper" | "live"): AccountView | null {
+    const now = this.now();
+    if (which === "paper") {
+      const pa = this.deps.paperAccount?.();
+      if (pa) {
+        // virtual $1,000 plus everything the paper trades have made or lost; undecided windows (running or awaiting payout) count as money at work
+        const start = this.deps.paperStartUsd?.() ?? PAPER_EQUITY_USD;
+        const equity = start + pa.realizedUsd;
+        const cash = Math.max(0, equity - pa.atWorkUsd);
+        return { source: "paper", balanceUsd: cash, cashUsd: cash, equityUsd: equity, deployedUsd: pa.atWorkUsd, positions: pa.open + pa.pending, resting: 0, ageMs: 0, realizedUsd: pa.realizedUsd, marked: false, startUsd: start };
+      }
+      let deployed = 0;
+      const open = this.openTickers();
+      for (const [k, h] of this.ledger) if (k.startsWith("paper:") && open.has(k.slice(6))) deployed += h.spentUsd;
+      return { source: "paper", balanceUsd: PAPER_EQUITY_USD - deployed, cashUsd: PAPER_EQUITY_USD - deployed, equityUsd: PAPER_EQUITY_USD, deployedUsd: deployed, positions: 0, resting: 0, ageMs: 0 };
+    }
+    const s = this.snapshot;
+    if (!s || s.balanceUsd === null) return null;
+    const exposure = s.positions.reduce((a, p) => a + p.exposureUsd, 0);
+    const committed = s.resting.reduce((a, r) => a + r.committedUsd, 0);
+    const marked = s.portfolioUsd !== undefined && s.portfolioUsd !== null;
+    const held = marked ? (s.portfolioUsd as number) : exposure;
+    return { source: "live", balanceUsd: s.balanceUsd, cashUsd: Math.max(0, s.balanceUsd - committed), equityUsd: s.balanceUsd + held, deployedUsd: held + committed, positions: s.positions.length, resting: s.resting.length, ageMs: now - s.fetchedAt, realizedUsd: null, marked };
+  }
+
+  /** What the account already says about one market: money at work, and which side it leans (positions + your resting orders). */
+  private marketState(ticker: string, mode: "paper" | "live") {
+    const led = this.ledger.get(`${mode}:${ticker}`);
+    let exposure = led?.spentUsd ?? 0;
+    let side: Side | null = led?.side ?? null;
+    let conflict: string | null = null;
+    if (mode === "live" && this.snapshot) {
+      const pos = this.snapshot.positions.find((p) => p.ticker === ticker);
+      const rest = this.snapshot.resting.filter((r) => r.ticker === ticker);
+      const bull = rest.some((r) => r.intent === "bullish");
+      const bear = rest.some((r) => r.intent === "bearish");
+      if (pos) {
+        exposure = Math.max(exposure, pos.exposureUsd);
+        side = pos.net > 0 ? "YES" : "NO";
+      }
+      exposure += rest.reduce((a, r) => a + r.committedUsd, 0);
+      if (bull && bear) conflict = "your resting orders on this market point both ways; leaving it alone";
+      else if (bull || bear) {
+        const rs: Side = bull ? "YES" : "NO";
+        if (side && side !== rs) conflict = `you hold ${side} but have resting orders for ${rs}; leaving it alone`;
+        side = side ?? rs;
+      }
+    }
+    return { exposure, side, conflict };
+  }
+
+  /** Called about once a second. Always computes the plan (a preview when OFF); only sends orders when armed. */
+  async tick(): Promise<void> {
+    if (this.mode === "live" && this.deps.learning?.()) this.mode = "off"; // Machine Learning mode never trades real money
+    this.watchTp();
+    this.watchSn();
+    if (this.guards.size) this.manageGuards();
+    this.tp?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
+    if (this.deps.sniper) this.snj.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
+    this.gate.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
+    this.council?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
+    const mode = this.mode;
+    // Keep the account fresh whenever a key is connected, so even the OFF preview reflects your real cash and orders.
+    if (this.client && !this.refreshing) {
+      const age = this.snapshot ? this.now() - this.snapshot.fetchedAt : Infinity;
+      if (age > (mode === "live" ? ACCOUNT_REFRESH_MS : ACCOUNT_IDLE_REFRESH_MS)) void this.refreshAccount();
+    }
+    const planMode: "paper" | "live" = mode === "off" ? (this.client ? "live" : "paper") : mode;
+    const rows: PlanRow[] = [];
+    const queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[] = [];
+
+    const live = planMode === "live";
+    const age = this.snapshot ? this.now() - this.snapshot.fetchedAt : Infinity;
+    if (live && age > ACCOUNT_MAX_AGE_MS) {
+      const why = this.accountError ? `cannot read the account (${this.accountError})` : "waiting for the first account read";
+      this.plan = [{ asset: "ALL", ticker: "", state: "waiting", reason: `not buying: ${why}` }];
+      this.lastDecision = { all: this.plan[0].reason };
+      return;
+    }
+    const acct = this.accountViewFor(planMode);
+    if (!acct) {
+      this.plan = [{ asset: "ALL", ticker: "", state: "waiting", reason: "account balance unknown; not buying" }];
+      this.lastDecision = { all: this.plan[0].reason };
+      return;
+    }
+
+    const symbols = this.cfg.assets.length ? this.cfg.assets : this.deps.listAssets();
+    const cands: { symbol: string; ticker: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; secs: number; ctx: TradeCtx }[] = [];
+    const market = this.deps.sniper === "market";
+    if (market) this.hist.prune(this.now());
+    for (const symbol of symbols) {
+      const rt = this.deps.getAsset(symbol);
+      if (!rt) continue;
+      const sig0 = rt.engine.signal;
+      const m = rt.engine.contract?.market;
+      if (!sig0 || !m) {
+        rows.push({ asset: symbol, ticker: m?.ticker ?? "", state: "waiting", reason: sig0?.headline ?? "waiting for data" });
+        continue;
+      }
+      // Market Player keeps every market's prices as they come in (also while OFF), so "the contract has been rising" can be measured when a move comes
+      if (market) {
+        const b0 = rt.collector.bookFor(m.ticker);
+        if (b0) this.hist.add(m.ticker, { t: b0.fetchedAt, ...this.quotes(b0) });
+      }
+      // The shared 15-minute clock: an old market still loaded just after the window rolls over is never traded, and time left comes from the wall clock.
+      let sig = sig0;
+      if (this.deps.windowClock) {
+        const closeAt = Date.parse(m.closeTime);
+        const gate = windowGate(this.now(), closeAt);
+        if (gate) {
+          rows.push({ asset: symbol, ticker: m.ticker, state: "waiting", reason: gate });
+          continue;
+        }
+        sig = { ...sig0, secondsToClose: Math.min(sig0.secondsToClose, (closeAt - this.now()) / 1000) };
+      }
+      // A sudden move (a dip) is not "free profit": wait until the projection has caught up with it. (Not for Market Player: a sudden move is what it buys, and it does not use the projection.)
+      if (this.deps.dipGuard && !market) {
+        const g = this.dipGuard(rt, sig);
+        if (g) {
+          rows.push({ asset: symbol, ticker: m.ticker, state: "waiting", reason: g, secondsToClose: sig.secondsToClose });
+          continue;
+        }
+      }
+      const book = rt.collector.bookFor(m.ticker);
+      // The bot is not playing the market: it makes a prediction (the model's calibrated probability), and the market is only how it acts on it. So the side is
+      // the PREDICTED side, never the other side just because its price looks cheap, and the bet only goes ahead if the prediction is already ahead of the price.
+      const note0 = this.describe(rt, sig);
+      const pUse = sig.p;
+      let predNote: string | null = null;
+      // (Market Player has its own rule for a market it has already sold in this window: see tryMarket)
+      if (!market && this.stoppedTickers.has(m.ticker)) {
+        const tookProfit = this.sells.filter((s) => s.ticker === m.ticker).at(-1)?.reason.startsWith("take-profit");
+        rows.push({ asset: symbol, ticker: m.ticker, state: "at-target", reason: tookProfit ? "its take-profit already sold this window's position: not bought again" : "stopped out of this window by its stop-loss: not bought again", secondsToClose: sig.secondsToClose });
+        continue;
+      }
+      if (this.deps.sniper) {
+        if (book) (this.deps.sniper === "sniper2" ? this.trySniper2 : market ? this.tryMarket : this.deps.sniper === "amalgam" ? this.tryAmalgam : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
+        else rows.push({ asset: symbol, ticker: m.ticker, state: "waiting", reason: "no fresh order book", secondsToClose: sig.secondsToClose });
+        continue;
+      }
+      if (Math.abs(pUse - 0.5) < 0.03) {
+        rows.push({ asset: symbol, ticker: m.ticker, state: "no-call", reason: "the prediction is too close to 50/50 to act on", secondsToClose: sig.secondsToClose });
+        continue;
+      }
+      const predSide: Side = pUse >= 0.5 ? "YES" : "NO";
+      const lean: "UP" | "DOWN" = predSide === "YES" ? "UP" : "DOWN";
+      const edge = assessEdge(predSide === "YES" ? pUse : 1 - pUse, book, predSide, this.deps.tradeSize ?? 10, sig.secondsToClose, this.cfg.maxSlippage);
+      predNote = `Carrying out the prediction ${predSide === "YES" ? "UP/YES" : "DOWN/NO"} at ${(Math.max(pUse, 1 - pUse) * 100).toFixed(0)}% (the market is only how it acts on it)`;
+      // Before betting, look at where the crypto's price is right now: unless the call is super sure, do not buy a side the price is already on the wrong side of
+      // (the typical mistake: wait for a dip that never comes, then buy a side that obviously is not going to win).
+      const fav = sig.favSigma ?? null;
+      const conf = Math.max(pUse, 1 - pUse);
+      if (fav !== null && sig.side && conf < SUPER_CONF) {
+        const favSide = edge.side === sig.side ? fav : -fav;
+        if (favSide < -0.1) {
+          rows.push({ asset: symbol, ticker: m.ticker, state: "blocked", side: edge.side, reason: `the price is on the wrong side of the line right now (${Math.abs(favSide).toFixed(1)} standard deviations): not buying a reversal unless ${Math.round(SUPER_CONF * 100)}%+ sure (this is ${(conf * 100).toFixed(0)}%)`, secondsToClose: sig.secondsToClose });
+          continue;
+        }
+      }
+      const ms = this.marketState(m.ticker, planMode);
+      const winProb = edge.side === "YES" ? pUse : 1 - pUse;
+      const c = evaluateCandidate({ cfg: this.cfg, lean, edge, winProb, secondsToClose: sig.secondsToClose, book, equityUsd: acct.equityUsd, marketExposureUsd: ms.exposure, heldSide: ms.side, conflict: ms.conflict });
+      if (!c.ok) {
+        const atTarget = /already at the target/.test(c.reason);
+        rows.push({ asset: symbol, ticker: m.ticker, state: atTarget ? "at-target" : "blocked", side: edge.side, reason: c.reason, secondsToClose: sig.secondsToClose, winProb });
+      } else if (book) {
+        // Learned lessons: do not repeat a situation that has statistically lost money before.
+        const lesson = this.deps.learner?.check({ asset: symbol, tier: c.hasEdge ? "edge" : "no-edge", price: c.price, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0 });
+        if (lesson?.veto) {
+          rows.push({ asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: lesson.reasons[0], secondsToClose: sig.secondsToClose, winProb });
+        } else {
+          const raw = sig.pRaw ?? sig.p;
+          const note = note0;
+          const closeMs = Date.parse(m.closeTime);
+          // The playbook: rules written after earlier mistakes. A rule can block this buy or shrink it.
+          const cons = this.deps.learner?.consult({ asset: symbol, side: c.side, tier: c.hasEdge ? "edge" : "no-edge", price: c.price, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0, patterns: note.patterns.map((p) => p.name), ticker: m.ticker, closeMs });
+          if (cons?.skip) {
+            rows.push({ asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: `lesson ${cons.skip.id} applied: ${cons.skip.text} (learned because ${cons.skip.because})`, secondsToClose: sig.secondsToClose, winProb });
+          } else {
+            const gv = this.gateVerdict(symbol, m.ticker, c.side, c.price, sig.secondsToClose, closeMs, mode);
+            if (gv.block) {
+              rows.push({ asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: gv.block, secondsToClose: sig.secondsToClose, winProb });
+              continue;
+            }
+            let cc = predNote ? { ...c, reason: `${c.reason.replace(/: model /, ": prediction record ")}. ${predNote}` } : c;
+            const why = [cc.reason, ...note.why];
+            if (gv.note) why.push(gv.note);
+            if (cons && cons.factor < 1) {
+              cc = { ...c, wantUsd: c.wantUsd * cons.factor };
+              why.push(`Stake cut to ${Math.round(cons.factor * 100)}% by what it learned: ${cons.rules.map((r) => `${r.id}: ${r.text}`).join("; ")}`);
+            }
+            const ctx: TradeCtx = { closeMs, winRaw: c.side === "YES" ? raw : 1 - raw, winCal: winProb, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0, price0: sig.price0 ?? 0, sd: sig.sd ?? 0, strikeGap: sig.strikeGap ?? null, patterns: note.patterns, why, context: note.context };
+            cands.push({ symbol, ticker: m.ticker, c: cc, book, secs: sig.secondsToClose, ctx });
+          }
+        }
+      }
+    }
+
+    const plans = cands.length ? allocate(cands.map((x) => ({ ...x.c, ref: x })), { cashUsd: acct.cashUsd, equityUsd: acct.equityUsd, deployedUsd: acct.deployedUsd, risk: this.cfg.risk }) : [];
+    const planned = new Set<string>();
+    for (const pl of plans) {
+      const x = pl.cand.ref;
+      planned.add(x.symbol);
+      const bp = buildBuy(x.c.side, x.c.winProb, pl.spendUsd, x.book, this.cfg, x.c.hasEdge);
+      if (bp.action === "skip") {
+        rows.push({ asset: x.symbol, ticker: x.ticker, state: "blocked", side: x.c.side, reason: bp.reason, secondsToClose: x.secs, winProb: x.c.winProb });
+        continue;
+      }
+      const row: PlanRow = { asset: x.symbol, ticker: x.ticker, state: "will-buy", side: x.c.side, contracts: bp.contracts, limitPrice: bp.limitPrice, expectedAvg: bp.expectedAvg, costUsd: bp.costUsd, tier: x.c.tier, winProb: x.c.winProb, secondsToClose: x.secs, reason: x.c.reason };
+      rows.push(row);
+      queue.push({ row, ticker: x.ticker, symbol: x.symbol, c: x.c, book: x.book, plan: bp, ctx: x.ctx });
+    }
+    for (const x of cands) if (!planned.has(x.symbol)) rows.push({ asset: x.symbol, ticker: x.ticker, state: "blocked", side: x.c.side, reason: "wants to buy but the account-wide limit or cash is used up", secondsToClose: x.secs, winProb: x.c.winProb });
+
+    this.applyGate(queue, mode);
+    const order: Record<PlanRow["state"], number> = { ordering: 0, "will-buy": 0, cooling: 0, "at-target": 1, blocked: 2, "no-call": 3, waiting: 4 };
+    rows.sort((a, b) => order[a.state] - order[b.state] || (b.costUsd ?? 0) - (a.costUsd ?? 0));
+    this.plan = rows;
+    this.lastDecision = {};
+    for (const r of rows) this.lastDecision[r.asset] = r.reason;
+
+    if (mode === "off" || this.inflight || !queue.length) return;
+    // The Snipers act at the last moment, so they wait for nothing: no cool-down, and every queued buy goes out in this tick (within the cash). The
+    // Paper trader keeps a short 2 s pause per market and one order per tick.
+    const fast = !!this.deps.sniper;
+    let cash = acct.cashUsd;
+    for (const q of queue) {
+      const cdKey = `${mode}:${q.ticker}`;
+      if (!fast && this.now() < (this.cooldown.get(cdKey) ?? 0)) {
+        q.row.state = "cooling";
+        q.row.reason = "just ordered here: 2 s pause before the next order";
+        continue;
+      }
+      if (fast && (q.row.costUsd ?? 0) > cash + 1e-9) continue;
+      if (!fast) this.cooldown.set(cdKey, this.now() + 2000);
+      this.inflight = true;
+      q.row.state = "ordering";
+      try {
+        await this.execute(mode, q.symbol, q.ticker, q.plan, q.c.tier, q.c.reason, q.book, q.ctx, q.sn);
+      } finally {
+        this.inflight = false;
+      }
+      if (!fast) return; // one order per tick keeps the Paper trader easy to follow; the rest go out on following ticks
+      cash -= q.row.costUsd ?? 0;
+    }
+  }
+
+  private async execute(mode: "paper" | "live", asset: string, ticker: string, d: { side: Side; contracts: number; limitPrice: number; expectedAvg?: number }, tier: LogEntry["tier"], reason: string, book: NonNullable<ReturnType<Collector["bookFor"]>>, ctx: TradeCtx, sn?: SniperMeta) {
+    const base = { at: this.now(), mode, asset, ticker, side: d.side, tier, requested: d.contracts, limitPrice: d.limitPrice } as const;
+    if (mode === "paper") {
+      const lad = askLadder(book, d.side).filter((l) => l.price <= d.limitPrice + 1e-9);
+      const f = fillCost(lad, d.contracts);
+      // a stop-loss under every held buy, when the stop-loss option is on
+      // a trader with a take-profit also sets one (Paper: buys in the first 5 minutes; Spicy Sniper: every buy, never above 99¢) and watches every buy to learn the best target
+      const track = !!this.tp && f.filled > 0 && f.avgPrice !== null;
+      const tpLevel = this.tp ? this.tp.levelCents() : 0;
+      const tpAt = track ? this.tp!.targetFor(f.avgPrice!, ctx.secs) : null;
+      const tpOn = tpAt !== null;
+      const stopOn = this.cfg.stopLoss && f.filled > 0 && f.avgPrice !== null;
+      // a Market Player buy is always guarded, even with its stop-loss and take-profit off: whatever is left is sold before the close
+      const mpOn = this.deps.sniper === "market" && f.filled > 0 && f.avgPrice !== null;
+      // a top-up of a market that already has a guard always joins it (one guard: average price, ALL contracts), so the sale at the stop or target covers every contract
+      const joinStop = !stopOn && !tpOn && f.filled > 0 && this.guards.get(ticker)?.mode === "paper";
+      const stop = stopOn || tpOn || mpOn ? { stopBid: stopOn ? this.stopAt(f.avgPrice!, sn ? sn.stopBid : stopFor(f.avgPrice!)) : 0, closeMs: ctx.closeMs, ...(sn && sn.thesis !== false ? { thesis: { strike: sn.strike } } : {}), ...(tpOn ? { tp: true } : {}), ...(stopOn ? {} : { noStop: true }), ...(mpOn ? { exitSecs: MP.exitSecs } : {}) } : joinStop ? { stopBid: 0, closeMs: ctx.closeMs, noStop: true } : undefined;
+      const label = [stopOn ? this.stopWords(stop!.stopBid) : "", tpOn ? `take-profit at ${Math.round(tpAt! * 100)}¢` : "", joinStop ? "added to the protected position already open here" : "", mpOn ? `what is left is sold ${MP.exitSecs}s before the close` : ""].filter(Boolean).join(", ");
+      this.record({ ...base, filled: f.filled, avgPrice: f.avgPrice, feeUsd: null, orderId: "paper", status: f.fully ? "filled" : f.filled > 0 ? "partial" : "nofill", note: stop ? `PAPER (${label}): ${reason}` : `PAPER: ${reason}`, ...(stop ? { stop } : {}) });
+      if (stop && f.avgPrice !== null) {
+        const g = this.guards.get(ticker);
+        // top-ups of the same window share one guard (average price, total contracts)
+        const contracts = (g?.contracts ?? 0) + f.filled;
+        const entry = g ? (g.entry * g.contracts + f.avgPrice * f.filled) / contracts : f.avgPrice;
+        this.guards.set(ticker, { mode: "paper", ticker, asset, side: d.side, contracts, entry, stopBid: joinStop && g && !g.noStop ? this.stopAt(entry, Math.max(0.01, entry - (g.entry - g.stopBid))) : this.stopAt(entry, sn ? sn.stopBid : stopFor(entry)), closeMs: ctx.closeMs, buyAt: g?.buyAt ?? base.at, thesis: g?.thesis ?? (sn && sn.thesis !== false ? { strike: sn.strike } : undefined), tp: stop.tp || g?.tp, ...(stop.noStop && (!g || g.noStop) ? { noStop: true } : {}), ...((stop.exitSecs ?? g?.exitSecs) !== undefined ? { exitSecs: stop.exitSecs ?? g?.exitSecs } : {}) });
+      }
+      if (track) this.tp!.open({ at: base.at, mode: "paper", asset, ticker, side: d.side, contracts: f.filled, entry: f.avgPrice!, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, levelCents: tpOn ? tpLevel : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}) });
+      if (sn && f.filled > 0) this.council?.bought(ticker);
+      if (sn && f.filled > 0 && f.avgPrice !== null) this.snj.open({ at: base.at, mode: "paper", asset, ticker, side: d.side, contracts: f.filled, entry: f.avgPrice, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}), tpBid: tpAt, why: sn.why, checks: sn.checks, favSigma: sn.favSigma, pSide: sn.pSide, tightest: sn.tightest, ...(sn.exitPlan ? { exitPlan: sn.exitPlan } : {}), ...(sn.trend ? { trend: sn.trend } : {}) });
+      this.learnFrom(base, f.filled, f.avgPrice, null, ctx, d);
+      return;
+    }
+    const client = this.client;
+    if (!client) return;
+    try {
+      // Price it from the book as it is right now (the plan is up to a second old): never pay more than 2¢ above the current ask, and do not chase a price that ran away.
+      let limitPrice = d.limitPrice;
+      const freshBook = this.deps.getAsset(asset)?.collector.bookFor(ticker);
+      const freshAsk = freshBook ? askLadder(freshBook, d.side)[0]?.price : undefined;
+      if (freshAsk !== undefined) {
+        if (freshAsk > d.limitPrice + 1e-9) {
+          this.cooldown.delete(`live:${ticker}`);
+          this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "blocked", note: `price moved from about ${Math.round((d.expectedAvg ?? d.limitPrice) * 100)}¢ to ${Math.round(freshAsk * 100)}¢ before the order went out (limit ${Math.round(d.limitPrice * 100)}¢): not chasing it` });
+          return;
+        }
+        limitPrice = Math.min(d.limitPrice, Math.round((freshAsk + 0.02) * 100) / 100);
+      }
+      // Re-check against the account: never reduce an opposite-side position (that would be a sale). A fresh account read (under 6 s old) is trusted; an older one costs a call.
+      const snap = this.snapshot;
+      const held = snap && this.now() - snap.fetchedAt < 6000 ? snap.positions.find((p) => p.ticker === ticker) : undefined;
+      const net = snap && this.now() - snap.fetchedAt < 6000 ? (held ? held.net : 0) : await client.netYesPosition(ticker);
+      if ((d.side === "NO" && net > 0) || (d.side === "YES" && net < 0)) {
+        this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "blocked", note: `account holds ${net > 0 ? "YES" : "NO"} here; buying ${d.side} would reduce it (selling), so skipped` });
+        return;
+      }
+      const r = await client.placeBuy({ ticker, side: d.side, contracts: d.contracts, limitPrice, clientOrderId: randomUUID() });
+      // a real stop-loss under every held buy when the stop-loss option is on: it is sold if the stop is hit
+      const track = !!this.tp && r.filled > 0 && r.avgPrice !== null;
+      const tpLevel = this.tp ? this.tp.levelCents() : 0;
+      const tpAt = track ? this.tp!.targetFor(r.avgPrice!, ctx.secs) : null;
+      const tpOn = tpAt !== null;
+      const stopOn = this.cfg.stopLoss && r.filled > 0 && r.avgPrice !== null;
+      const mpOn = this.deps.sniper === "market" && r.filled > 0 && r.avgPrice !== null;
+      const joinStop = !stopOn && !tpOn && r.filled > 0 && this.guards.get(ticker)?.mode === "live";
+      const stop = stopOn || tpOn || mpOn ? { stopBid: stopOn ? this.stopAt(r.avgPrice!, sn ? sn.stopBid : stopFor(r.avgPrice!)) : 0, closeMs: ctx.closeMs, ...(sn && sn.thesis !== false ? { thesis: { strike: sn.strike } } : {}), ...(tpOn ? { tp: true } : {}), ...(stopOn ? {} : { noStop: true }), ...(mpOn ? { exitSecs: MP.exitSecs } : {}) } : joinStop ? { stopBid: 0, closeMs: ctx.closeMs, noStop: true } : undefined;
+      const label = [stopOn ? this.stopWords(stop!.stopBid) : "", tpOn ? `take-profit at ${Math.round(tpAt! * 100)}¢` : "", joinStop ? "added to the protected position already open here" : "", mpOn ? `what is left is sold ${MP.exitSecs}s before the close` : ""].filter(Boolean).join(", ");
+      this.record({ ...base, filled: r.filled, avgPrice: r.avgPrice, feeUsd: r.feePaid, orderId: r.orderId, status: r.filled >= d.contracts ? "filled" : r.filled > 0 ? "partial" : "nofill", note: stop ? `LIVE (${label}): ${reason}` : reason, ...(stop ? { stop } : {}) });
+      if (track) this.tp!.open({ at: base.at, mode: "live", asset, ticker, side: d.side, contracts: r.filled, entry: r.avgPrice!, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, levelCents: tpOn ? tpLevel : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}) });
+      if (stop && r.avgPrice !== null) this.addLiveGuard(ticker, asset, d.side, r.filled, r.avgPrice, base.at, stop);
+      this.learnFrom(base, r.filled, r.avgPrice, r.feePaid, ctx, d);
+      if (sn && r.filled > 0) this.council?.bought(ticker);
+      if (sn && r.filled > 0 && r.avgPrice !== null) this.snj.open({ at: base.at, mode: "live", asset, ticker, side: d.side, contracts: r.filled, entry: r.avgPrice, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stop ? stop.stopBid : null, tpBid: tpAt, why: sn.why, checks: sn.checks, favSigma: sn.favSigma, pSide: sn.pSide, tightest: sn.tightest, ...(sn.exitPlan ? { exitPlan: sn.exitPlan } : {}), ...(sn.trend ? { trend: sn.trend } : {}) });
+      void this.refreshAccount();
+    } catch (e) {
+      const msg = e instanceof TradeError ? `${e.message}: ${e.body}` : e instanceof Error ? e.message : String(e);
+      this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "error", note: msg.slice(0, 300) });
+    }
+  }
+
+  /** Save what the model knew at the time so the result can teach it once the window settles. */
+  /** Gather the evidence the decision rested on: the reasons from the signal and the patterns the charts showed. */
+  private describe(rt: AssetView, sig: NonNullable<Engine["signal"]>): { patterns: PatternNote[]; why: string[]; context: string[] } {
+    const patterns: PatternNote[] = [];
+    const context: string[] = [];
+    for (const f of rt.engine.forecasts ?? []) {
+      for (const p of f.patterns.slice(0, 2)) patterns.push({ horizon: f.horizon / 60, name: p.name, dir: p.direction, strength: p.strength, status: p.status });
+    }
+    const hs = (rt.engine.horizonSignals ?? []).map((h) => `${h.horizon / 60}m: ${h.lean ?? "no answer"}${h.lean ? " " + Math.round(Math.max(h.p, 1 - h.p) * 100) + "%" : ""}${h.validated ? " (validated)" : ""}`);
+    if (hs.length) context.push(`Short-horizon calls: ${hs.join(", ")}`);
+    const near = (rt.engine.forecasts ?? []).slice().sort((a, b) => Math.abs(a.horizon - sig.secondsToClose) - Math.abs(b.horizon - sig.secondsToClose))[0];
+    if (near && !near.analog.insufficient) context.push(`Look-alike history (${near.horizon / 60}m): ${near.analog.up} of ${near.analog.n} similar price paths went UP`);
+    const pr = rt.engine.projection;
+    if (pr && !pr.insufficient && pr.pts.length) {
+      const end = pr.pts[pr.pts.length - 1];
+      context.push(`Projected path: typical move ${(((end.med - pr.price0) / pr.price0) * 100).toFixed(3)}% over ${Math.round(pr.horizon / 60)} min`);
+    }
+    return { patterns: patterns.sort((a, b) => b.strength - a.strength).slice(0, 6), why: sig.detail.slice(0, 6), context };
+  }
+
+  private learnFrom(base: { at: number; mode: "paper" | "live"; asset: string; ticker: string; side: Side; tier: LogEntry["tier"] }, filled: number, avg: number | null, fee: number | null, ctx: TradeCtx, d: { contracts: number; limitPrice: number; expectedAvg?: number }) {
+    if (!this.deps.learner || filled <= 0 || avg === null) return;
+    const cost = filled * avg;
+    const entry: EntryNote = {
+      did: `Bought ${filled} ${base.side} (${base.side === "YES" ? "UP" : "DOWN"}) on ${base.asset} at an average of ${Math.round(avg * 100)}¢ (limit ${Math.round(d.limitPrice * 100)}¢, planned ${d.contracts} contracts), about ${cost.toFixed(2)}, ${Math.round(ctx.secs)} seconds before the window closed${base.mode === "paper" ? " [paper]" : ""}.`,
+      why: ctx.why,
+      patterns: ctx.patterns,
+      context: ctx.context,
+    };
+    this.deps.learner.recordTrade({ at: base.at, mode: base.mode, asset: base.asset, ticker: base.ticker, closeMs: ctx.closeMs, side: base.side, contracts: filled, avgPrice: avg, feeUsd: fee ?? feePerContract(avg, filled), tier: base.tier, winRaw: ctx.winRaw, winCal: ctx.winCal, secs: ctx.secs, favSigma: ctx.favSigma, agree: ctx.agree, price0: ctx.price0, sd: ctx.sd, strikeGap: ctx.strikeGap, requested: d.contracts, limitPrice: d.limitPrice, plannedAvg: d.expectedAvg ?? avg, entry });
+  }
+
+  /**
+   * Every position, split by where it stands:
+   *  - open: the 15-minute window is still running (the outcome is not decided, it can still go either way);
+   *  - pending: the window has CLOSED but Kalshi has not paid out yet. We settle these ourselves from the same price feed
+   *    ("our own reading"), and keep checking until Kalshi's official result confirms or corrects it;
+   *  - settled: Kalshi has confirmed the result.
+   */
+  /**
+   * Copy a paper trade with real money (one buy, never a sell). It buys the same contract (same market and side) when that can be filled; when it cannot
+   * (the window closed or is about to, nobody is offering it, or it is above 99¢) it buys the cheapest contract of the same side that can be filled right
+   * now. The size is the paper trade's, cut down to what the account's cash and the order book allow. `execute: false` only says what it would do.
+   */
+  async copyReal(o: { ticker: string; side: Side; contracts: number }, execute: boolean) {
+    if (!this.client) throw new Error("connect your Kalshi API key first");
+    if (this.deps.learning?.()) throw new Error("Machine Learning mode is on: real-money trading is disabled");
+    const now = this.now();
+    const open: { asset: string; ticker: string; book: NonNullable<ReturnType<Collector["bookFor"]>>; ask: number; secs: number }[] = [];
+    for (const sym of this.deps.listAssets()) {
+      const m = this.deps.getAsset(sym)?.engine.contract?.market;
+      if (!m) continue;
+      const closeMs = Date.parse(m.closeTime);
+      const secs = (closeMs - now) / 1000;
+      if (windowGate(now, closeMs) !== null || secs < this.cfg.minSecondsLeft) continue;
+      const book = this.deps.getAsset(sym)!.collector.bookFor(m.ticker);
+      const best = book ? askLadder(book, o.side)[0] : undefined;
+      if (!book || !best || best.price > 0.99) continue;
+      open.push({ asset: sym, ticker: m.ticker, book, ask: best.price, secs });
+    }
+    const exact = open.find((x) => x.ticker === o.ticker);
+    const pick = exact ?? open.slice().sort((a, b) => a.ask - b.ask)[0];
+    if (!pick) throw new Error("no contract of that side can be filled right now (no open market with an offer at 99¢ or less and enough time left)");
+    const limit = Math.min(0.99, Math.round((pick.ask + 0.03) * 100) / 100);
+    const lad = askLadder(pick.book, o.side).filter((l) => l.price <= limit + 1e-9);
+    const offered = lad.reduce((a, l) => a + l.size, 0);
+    await this.refreshAccount();
+    const cash = this.accountViewFor("live")?.cashUsd ?? 0;
+    let n = Math.min(Math.max(1, Math.floor(o.contracts)), this.cfg.maxContractsPerOrder, Math.floor(offered));
+    const cost = (k: number) => {
+      const f = fillCost(lad, k);
+      return f.filled * (f.avgPrice ?? 0) + orderFee(f.filled, f.avgPrice ?? 0);
+    };
+    while (n >= 1 && cost(n) > cash) n--;
+    if (n < 1) throw new Error(`not enough cash for even one contract (cash ${cash.toFixed(2)}, the cheapest is ${Math.round(pick.ask * 100)}¢ plus fee)`);
+    const f = fillCost(lad, n);
+    const plan = {
+      kind: exact ? ("exact" as const) : ("cheapest" as const),
+      reason: exact ? "the same contract is open and can be filled" : `the same contract can't be filled (${open.length ? "it is not open with an offer and enough time left" : "no market is open"}), so this is the cheapest ${o.side} contract that can be: ${pick.asset}`,
+      asset: pick.asset,
+      ticker: pick.ticker,
+      side: o.side,
+      contracts: n,
+      wanted: Math.floor(o.contracts),
+      ask: pick.ask,
+      limitPrice: limit,
+      estAvgPrice: f.avgPrice ?? pick.ask,
+      estCostUsd: f.filled * (f.avgPrice ?? 0),
+      estFeeUsd: orderFee(f.filled, f.avgPrice ?? 0),
+      secsLeft: Math.round(pick.secs),
+      cashUsd: cash,
+    };
+    if (!execute) return plan;
+    const base = { at: this.now(), mode: "live" as const, asset: pick.asset, ticker: pick.ticker, side: o.side, tier: "no-edge" as const, requested: n, limitPrice: limit };
+    try {
+      const net = await this.client.netYesPosition(pick.ticker);
+      if ((o.side === "NO" && net > 0) || (o.side === "YES" && net < 0)) throw new Error(`your account holds ${net > 0 ? "YES" : "NO"} on ${pick.ticker}; buying ${o.side} would reduce it (selling), so nothing was bought`);
+      const r = await this.client.placeBuy({ ticker: pick.ticker, side: o.side, contracts: n, limitPrice: limit, clientOrderId: randomUUID() });
+      const status = r.filled >= n ? "filled" : r.filled > 0 ? "partial" : "nofill";
+      const closeAt = this.now() + pick.secs * 1000;
+      const stop = this.base.stopLoss && r.filled > 0 && r.avgPrice !== null ? { stopBid: this.stopAt(r.avgPrice, stopFor(r.avgPrice)), closeMs: closeAt } : r.filled > 0 && this.guards.get(pick.ticker)?.mode === "live" ? { stopBid: 0, closeMs: closeAt, noStop: true } : undefined;
+      this.record({ ...base, filled: r.filled, avgPrice: r.avgPrice, feeUsd: r.feePaid, orderId: r.orderId, status, note: `COPY of a paper trade (${plan.kind}${stop && !stop.noStop ? `, ${this.stopWords(stop.stopBid)}` : stop ? ", joins the protected position already open here" : ""}): ${plan.reason}`, ...(stop ? { stop } : {}) });
+      if (stop && r.avgPrice !== null) this.addLiveGuard(pick.ticker, pick.asset, o.side, r.filled, r.avgPrice, base.at, stop);
+      void this.refreshAccount();
+      return { ...plan, result: { filled: r.filled, avgPrice: r.avgPrice, status } };
+    } catch (e) {
+      const msg = e instanceof TradeError ? `${e.message}: ${e.body}` : e instanceof Error ? e.message : String(e);
+      this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "error", note: `COPY of a paper trade: ${msg}`.slice(0, 300) });
+      throw new Error(msg);
+    }
+  }
+
+  positions(now = this.now()) {
+    type Pos = { asset: string; ticker: string; side: Side; contracts: number; avgPrice: number; costUsd: number; mode: "paper" | "live"; source: "bot" | "account"; buys?: { at: number; contracts: number; price: number }[]; sale?: SellEntry };
+    const map = new Map<string, Pos>();
+    const botLive = new Set<string>();
+    const since = this.deps.paperSince?.() ?? 0;
+    for (const e of this.log) {
+      if (e.filled <= 0 || e.avgPrice === null) continue;
+      if (e.mode === "paper" && e.at < since) continue;
+      // one market can be bought, sold and bought again in a window (Market Player): a buy belongs to the sale whose stretch (the first buy of its
+      // guard up to the sale) contains it, as in the ledger; buys after the last sale are the position that is still open
+      const sale = this.sells.find((x) => x.ticker === e.ticker && x.mode === e.mode && e.at >= x.buyAt && e.at <= x.at);
+      const k = `${e.mode}:${e.ticker}:${sale ? sale.at : "open"}`;
+      if (e.mode === "live") botLive.add(e.ticker);
+      const h: Pos = map.get(k) ?? { asset: e.asset, ticker: e.ticker, side: e.side, contracts: 0, avgPrice: 0, costUsd: 0, mode: e.mode, source: "bot" as const, buys: [] as { at: number; contracts: number; price: number }[], ...(sale ? { sale } : {}) };
+      h.buys!.push({ at: e.at, contracts: e.filled, price: e.avgPrice });
+      h.costUsd += e.filled * e.avgPrice;
+      h.contracts += e.filled;
+      h.avgPrice = h.costUsd / h.contracts;
+      map.set(k, h);
+    }
+    if (this.snapshot) {
+      for (const p of this.snapshot.positions) {
+        if (botLive.has(p.ticker)) continue;
+        const asset = this.deps.listAssets().find((x) => this.deps.getAsset(x)?.engine.contract?.market?.ticker === p.ticker) ?? (p.ticker.match(/^KX([A-Z0-9]+?)15M-/)?.[1] ?? p.ticker);
+        map.set(`live:${p.ticker}:account`, { asset, ticker: p.ticker, side: p.net > 0 ? "YES" : "NO", contracts: Math.abs(p.net), avgPrice: Math.abs(p.net) ? p.exposureUsd / Math.abs(p.net) : 0, costUsd: p.exposureUsd, mode: "live", source: "account" });
+      }
+    }
+    const L = this.deps.learner;
+    const out: any[] = [];
+    for (const { sale, ...p } of map.values()) {
+      // a trade that was sold early (a stop-loss, a take-profit, a sale before the close) is settled by its sale, not by the window
+      if (sale) {
+        if (now - sale.at < 3600_000) out.push({ ...p, phase: "settled", closeMs: sale.at, closedAgoSec: (now - sale.at) / 1000, result: null, won: sale.pnlUsd > 0, pnlUsd: sale.pnlUsd, official: true, corrected: false, sold: { price: sale.price, reason: sale.reason, stop: sale.reason.startsWith("stop-loss"), kind: sale.reason.startsWith("take-profit") ? "take-profit" : sale.reason.startsWith("stop-loss") ? "stop-loss" : "sold" } });
+        continue;
+      }
+      const rt = this.deps.getAsset(p.asset);
+      const cur = rt?.engine.contract?.market;
+      const known = this.deps.windowInfo?.(p.ticker);
+      const w: { openMs: number; closeMs: number; strikeOfficial: number | null } | undefined = known ?? (cur && cur.ticker === p.ticker ? { openMs: Date.parse(cur.openTime), closeMs: Date.parse(cur.closeTime), strikeOfficial: cur.strike } : undefined);
+      if (!w) {
+        this.deps.ensureWindow?.(p.ticker);
+        out.push({ ...p, phase: "unknown", closeMs: null });
+        continue;
+      }
+      const trades = (L?.trades ?? []).filter((t) => t.ticker === p.ticker && t.mode === p.mode);
+      const fee = (c: number, a: number) => orderFee(c, a);
+      if (w.closeMs > now) {
+        // OPEN: the window is still running
+        let standing: { ahead: boolean; margin: number; price: number; strike: number } | null = null;
+        const c = rt?.engine.contract;
+        if (cur && cur.ticker === p.ticker && c?.model && c.distanceToStrike !== null) {
+          const m = p.side === "YES" ? c.distanceToStrike : -c.distanceToStrike;
+          standing = { ahead: m >= 0, margin: m, price: (c.strikeGraph ?? cur.strike ?? 0) + c.distanceToStrike, strike: c.strikeGraph ?? cur.strike ?? 0 };
+        }
+        out.push({ ...p, bidNow: this.bidNow(p), phase: "open", closeMs: w.closeMs, secsLeft: Math.max(0, (w.closeMs - now) / 1000), standing, stop: this.guardInfo(p.ticker) });
+        continue;
+      }
+      // Kalshi finalizes a window within seconds of its close: if its official result is known, the position is SETTLED,
+      // whether or not the learning journal has this trade (older orders only exist in the order log).
+      const official = this.deps.officialResult?.(p.ticker) ?? null;
+      if (official) {
+        const won = (p.side === "YES") === (official === "yes");
+        const fees = fee(p.contracts, p.avgPrice);
+        const pnl = tradeProfit({ contracts: p.contracts, buyPrice: p.avgPrice, endPrice: settlementPrice(p.side, official), buyFee: fees }).netUsd;
+        if (now - w.closeMs < 3600_000) out.push({ ...p, phase: "settled", closeMs: w.closeMs, closedAgoSec: (now - w.closeMs) / 1000, result: official, won, pnlUsd: pnl, official: true, corrected: trades.some((t) => t.settled?.corrected) });
+        continue;
+      }
+      const settled = trades.filter((t) => t.settled);
+      const allSettled = trades.length > 0 && settled.length === trades.length;
+      const confirmed = allSettled && settled.every((t) => t.settled!.confirmed);
+      if (confirmed) {
+        const pnl = settled.reduce((a, t) => a + t.settled!.pnlUsd, 0);
+        if (now - w.closeMs < 3600_000) out.push({ ...p, phase: "settled", closeMs: w.closeMs, closedAgoSec: (now - w.closeMs) / 1000, result: settled[0].settled!.result, won: settled[0].settled!.won, pnlUsd: pnl, official: true, corrected: settled.some((t) => t.settled!.corrected) });
+        continue;
+      }
+      // PENDING: closed, not yet confirmed by Kalshi. Settle it ourselves from the feed.
+      let own: { result: "yes" | "no"; confident: boolean; note: string; finalAvg: number | null; openAvg: number | null; margin: number | null } | null = null;
+      if (allSettled) {
+        const t0 = settled[0].settled!;
+        own = { result: t0.result, confident: true, note: t0.localNote ?? "settled from our own reading of the price feed", finalAvg: t0.finalFeed, openAvg: null, margin: null };
+      } else if (this.deps.localResolve) {
+        const loc = this.deps.localResolve({ asset: p.asset, ticker: p.ticker, openMs: w.openMs, closeMs: w.closeMs, strikeOfficial: w.strikeOfficial });
+        if (loc) own = { result: loc.result, confident: loc.confident, note: loc.note, finalAvg: loc.finalAvg, openAvg: loc.openAvg, margin: loc.margin };
+      }
+      const won = own ? (p.side === "YES") === (own.result === "yes") : null;
+      const estPnl = won === null || !own ? null : tradeProfit({ contracts: p.contracts, buyPrice: p.avgPrice, endPrice: settlementPrice(p.side, own.result), buyFee: fee(p.contracts, p.avgPrice) }).netUsd;
+      out.push({ ...p, phase: "pending", closeMs: w.closeMs, closedAgoSec: (now - w.closeMs) / 1000, own, ownWon: won, estPnlUsd: estPnl, resolvedByUs: allSettled });
+    }
+    const order: Record<string, number> = { open: 0, pending: 1, settled: 2, unknown: 3 };
+    return out.sort((a, b) => order[a.phase] - order[b.phase] || (a.closeMs ?? 0) - (b.closeMs ?? 0));
+  }
+
+  /** What has actually been bought in the currently open windows, from the order log plus (live) what the account shows. */
+  holdings() {
+    const open = this.openTickers();
+    const out: { asset: string; ticker: string; side: Side; contracts: number; avgPrice: number; costUsd: number; mode: "paper" | "live"; source: "bot" | "account" }[] = [];
+    const key = new Map<string, (typeof out)[number]>();
+    for (const e of this.log) {
+      if (e.filled <= 0 || e.avgPrice === null || !open.has(e.ticker)) continue;
+      const k = `${e.mode}:${e.ticker}`;
+      const h = key.get(k) ?? { asset: e.asset, ticker: e.ticker, side: e.side, contracts: 0, avgPrice: 0, costUsd: 0, mode: e.mode, source: "bot" as const };
+      h.costUsd += e.filled * e.avgPrice;
+      h.contracts += e.filled;
+      h.avgPrice = h.costUsd / h.contracts;
+      key.set(k, h);
+    }
+    out.push(...key.values());
+    if (this.snapshot) {
+      for (const p of this.snapshot.positions) {
+        if (key.has(`live:${p.ticker}`)) continue;
+        const asset = this.deps.listAssets().find((s) => this.deps.getAsset(s)?.engine.contract?.market?.ticker === p.ticker) ?? p.ticker;
+        out.push({ asset, ticker: p.ticker, side: p.net > 0 ? "YES" : "NO", contracts: Math.abs(p.net), avgPrice: Math.abs(p.net) ? p.exposureUsd / Math.abs(p.net) : 0, costUsd: p.exposureUsd, mode: "live", source: "account" });
+      }
+    }
+    return out;
+  }
+
+  summary() {
+    const p = RISK_PRESETS[this.cfg.risk];
+    return {
+      mode: this.mode,
+      env: this.deps.env,
+      connected: !!this.client,
+      keyHint: this.client ? this.client.keyId.slice(0, 4) + "…" + this.client.keyId.slice(-3) : null,
+      orderApi: this.client?.orderApi ?? null,
+      account: this.accountView(),
+      accountError: this.accountError,
+      risk: this.cfg.risk,
+      riskPreset: p,
+      cfg: this.cfg,
+      savedCfg: this.base,
+      learning: !!this.deps.learning?.(),
+      stops: { on: !!this.base.stopLoss, guarded: this.guards.size, stoppedOut: this.sells.filter((s) => s.reason.startsWith("stop-loss")).length, tookProfit: this.sells.filter((s) => s.reason.startsWith("take-profit")).length },
+      spentTodayUsd: { paper: this.spentToday("paper"), live: this.spentToday("live") },
+      lastDecision: this.lastDecision,
+      plan: this.plan,
+      holdings: this.holdings(),
+      positions: this.positions(),
+      log: this.log.slice(-60).reverse(),
+    };
+  }
+}

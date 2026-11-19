@@ -1,0 +1,20 @@
+{
+  "name": "kalshi-btc-analyzer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Live Kalshi BTC chart mirror and pattern/probability analyzer (analysis only, never trades).",
+  "scripts": {
+    "start": "node src/server/index.ts",
+    "test": "node --test --test-reporter=spec test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "probe": "node src/probe.ts"
+  },
+  "dependencies": {
+    "lightweight-charts": "4.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

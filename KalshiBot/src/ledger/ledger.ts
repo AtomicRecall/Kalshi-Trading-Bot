@@ -1,0 +1,339 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { KalshiClient } from "../kalshi/client.ts";
+import { orderFee } from "../kalshi/fees.ts";
+import { settlementPrice, tradeProfit } from "./profit.ts";
+
+/**
+ * Your own ledger: every order the bot filled, paper or live, in one environment (demo or real), with what happened to it.
+ * It is built from that environment's order log (trades.jsonl) and Kalshi's official settlement of each window, and it can be read for
+ * either environment at any time, regardless of which one the server is currently running.
+ */
+export type LedgerStatus = "open" | "pending" | "won" | "lost";
+
+export interface LedgerEntry {
+  id: string;
+  at: number;
+  mode: "paper" | "live";
+  asset: string;
+  ticker: string;
+  side: "YES" | "NO";
+  tier: string;
+  contracts: number;
+  requested: number;
+  avgPrice: number;
+  limitPrice: number;
+  /** Total fee for the order. */
+  feeUsd: number;
+  /** Price x contracts, before fees. */
+  costUsd: number;
+  status: LedgerStatus;
+  /** Paper swing trade that was sold before the window settled: price it sold at and why. */
+  sold?: { price: number; reason: string };
+  closeMs: number | null;
+  /** When this buy's 15-minute market closes, also for a trade sold early (whose closeMs is the sale time). */
+  windowCloseMs?: number;
+  result: "yes" | "no" | null;
+  /** What it ended for per contract once decided: $1 / $0 at settlement, or the price it was sold at. Null while undecided. */
+  endPrice: number | null;
+  /** endPrice x contracts. */
+  endedForUsd: number | null;
+  /** What it ended for minus what it was bought for (before fees). */
+  grossUsd: number | null;
+  /** Profit or loss after the fee once settled, else null. */
+  pnlUsd: number | null;
+  /** pnl / (cost + fee). */
+  roi: number | null;
+  note: string;
+}
+
+interface LogLine {
+  /** "sell" marks a paper swing sale (not a buy). */
+  kind?: "sell";
+  price?: number;
+  buyAt?: number;
+  /** A sale covers every contract of the market's guard, top-ups included. */
+  contracts?: number;
+  pnlUsd?: number;
+  reason?: string;
+  at: number;
+  mode: "paper" | "live";
+  asset: string;
+  ticker: string;
+  side: "YES" | "NO";
+  tier: string;
+  requested: number;
+  limitPrice: number;
+  filled: number;
+  avgPrice: number | null;
+  feeUsd: number | null;
+  status: string;
+  note: string;
+}
+
+interface Resolved {
+  closeMs: number | null;
+  result: "yes" | "no" | null;
+  checkedAt: number;
+}
+
+export interface Summary {
+  trades: number;
+  settled: number;
+  wins: number;
+  losses: number;
+  open: number;
+  pending: number;
+  winRate: number | null;
+  pnlUsd: number;
+  feesUsd: number;
+  costUsd: number;
+  avgPnlUsd: number | null;
+  roi: number | null;
+  best: number | null;
+  worst: number | null;
+}
+
+const empty = (): Summary => ({ trades: 0, settled: 0, wins: 0, losses: 0, open: 0, pending: 0, winRate: null, pnlUsd: 0, feesUsd: 0, costUsd: 0, avgPnlUsd: null, roi: null, best: null, worst: null });
+
+export function summarize(rows: LedgerEntry[]): Summary {
+  const s = empty();
+  for (const e of rows) {
+    s.trades++;
+    s.costUsd += e.costUsd;
+    s.feesUsd += e.feeUsd;
+    if (e.status === "open") s.open++;
+    else if (e.status === "pending") s.pending++;
+    else {
+      s.settled++;
+      if (e.status === "won") s.wins++;
+      else s.losses++;
+      s.pnlUsd += e.pnlUsd ?? 0;
+      s.best = s.best === null ? e.pnlUsd : Math.max(s.best, e.pnlUsd ?? 0);
+      s.worst = s.worst === null ? e.pnlUsd : Math.min(s.worst, e.pnlUsd ?? 0);
+    }
+  }
+  s.winRate = s.settled ? s.wins / s.settled : null;
+  s.avgPnlUsd = s.settled ? s.pnlUsd / s.settled : null;
+  const settledCost = rows.filter((e) => e.status === "won" || e.status === "lost").reduce((a, e) => a + e.costUsd + e.feeUsd, 0);
+  s.roi = settledCost > 0 ? s.pnlUsd / settledCost : null;
+  return s;
+}
+
+/** Profit of one filled order given the official result. */
+export function settle(side: "YES" | "NO", contracts: number, avg: number, fee: number, result: "yes" | "no"): { won: boolean; pnl: number } {
+  const won = (side === "YES") === (result === "yes");
+  return { won, pnl: tradeProfit({ contracts, buyPrice: avg, endPrice: settlementPrice(side, result), buyFee: fee }).netUsd };
+}
+
+/**
+ * The sale that closed a buy. A sale is recorded against the FIRST buy of its guard (buyAt), but top-ups of the same market join that guard and are sold with
+ * it, so a buy belongs to the sale of its market that came after it and whose guard started at or before it.
+ */
+function saleOf(sells: LogLine[], l: LogLine): LogLine | undefined {
+  return sells.find((s) => s.ticker === l.ticker && s.mode === l.mode && s.buyAt !== undefined && l.at >= s.buyAt && l.at <= s.at);
+}
+
+export class Ledger {
+  readonly env: string;
+  readonly dir: string;
+  private client: KalshiClient;
+  private cache = new Map<string, Resolved>();
+  private file: string;
+  private lastRefresh = 0;
+  private inflight = false;
+
+  private logName: string;
+  /** Paper trades made before this time were set aside by a reset and no longer count. */
+  paperSince: () => number = () => 0;
+
+  constructor(env: string, dir: string, apiBase: string, fetchImpl?: typeof fetch, logName = "trades.jsonl", cacheName = "ledger-results.json") {
+    this.env = env;
+    this.dir = dir;
+    this.logName = logName;
+    this.client = new KalshiClient({ apiBase, fetchImpl });
+    this.file = join(dir, cacheName);
+    if (existsSync(this.file)) {
+      try {
+        const j = JSON.parse(readFileSync(this.file, "utf8")) as Record<string, Resolved>;
+        for (const [k, v] of Object.entries(j)) this.cache.set(k, v);
+      } catch {}
+    }
+  }
+
+  private readLog(): LogLine[] {
+    const p = join(this.dir, this.logName);
+    if (!existsSync(p)) return [];
+    const out: LogLine[] = [];
+    for (const line of readFileSync(p, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        out.push(JSON.parse(line));
+      } catch {}
+    }
+    return out;
+  }
+
+  /** Look up settlement for windows whose result is not known yet (a few per call; results that are final are cached forever). */
+  async refresh(now = Date.now(), maxLookups = 6): Promise<void> {
+    if (this.inflight || now - this.lastRefresh < 5_000) return;
+    this.inflight = true;
+    this.lastRefresh = now;
+    try {
+      const need: string[] = [];
+      const sellLines = this.readLog().filter((l) => l.kind === "sell");
+      for (const l of this.readLog()) {
+        if (l.kind === "sell" || saleOf(sellLines, l)) continue; // a swing sold early has no settlement to wait for
+        if (l.filled <= 0 || l.avgPrice === null) continue;
+        const c = this.cache.get(l.ticker);
+        if (c?.result) continue;
+        if (c && c.closeMs && c.closeMs > now) continue; // still running: nothing to find out yet
+        if (c && now - c.checkedAt < 15_000) continue;
+        if (!need.includes(l.ticker)) need.push(l.ticker);
+      }
+      let changed = false;
+      for (const t of need.slice(0, maxLookups)) {
+        try {
+          const m = await this.client.market(t);
+          const r: Resolved = { closeMs: Date.parse(m.closeTime) || null, result: m.result === "yes" || m.result === "no" ? m.result : null, checkedAt: now };
+          this.cache.set(t, r);
+          changed = true;
+        } catch {
+          this.cache.set(t, { closeMs: this.cache.get(t)?.closeMs ?? null, result: null, checkedAt: now });
+        }
+      }
+      if (changed) {
+        try {
+          mkdirSync(this.dir, { recursive: true });
+          writeFileSync(this.file, JSON.stringify(Object.fromEntries(this.cache)));
+        } catch {}
+      }
+    } finally {
+      this.inflight = false;
+    }
+  }
+
+  entries(now = Date.now()): LedgerEntry[] {
+    const out: LedgerEntry[] = [];
+    const since = this.paperSince();
+    const lines = this.readLog();
+    const sells = lines.filter((l) => l.kind === "sell");
+    for (const l of lines) {
+      if (l.kind === "sell") continue;
+      if (l.filled <= 0 || l.avgPrice === null) continue;
+      if (l.mode === "paper" && l.at < since) continue;
+      const c = this.cache.get(l.ticker);
+      const fee = l.feeUsd !== null && l.mode === "live" ? l.feeUsd * l.filled : orderFee(l.filled, l.avgPrice);
+      const cost = l.filled * l.avgPrice;
+      let status: LedgerStatus;
+      let pnl: number | null = null;
+      const sale = saleOf(sells, l);
+      if (sale) {
+        // sold early as a swing trade: the profit is what it sold for, after both fees
+        const pr = tradeProfit({ contracts: l.filled, buyPrice: l.avgPrice, endPrice: sale.price ?? 0, buyFee: fee, sellFee: (sale.feeUsd ?? 0) * (sale.contracts && sale.contracts > 0 ? Math.min(1, l.filled / sale.contracts) : 1) });
+        pnl = pr.netUsd;
+        status = pnl > 0 ? "won" : "lost";
+        out.push({ id: `${l.mode}:${l.ticker}:${l.at}`, at: l.at, mode: l.mode, asset: l.asset, ticker: l.ticker, side: l.side, tier: l.tier, contracts: l.filled, requested: l.requested, avgPrice: l.avgPrice, limitPrice: l.limitPrice, feeUsd: pr.feesUsd, costUsd: cost, status, sold: { price: sale.price ?? 0, reason: sale.reason ?? "" }, closeMs: sale.at, result: null, endPrice: pr.endPrice, endedForUsd: pr.endedForUsd, grossUsd: pr.grossUsd, pnlUsd: pnl, roi: pnl / (cost + pr.feesUsd), note: l.note });
+        continue;
+      }
+      let endPrice: number | null = null;
+      let endedFor: number | null = null;
+      let gross: number | null = null;
+      if (c?.result) {
+        const pr = tradeProfit({ contracts: l.filled, buyPrice: l.avgPrice, endPrice: settlementPrice(l.side, c.result), buyFee: fee });
+        status = pr.endPrice === 1 ? "won" : "lost";
+        pnl = pr.netUsd;
+        endPrice = pr.endPrice;
+        endedFor = pr.endedForUsd;
+        gross = pr.grossUsd;
+      } else if (c?.closeMs && c.closeMs <= now) status = "pending";
+      else if (c?.closeMs) status = "open";
+      else status = "pending"; // window details not looked up yet
+      out.push({ id: `${l.mode}:${l.ticker}:${l.at}`, at: l.at, mode: l.mode, asset: l.asset, ticker: l.ticker, side: l.side, tier: l.tier, contracts: l.filled, requested: l.requested, avgPrice: l.avgPrice, limitPrice: l.limitPrice, feeUsd: fee, costUsd: cost, status, closeMs: c?.closeMs ?? null, result: c?.result ?? null, endPrice, endedForUsd: endedFor, grossUsd: gross, pnlUsd: pnl, roi: pnl === null ? null : pnl / (cost + fee), note: l.note });
+    }
+    for (const e of out) e.windowCloseMs = this.cache.get(e.ticker)?.closeMs ?? (Math.floor(e.at / 900_000) + 1) * 900_000;
+    return out.sort((a, b) => b.at - a.at);
+  }
+
+  /** Everything the ledger page needs for one view. */
+  view(mode: "all" | "paper" | "live", now = Date.now()) {
+    const all = this.entries(now);
+    const rows = mode === "all" ? all : all.filter((e) => e.mode === mode);
+    const settled = rows.filter((e) => e.pnlUsd !== null).sort((a, b) => (a.closeMs ?? a.at) - (b.closeMs ?? b.at));
+    let cum = 0;
+    const curve = settled.map((e) => ({ t: e.closeMs ?? e.at, pnl: e.pnlUsd as number, cum: (cum += e.pnlUsd as number) }));
+    const group = (key: (e: LedgerEntry) => string) => {
+      const m = new Map<string, LedgerEntry[]>();
+      for (const e of rows) (m.get(key(e)) ?? m.set(key(e), []).get(key(e))!).push(e);
+      return [...m.entries()].map(([k, v]) => ({ key: k, ...summarize(v) })).sort((a, b) => b.pnlUsd - a.pnlUsd);
+    };
+    const day = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
+    return {
+      env: this.env,
+      mode,
+      now,
+      summary: summarize(rows),
+      byMode: { paper: summarize(all.filter((e) => e.mode === "paper")), live: summarize(all.filter((e) => e.mode === "live")) },
+      byAsset: group((e) => e.asset),
+      byDay: group((e) => day.format(new Date(e.at))).sort((a, b) => (a.key < b.key ? 1 : -1)),
+      curve,
+      entries: rows.slice(0, 500),
+      total: rows.length,
+    };
+  }
+
+  /** Paper trades set aside by the last reset (still in the log, no longer counted). */
+  paperArchived(): number {
+    const since = this.paperSince();
+    return since ? this.readLog().filter((l) => l.mode === "paper" && l.filled > 0 && l.avgPrice !== null && l.at < since).length : 0;
+  }
+
+  /** Money the paper or live bot has made so far and money still riding on undecided windows (cost + fee), for the account figures. */
+  account(mode: "paper" | "live", now = Date.now()) {
+    let realizedUsd = 0;
+    let atWorkUsd = 0;
+    let open = 0;
+    let pending = 0;
+    for (const e of this.entries(now)) {
+      if (e.mode !== mode) continue;
+      if (e.pnlUsd !== null) realizedUsd += e.pnlUsd;
+      else {
+        atWorkUsd += e.costUsd + e.feeUsd;
+        if (e.status === "open") open++;
+        else pending++;
+      }
+    }
+    return { realizedUsd, atWorkUsd, open, pending };
+  }
+
+  /** Small summary for the page header: profit today and all time, and every position that is still undecided. */
+  brief(now = Date.now()) {
+    const all = this.entries(now);
+    const day = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
+    const today = day.format(new Date(now));
+    const lite = (rows: LedgerEntry[]) => {
+      const s = summarize(rows);
+      return { trades: s.trades, wins: s.wins, losses: s.losses, open: s.open, pending: s.pending, winRate: s.winRate, pnlUsd: s.pnlUsd, feesUsd: s.feesUsd };
+    };
+    const mode = (m: "paper" | "live") => {
+      const rows = all.filter((e) => e.mode === m);
+      return { all: lite(rows), today: lite(rows.filter((e) => day.format(new Date(e.closeMs ?? e.at)) === today)) };
+    };
+    return {
+      env: this.env,
+      now,
+      paper: mode("paper"),
+      live: mode("live"),
+      positions: all.filter((e) => e.status === "open" || e.status === "pending").slice(0, 24),
+    };
+  }
+
+  csv(mode: "all" | "paper" | "live", now = Date.now()): string {
+    const rows = this.view(mode, now).entries;
+    const iso = (t: number | null) => (t ? new Date(t).toISOString() : "");
+    const head = ["time_utc", "environment", "mode", "asset", "market", "side", "contracts", "avg_price", "cost_usd", "end_price", "ended_for_usd", "gross_usd", "fee_usd", "status", "result", "closed_utc", "pnl_usd", "roi", "reason"];
+    const q = (s: unknown) => `"${String(s ?? "").replace(/"/g, '""')}"`;
+    const lines = rows.map((e) => [iso(e.at), this.env, e.mode, e.asset, e.ticker, e.side, e.contracts, e.avgPrice.toFixed(4), e.costUsd.toFixed(4), e.endPrice === null ? "" : e.endPrice.toFixed(4), e.endedForUsd === null ? "" : e.endedForUsd.toFixed(4), e.grossUsd === null ? "" : e.grossUsd.toFixed(4), e.feeUsd.toFixed(4), e.status, e.result ?? "", iso(e.closeMs), e.pnlUsd === null ? "" : e.pnlUsd.toFixed(4), e.roi === null ? "" : e.roi.toFixed(4), q(e.note)].join(","));
+    return [head.join(","), ...lines].join("\n") + "\n";
+  }
+}
