@@ -9,6 +9,35 @@ printf '\033]0;Kalshi Trading Bot\007' # the window's title
 
 pause() { read -r -p "Press Return to close this window." _; }
 
+# When the script ends (the bot stopped, or it could not start), this Terminal window closes too instead of showing "[Process completed]".
+# Terminal asks before closing a window that still runs something, so the close is requested from the background, detached from this window,
+# a moment after the script has ended. It finds the window by this script's terminal (tty), so no other Terminal window is touched.
+MY_TTY="$(tty 2>/dev/null)"
+close_this_window() {
+  [ "$TERM_PROGRAM" = "Apple_Terminal" ] || return 0
+  case "$MY_TTY" in /dev/*) ;; *) return 0 ;; esac
+  command -v osascript >/dev/null 2>&1 || return 0
+  perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sh -c '
+    sleep 0.7
+    osascript \
+      -e "on run argv" \
+      -e "tell application \"Terminal\"" \
+      -e "repeat with w in windows" \
+      -e "try" \
+      -e "repeat with t in tabs of w" \
+      -e "if tty of t is (item 1 of argv) then" \
+      -e "close w" \
+      -e "return" \
+      -e "end if" \
+      -e "end repeat" \
+      -e "end try" \
+      -e "end repeat" \
+      -e "end tell" \
+      -e "end run" "$1"
+  ' close-window "$MY_TTY" </dev/null >/dev/null 2>&1 &
+}
+trap close_this_window EXIT
+
 # Node: a script opened from Finder may not see Node's folder (Homebrew, nvm), so look in the usual places too
 if ! command -v node >/dev/null 2>&1; then
   for d in /opt/homebrew/bin /usr/local/bin "$HOME"/.nvm/versions/node/*/bin "$HOME"/.volta/bin; do
