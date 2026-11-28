@@ -379,4 +379,7 @@ function shutdown(why: string): void {
   setTimeout(() => process.exit(0), liveTabs.size ? 300 : 0);
 }
 process.on("SIGINT", () => shutdown("Stopped."));
+// its window was closed (a Mac's Terminal window, or a Windows console window) or it was asked to stop: stop the same way, so its tab closes at once
+process.on("SIGHUP", () => shutdown("Its window was closed: stopped."));
+process.on("SIGTERM", () => shutdown("Stopped."));
 pages.onLastClosed = () => shutdown("The last browser tab was closed: the bot stopped. (Start it again with Start Kalshi Bot or npm start.)");

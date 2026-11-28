@@ -442,3 +442,5 @@ New trader: Default Gambler (key gambler, files trades-gambler.jsonl, gambler-se
 Default Gambler follows Default's lessons: a setup that keeps losing for Default is skipped, and a playbook rule can skip a bet or shrink it. Read only: its bets never change how Default's lessons are scored.
 
 One bot tab at a time: when the bot is opened in a new tab, an older bot tab steps aside (closes itself, or says the bot is open in another tab and stops counting as open), so closing the tab you use always stops the bot. The bot window prints when a tab opens or closes.
+
+Mac: double-click Start Kalshi Bot.command (needs Node 22.18+). First time: right-click > Open if macOS blocks it, and if it was copied from Windows run chmod +x "Start Kalshi Bot.command" once. Ctrl+C or closing the Terminal window stops the bot and closes its tab. .gitattributes keeps the .command file on Unix line endings.

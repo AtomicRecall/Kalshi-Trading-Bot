@@ -1,0 +1,5 @@
+# The Mac launcher (and any shell script) must keep Unix line endings, or macOS cannot run it
+*.command text eol=lf
+*.sh text eol=lf
+# The Windows launcher keeps Windows line endings
+*.cmd text eol=crlf
