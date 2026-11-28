@@ -119,20 +119,20 @@ $("#traders-body").innerHTML = `
   stopAll.title = "Stops every trader at once (real-money stop-losses keep protecting what the bot bought while your key is connected)";
   // Stop all and the shared options sit next to the trader picker
   $("#tr-global").append(stopAll, house.querySelector(".hd-opts"));
-  // the paper balance sits in the page header
+  // the paper balance sits in the trader tab, next to its FAKE MONEY / REAL MONEY buttons (it is the starting amount of every trader's paper account)
   const bal = document.createElement("span");
   bal.className = "hd-bal small";
-  bal.title = "The amount a paper account starts with. Changing it does not delete trades; use Reset to start the P&L over.";
+  bal.title = "The amount every trader's paper (FAKE MONEY) account starts with. Changing it does not delete trades; use Reset to start the P&L over.";
   const lab = house.querySelector("#c-bal").closest("label");
-  lab.firstChild.textContent = "📝 Paper balance $ ";
+  lab.firstChild.textContent = "📝 Paper starting balance $ ";
   bal.append(lab, house.querySelector("#c-bal-set"));
-  document.querySelector("header.top .brand").append(bal);
   // the explanation of the traders now sits in each trader's own tab ("About this trader"); this card only keeps the message line, out of sight
   top.append(house.querySelector("#c-msg"));
   top.hidden = true;
   // the picked trader's own controls: its clock and its two buttons
   const ctrl = $("#trader-ctrl");
   ctrl.append(house.querySelector("#hd-clock"), house.querySelector("#hd-buttons"));
+  $("#hd-buttons").append(bal);
   // its stop-loss and take-profit sit at the bottom
   $("#trader-risk").append(house.querySelector("#hd-stopcfg"), house.querySelector("#hd-tpcfg"));
 }
