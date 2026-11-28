@@ -70,7 +70,8 @@ function paint() {
   for (const [k] of TRADERS) for (const p of (state[k] && state[k].positions) || []) if (p.phase === "open") chips.push(chip(k, p));
   ready();
   const html = chips.length
-    ? `<div class="fl-row"><span class="dim small"><b>POSITIONS</b> · ${chips.length} active</span>${chips.join("")}</div>`
+    // the positions fill the header column by column: down first, then the next column to the right (scrolls sideways if they do not all fit)
+    ? `<div class="fl-row"><span class="dim small"><b>POSITIONS</b> · ${chips.length} active</span></div><div class="fl-grid">${chips.join("")}</div>`
     : '<div class="fl-row"><span class="dim small">No active positions.</span></div>';
   if (html === last) return;
   last = html;

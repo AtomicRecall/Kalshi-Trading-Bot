@@ -625,4 +625,8 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .hd-shard .shard-warn .btn { margin-left: 6px; }
 
 /* the header stays on screen, so its list of open positions never grows taller than a few lines: it scrolls instead */
-.top > .fl { max-height: 118px; overflow-y: auto; overscroll-behavior: contain; }
+.top > .fl { max-height: 118px; overflow: hidden; }
+/* the open positions: column by column, three to a column (down first, then right), as many as the header has room for; sideways scroll when there are more columns than room */
+.fl-grid { display: grid; grid-auto-flow: column; grid-template-rows: repeat(3, auto); grid-auto-columns: max-content; gap: 4px 10px; align-content: start; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain; padding-bottom: 2px; }
+.fl-grid .fl-p { white-space: nowrap; }
+@media (max-width: 640px) { .fl-grid { grid-auto-flow: row; grid-template-rows: none; grid-auto-columns: auto; } .fl-grid .fl-p { white-space: normal; } .top > .fl { overflow-y: auto; } }

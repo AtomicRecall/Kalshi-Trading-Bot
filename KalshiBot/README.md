@@ -448,3 +448,7 @@ Mac: double-click Start Kalshi Bot.command (needs Node 22.18+). First time: righ
 Default Gambler is now an exact copy of Default (same prediction, checks, lessons read only, warning-sign rule, take-profit seeded from Default, stop-loss, top-ups) except the buy: instead of buying only contracts priced right, it bets big on its UP / DOWN call - up to twice Default per-market share (max 30%), a quarter of that at a lean and all of it from 80% sure - at any price up to 98 cents with 3 cents of room.
 
 Closing the last bot tab now stops the bot (and closes its window) 3 seconds later instead of 8.
+
+Header positions fill the left side column by column (three per column, down first, then right), scrolling sideways when there are more than fit.
+
+Mac: when the bot stops (Ctrl+C, the tab closed, or it could not start), Start Kalshi Bot.command closes its own Terminal window instead of leaving [Process completed]. It asks Terminal (via osascript, detached so Terminal does not prompt) to close only the window on its own tty.
