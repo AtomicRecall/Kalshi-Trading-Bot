@@ -2,7 +2,7 @@
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x) => (x == null ? "—" : "$" + Number(x).toFixed(2));
 const cents = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
-const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️", amalgam: "🧬", gambler: "🎲" };
+const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️", gambler: "🎲" };
 
 /** "2m 05s", "40s". */
 export const mmss = (s) => (s == null ? "" : s <= 0 ? "0s" : (s >= 60 ? Math.floor(s / 60) + "m " + String(Math.round(s % 60)).padStart(2, "0") : String(Math.round(s))) + "s");
@@ -27,11 +27,10 @@ export function status(r) {
   return { cls: "no", text: "NOT NOW" };
 }
 
-/** The reason, without what the line already shows (Amalgamation repeats its own call in front of it). */
+/** The reason, without what the line already shows. */
 export function whyText(bot, r) {
   if (r.step === "buy") return "every check passed";
   let t = r.reason || "";
-  if (bot.key === "amalgam") t = t.replace(/^Its own mind says [^)]*\)\.?\s*/, "").replace(/^,?\s*but /, "");
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
@@ -57,7 +56,6 @@ export function nextStep(bot, r) {
     case "time":
       if (k === "sniper" || k === "spicy") return s > 300 ? `Wait ${mmss(s - 300)}: it only buys in the last 5 minutes.` : "Too close to the close this window: next window.";
       if (k === "sniper2") return s >= 120 ? `Wait ${mmss(s - 120)}: it only buys with under 2 minutes left.` : "Too close to the close this window: next window.";
-      if (k === "amalgam") return s > 840 ? `Wait ${mmss(s - 840)}: it decides from 14 minutes before the close.` : "Under a minute left: next window.";
       return "Wait for the right time in the window.";
     case "graph":
       return "Needs the projected price graph (it appears once enough price history is in).";
@@ -66,7 +64,6 @@ export function nextStep(bot, r) {
     case "agree":
       return "Needs the projected paths and the prediction to point the same way.";
     case "price": {
-      if (k === "amalgam") return "Needs someone selling that side between 10¢ and 95¢.";
       if (/waiting until the last 2\.5 minutes/.test(t) && s != null) return `Wait ${mmss(s - 150)}: below 87¢ it only buys in the last 2.5 minutes.`;
       return "Needs the winning side to cost between 80¢ and 99¢.";
     }
@@ -84,14 +81,6 @@ export function nextStep(bot, r) {
     }
     case "line":
       return "Needs the coin on the winning side of the target line.";
-    case "mind": {
-      const m = grab(/at (\d+)%.*needs (\d+)%/, t);
-      return m ? `Its own call is ${m[0]}% sure: it needs ${m[1]}% before it asks the other traders.` : "Its own call needs to be surer.";
-    }
-    case "council": {
-      const m = grab(/That is (\d+)% of the trust; it needs (\d+)%/, t);
-      return m ? `Needs more of the other traders to call it a good trade: ${m[0]}% of the trust agrees, ${m[1]}% needed.` : "Needs more of the other traders to agree.";
-    }
     case "cash":
       return "Needs more cash or room in the account (its money is at work elsewhere).";
     case "profit":

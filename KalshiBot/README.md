@@ -452,3 +452,5 @@ Closing the last bot tab now stops the bot (and closes its window) 3 seconds lat
 Header positions fill the left side column by column (three per column, down first, then right), scrolling sideways when there are more than fit.
 
 Mac: when the bot stops (Ctrl+C, the tab closed, or it could not start), Start Kalshi Bot.command closes its own Terminal window instead of leaving [Process completed]. It asks Terminal (via osascript, detached so Terminal does not prompt) to close only the window on its own tty.
+
+Amalgamation is removed (its trader, council, tests and every list it was in; its old files in data stay untouched). Header positions: grouped into one faint box per 15-minute window with that window's countdown in the top left; each position shows the trader, paper or real money, what it holds and what that cost, and ahead / behind (no sell-now price, no per-position timer). The Machine Learning button sits under DEMO / REAL.

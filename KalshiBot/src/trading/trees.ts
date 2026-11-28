@@ -60,14 +60,5 @@ export const TREES: Record<string, TreeStep[]> = {
     { id: "line", label: "Price on that side of the line" },
     { id: "sure", label: "Model above its learned threshold" },
     ...TAIL,
-  ],
-  amalgam: [
-    ...COMMON,
-    { id: "time", label: "14 to 1 minutes before the close" },
-    { id: "holding", label: "Not already holding this window" },
-    { id: "mind", label: "Its own mind sure enough (58%+)" },
-    { id: "price", label: "Price 10-95¢" },
-    { id: "council", label: "Enough trusted traders say good trade" },
-    ...TAIL,
-  ],
+  ]
 };

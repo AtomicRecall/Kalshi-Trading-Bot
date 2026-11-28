@@ -26,7 +26,6 @@ export function sniperCard(e, snap = "", who = "sniper") {
     // the stop-loss and take-profit parts: from the trade's take-profit replays when it has them (Spicy Sniper), else from the journal
     e.stopLesson && e.stopLesson.length ? '<div class="small"><b>🛑 Stop-loss</b></div>' + lines(e.stopLesson) : r.stop && r.stop.lines && r.stop.lines.length ? '<div class="small"><b>🛑 Stop-loss</b></div>' + lines(r.stop.lines) : "",
     e.tpLesson && e.tpLesson.length ? '<div class="small"><b>💰 Take-profit</b></div>' + lines(e.tpLesson) : r.how === "take-profit" ? '<div class="small"><b>💰 Take-profit</b></div>' + lines([r.happened, r.next]) : "",
-    e.councilLesson && e.councilLesson.length ? '<div class="small"><b>🧬 The council</b></div>' + lines(e.councilLesson) : "",
     r.call && r.call.length ? '<div class="small"><b>' + (r.verdict === "good" ? "✅ Win" : "❌ Loss") + " / prediction</b></div>" + lines(r.call) : '<div class="small">' + esc(r.next) + (r.changes.length ? " <b>Applied:</b> " + r.changes.map(esc).join("; ") + "." : "") + "</div>"
   );
   bits.push(copyBtn({ who, mode: e.mode, ticker: e.ticker, side: e.side, contracts: e.contracts, at: e.at, closeMs: e.closeMs, asset: e.asset, price: e.entry }));

@@ -11,7 +11,6 @@ import { orderFee } from "../kalshi/fees.ts";
 import { settlementPrice, tradeProfit } from "../ledger/profit.ts";
 import { SniperJournal, type SniperCheck } from "./sniperjournal.ts";
 import { TakeProfit, PAPER_TP, SPICY_TP } from "./takeprofit.ts";
-import { AM, Council } from "./amalgamation.ts";
 import { WarnGate, LATE_SECS, HIGH_PRICE, judge } from "./warngate.ts";
 import { signAt, minuteMove, SHARP_SD, BROAD_MIN } from "../analysis/snapshots.ts";
 import { windowGate } from "../windowclock.ts";
@@ -118,16 +117,13 @@ export interface TraderDeps {
   dipGuard?: boolean;
   /** The "Sniper" algorithm: only the last 5 minutes, only contracts priced 88-99¢, only when the projected graph is aligned with the prediction. Paper, or real money when you start it that way (buy-only, same rules).
    *  "spicy" is Spicy Sniper: Sniper's brain, but 95% sure is enough for it and it bets 2.5x as much (SPICY_CONF, spicyLimits).
-   *  "amalgam" is Amalgamation: its own call, bought when enough of the other traders call it a good trade (amalgamation.ts). */
-  sniper?: "sniper" | "sniper2" | "spicy" | "amalgam";
+   */
+  sniper?: "sniper" | "sniper2" | "spicy";
   /**
    * Default Gambler: Default exactly (its checks, lessons, warning-sign rule, take-profit, stop-loss, top-ups), except the buy: instead of only buying a
    * contract that is priced right, it bets big on its UP / DOWN call at whatever sellers ask, up to 98¢ (see gambleCandidate in strategy.ts).
    */
   gamble?: boolean;
-  /** Amalgamation ("amalgam"): the other traders it asks for their opinion before a buy, and where it keeps what it has learned about them. */
-  advisers?: () => { key: string; name: string; trader: Trader }[];
-  councilPath?: string | null;
   /** Where the Sniper journal (each Sniper trade, why, what happened, what to think next time) is kept. */
   sniperJournalPath?: string;
   /** Where this trader's warning-sign gate keeps its record (see warngate.ts). */
@@ -366,8 +362,6 @@ export class Trader {
   gate: WarnGate;
   /** The take-profit and what it has learned: Paper's (first-5-minute buys), Spicy Sniper's (every buy, never above 99¢); null on the other traders. */
   tp: TakeProfit | null;
-  /** Amalgamation only: the other traders' answers, how much each is trusted and how much agreement it needs (see amalgamation.ts). */
-  council: Council | null;
   private inflight = false;
   private refreshing = false;
   private deps: TraderDeps;
@@ -376,8 +370,7 @@ export class Trader {
     this.deps = deps;
     const tpRules = deps.sniper === "spicy" ? SPICY_TP : !deps.sniper ? PAPER_TP : null;
     this.tp = deps.takeProfit && tpRules ? new TakeProfit(deps.takeProfitPath ?? null, () => this.now(), tpRules) : null;
-    this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : deps.sniper === "amalgam" ? "amalgam" : "sniper");
-    this.council = deps.sniper === "amalgam" ? new Council(deps.councilPath ?? null, () => this.now()) : null;
+    this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : "sniper");
     if (deps.sniper === "spicy") this.snj.capP = SPICY_CONF;
     this.gate = new WarnGate(deps.warnGatePath ?? null, () => this.now());
     this.loadLog();
@@ -778,133 +771,7 @@ export class Trader {
     return chartMove(sr.slice(lastT - secs * 1000, lastT), lastT, secs, this.unitOf(symbol, sr, lastT));
   }
 
-  /**
-   * What this trader thinks of buying `side` of the coin's current market right now, by its own way of thinking and with what it has learned, for
-   * Amalgamation to weigh. It answers the question "is this a good trade?", not "would I buy it this second": its own timetable, price band, cash and
-   * positions are left out, so each trader can be asked at any time in the window.
-   *  - Paper: its prediction is for that side and is worth more than the price plus the fee (expected profit).
-   *  - Sniper / Spicy Sniper: every projection line and the price stay on that side of the line, clear enough for the time left, and the model is as
-   *    sure as it asks for at that time (Spicy Sniper never asks for more than 95%).
-   *  - Sniper 2: the price is on that side of the line and the model's chance reaches its learned threshold.
-   */
-  opinion(symbol: string, side: Side): { good: boolean; why: string } {
-    const bad = (why: string) => ({ good: false, why });
-    const ok = (why: string) => ({ good: true, why });
-    const rt = this.deps.getAsset(symbol);
-    const sig = rt?.engine.signal;
-    const m = rt?.engine.contract?.market;
-    if (!rt || !sig || !m) return bad("it has no data to judge with");
-    const secs = Math.max(0, Math.min(sig.secondsToClose, (Date.parse(m.closeTime) - this.now()) / 1000));
-    const pSide = side === "YES" ? sig.p : 1 - sig.p;
-    const pc = (v: number) => `${(v * 100).toFixed(0)}%`;
-    const strike = rt.engine.contract?.strikeGraph ?? m.strike;
-    const sd = sig.sd;
-    const k = this.deps.sniper;
-    if (!k) {
-      const book = rt.collector.bookFor(m.ticker);
-      const q = book ? this.quotes(book) : null;
-      const ask = q ? (side === "YES" ? q.askYes : q.askNo) : null;
-      if (ask === null) return bad(`no ${side} price on offer`);
-      if (pSide < 0.53) return bad(`its prediction gives ${side} only ${pc(pSide)}`);
-      const ev = pSide - ask - orderFee(100, ask) / 100;
-      return ev > 0 ? ok(`its prediction gives ${side} ${pc(pSide)}, more than the ${Math.round(ask * 100)}¢ price plus the fee: +${(ev * 100).toFixed(1)}¢ expected a contract`) : bad(`its prediction gives ${side} ${pc(pSide)}, not more than the ${Math.round(ask * 100)}¢ price plus the fee: no expected profit`);
-    }
-    if (k === "sniper" || k === "spicy") {
-      if (strike === null || strike === undefined || !sd || !(sd > 0)) return bad("no projected graph to check against");
-      const mg = this.lineMargins(rt, sig, strike, secs, side);
-      if (!mg) return bad("no projected graph to check against");
-      if (!(mg.med > 0 && mg.band > 0 && mg.extreme > 0 && (mg.ghost === null || mg.ghost > 0) && (mg.now === null || mg.now > 0))) return bad(`the projection lines and the price do not all stay on the ${side} side of the line`);
-      const need = this.sniperNeed(secs, this.snj.params);
-      const obv = Math.min(mg.med, mg.band, mg.extreme, mg.now ?? Infinity, mg.ghost ?? Infinity) / sd;
-      const reqObv = need.timeFactor * need.mult;
-      if (obv < reqObv) return bad(`every line is on the ${side} side but only ${obv.toFixed(2)} SD clear of the line: with ${Math.round(secs)}s left it wants ${reqObv.toFixed(2)}`);
-      const needP = k === "spicy" ? Math.min(need.minP, SPICY_CONF) : need.minP;
-      if (pSide < needP) return bad(`every line is on the ${side} side, but the model is ${(pSide * 100).toFixed(1)}% sure and it wants ${(needP * 100).toFixed(1)}% with ${Math.round(secs)}s left`);
-      return ok(`every projection line stays on the ${side} side, ${obv.toFixed(2)} SD clear (wants ${reqObv.toFixed(2)}), model ${(pSide * 100).toFixed(1)}% sure (wants ${(needP * 100).toFixed(1)}%)`);
-    }
-    if (k === "sniper2") {
-      const px = sig.price0;
-      if (strike === null || strike === undefined || px === null || px === undefined || !sd || !(sd > 0)) return bad("no price or target to measure from");
-      const dist = ((side === "YES" ? 1 : -1) * (px - strike)) / sd;
-      const minP = this.snj.params.minP;
-      if (dist <= 0) return bad(`the price is on the wrong side of the line for ${side} (${dist.toFixed(2)} SD)`);
-      return pSide >= minP ? ok(`the price is ${dist.toFixed(2)} SD on the ${side} side of the line and the model is ${pc(pSide)} sure (it wants ${pc(minP)})`) : bad(`the price is on the ${side} side but the model is only ${pc(pSide)} sure (it wants ${pc(minP)})`);
-    }
-    return bad("it does not give opinions");
-  }
-
-  /**
-   * AMALGAMATION (see amalgamation.ts): its own mind picks a side (the model's chance, nudged by the coin's trend), then every other trader is asked
-   * whether that is a good trade. It buys when the trusted share of "good trade" answers reaches what it has learned to need, and holds to the end
-   * under the usual stop-loss. Every call of its own mind is remembered with the answers, bought or not, so the result can teach it whom to trust and
-   * how much agreement to ask for.
-   */
-  private tryAmalgam(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
-    const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
-    const no = (step: string, reason: string, state: PlanRow["state"] = "no-call", side?: Side) => rows.push({ step, asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose, ...(side ? { side } : {}) });
-    const council = this.council;
-    if (!council) return no("time", "no council");
-    const secs = sig.secondsToClose;
-    const pc = (v: number) => `${Math.round(v * 100)}%`;
-    const cents = (v: number) => `${Math.round(v * 100)}¢`;
-    if (secs > AM.maxSecs || secs < AM.minSecs) return no("time", secs > AM.maxSecs ? `the window has just opened: it decides from ${Math.round(AM.maxSecs / 60)} minutes before the close (${Math.round(secs)}s left)` : "under a minute left: too late to ask around");
-    const ms = this.marketState(m.ticker, x.planMode);
-    if (ms.exposure > 0) return no("holding", "already holding this window", "at-target");
-    if (x.planMode === "live" && ms.conflict) return no("holding", ms.conflict, "blocked");
-    // 1) its own mind: the model's chance, nudged by the coin's trend over the last minute
-    const up = this.coinMove(symbol, rt, AM.trendSecs);
-    const nudge = up === null ? 0 : AM.trendNudge * Math.max(-AM.trendCap, Math.min(AM.trendCap, up));
-    const pUp = Math.max(0.01, Math.min(0.99, pUse + nudge));
-    const side: Side = pUp >= 0.5 ? "YES" : "NO";
-    const pOwn = side === "YES" ? pUp : 1 - pUp;
-    const mind = `Its own mind says ${side} at ${pc(pOwn)} (model ${pc(side === "YES" ? pUse : 1 - pUse)}${up === null ? ", no trend read" : `, the coin moved ${Math.abs(up).toFixed(2)} one-minute moves ${up >= 0 ? "up" : "down"} in ${AM.trendSecs} s`})`;
-    if (pOwn < AM.minP) return no("mind", `${mind}: it needs ${pc(AM.minP)} before it asks the other traders`);
-    const q = this.quotes(book);
-    const ask = side === "YES" ? q.askYes : q.askNo;
-    if (ask === null) return no("price", `${mind}, but there is no ${side} price on offer`, "no-call", side);
-    if (ask < AM.askMin || ask > AM.askMax) return no("price", `${mind}, but ${side} costs ${cents(ask)}: it pays between ${cents(AM.askMin)} and ${cents(AM.askMax)}`, "no-call", side);
-    // 2) ask every other trader whether this is a good trade, and weigh the answers by how much each is trusted
-    const answers = (this.deps.advisers?.() ?? []).map((a) => ({ key: a.key, name: a.name, ...a.trader.opinion(symbol, side) }));
-    if (!answers.length) return no("council", "there are no other traders to ask", "blocked", side);
-    const w = council.weigh(answers);
-    const closeMs = Date.parse(m.closeTime);
-    const snap = { asset: symbol, ticker: m.ticker, side, ask, secsLeft: secs, closeMs, pOwn, votes: w.votes, share: w.share, need: w.need };
-    const list = (good: boolean) => w.votes.filter((v) => v.good === good).map((v) => `${v.name} (${pc(v.trust)})`).join(", ") || "nobody";
-    const tally = `Good trade: ${list(true)}. Not a good trade: ${list(false)}. That is ${pc(w.share)} of the trust; it needs ${pc(w.need)}`;
-    if (!w.pass) {
-      if (this.mode !== "off") council.note(snap);
-      no("council", `${mind}. ${tally}: not buying`, "blocked", side);
-      rows[rows.length - 1].votes = w.votes.map(({ name, good, why, trust }) => ({ name, good, why, trust }));
-      return;
-    }
-    // 3) how much: the risk level's share of its account in one market, under its cap on money at work
-    const rp = RISK_PRESETS[this.cfg.risk];
-    const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
-    const spend = Math.min(acct.cashUsd, room, acct.equityUsd * rp.perMarket);
-    const n = roundQty(spend / (ask + 0.01), this.cfg.partial);
-    if (n < qtyStep(this.cfg.partial)) return no("cash", "not enough cash or room for a contract", "blocked", side);
-    const fee = orderFee(n, ask) / n;
-    if (1 - ask - fee <= 0) return no("profit", `${side} at ${cents(ask)} plus the fee leaves no profit even if it wins`, "no-call", side);
-    if (this.cfg.requireEdge && pOwn - ask - fee <= 0) {
-      if (this.mode !== "off") council.note(snap);
-      no("profit", `${mind}. ${tally}, but ${side} at ${cents(ask)} plus the fee is above its own ${pc(pOwn)} chance: no expected profit (only buy when profit is expected is on)`, "blocked", side);
-      rows[rows.length - 1].votes = w.votes.map(({ name, good, why, trust }) => ({ name, good, why, trust }));
-      return;
-    }
-    if (this.mode !== "off") council.note({ ...snap, final: true });
-    const stopBid = this.stopAt(ask, stopFor(ask));
-    const checks: SniperCheck[] = [
-      { name: `its own mind: ${side} at ${pc(pOwn)}`, ok: true, detail: `model ${pc(side === "YES" ? pUse : 1 - pUse)}${up === null ? "" : `, coin ${up >= 0 ? "+" : ""}${up.toFixed(2)} one-minute moves in ${AM.trendSecs} s`}; needs ${pc(AM.minP)}` },
-      ...w.votes.map((v) => ({ name: `${v.name} (trusted ${pc(v.trust)}): ${v.good ? "good trade" : "not a good trade"}`, ok: v.good, detail: v.why })),
-      { name: `enough of the council agrees: ${pc(w.share)} of the trust`, ok: true, detail: `needs ${pc(w.need)}` },
-    ];
-    const reason = `AMALGAMATION: ${Math.round(secs)}s left, ${side} at ${cents(ask)}. ${mind}. ${tally}: buying. Stake $${spend.toFixed(2)}, ${Math.round((spend / acct.equityUsd) * 100)}% of its account. ${this.cfg.stopLoss ? `${this.stopWords(stopBid, true)}` : "No stop-loss (switched off)"}; otherwise held to the end.`;
-    const votes = w.votes.map(({ name, good, why, trust }) => ({ name, good, why, trust }));
-    this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide: pOwn, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike: rt.engine.contract?.strikeGraph ?? m.strike ?? 0, tightest: null, fav: sig.favSigma ?? null, noThesis: true });
-    rows[rows.length - 1].votes = votes;
-  }
-
-  /** Queue a Sniper buy (shared by the Snipers and Amalgamation). */
+  /** Queue a Sniper buy (shared by the Snipers). */
   private queueSniper(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], o: { symbol: string; m: { ticker: string }; book: NonNullable<ReturnType<Collector["bookFor"]>>; ask: number; side: Side; n: number; spend: number; pSide: number; pUse: number; secs: number; sig: NonNullable<Engine["signal"]>; note0: { patterns: PatternNote[]; context: string[] }; closeMs: number; reason: string; checks: SniperCheck[]; stopBid: number; strike: number; tightest: number | null; fav: number | null; noThesis?: boolean }) {
     const { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike } = o;
     const plan = { action: "buy" as const, side, contracts: n, limitPrice: Math.min(0.99, Math.round((ask + 0.01) * 100) / 100), expectedAvg: ask, costUsd: n * ask } as Extract<BuyPlan, { action: "buy" }>;
@@ -1365,7 +1232,6 @@ export class Trader {
     this.tp?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     if (this.deps.sniper) this.snj.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     this.gate.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
-    this.council?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     const mode = this.mode;
     // Keep the account fresh whenever a key is connected, so even the OFF preview reflects your real cash and orders.
     if (this.client && !this.refreshing) {
@@ -1426,7 +1292,7 @@ export class Trader {
         continue;
       }
       if (this.deps.sniper) {
-        if (book) (this.deps.sniper === "sniper2" ? this.trySniper2 : this.deps.sniper === "amalgam" ? this.tryAmalgam : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
+        if (book) (this.deps.sniper === "sniper2" ? this.trySniper2 : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
         else rows.push({ step: "book", asset: symbol, ticker: m.ticker, state: "waiting", reason: "no fresh order book", secondsToClose: sig.secondsToClose });
         continue;
       }
@@ -1576,7 +1442,6 @@ export class Trader {
         this.guards.set(ticker, { mode: "paper", ticker, asset, side: d.side, contracts, entry, stopBid: joinStop && g && !g.noStop ? this.stopAt(entry, Math.max(0.01, entry - (g.entry - g.stopBid))) : this.stopAt(entry, sn ? sn.stopBid : stopFor(entry)), closeMs: ctx.closeMs, buyAt: g?.buyAt ?? base.at, thesis: g?.thesis ?? (sn && sn.thesis !== false ? { strike: sn.strike } : undefined), tp: stop.tp || g?.tp, ...(stop.noStop && (!g || g.noStop) ? { noStop: true } : {}) });
       }
       if (track) this.tp!.open({ at: base.at, mode: "paper", asset, ticker, side: d.side, contracts: f.filled, entry: f.avgPrice!, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, levelCents: tpOn ? tpLevel : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}) });
-      if (sn && f.filled > 0) this.council?.bought(ticker);
       if (sn && f.filled > 0 && f.avgPrice !== null) this.snj.open({ at: base.at, mode: "paper", asset, ticker, side: d.side, contracts: f.filled, entry: f.avgPrice, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}), tpBid: tpAt, why: sn.why, checks: sn.checks, favSigma: sn.favSigma, pSide: sn.pSide, tightest: sn.tightest });
       this.learnFrom(base, f.filled, f.avgPrice, null, ctx, d);
       return;
@@ -1658,7 +1523,6 @@ export class Trader {
       if (track) this.tp!.open({ at: base.at, mode: "live", asset, ticker, side: d.side, contracts: r.filled, entry: r.avgPrice!, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, levelCents: tpOn ? tpLevel : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}) });
       if (stop && r.avgPrice !== null) this.addLiveGuard(ticker, asset, d.side, r.filled, r.avgPrice, base.at, stop);
       this.learnFrom(base, r.filled, r.avgPrice, r.feePaid, ctx, d);
-      if (sn && r.filled > 0) this.council?.bought(ticker);
       if (sn && r.filled > 0 && r.avgPrice !== null) this.snj.open({ at: base.at, mode: "live", asset, ticker, side: d.side, contracts: r.filled, entry: r.avgPrice, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}), tpBid: tpAt, why: sn.why, checks: sn.checks, favSigma: sn.favSigma, pSide: sn.pSide, tightest: sn.tightest });
       void this.refreshAccount();
     } catch (e) {
