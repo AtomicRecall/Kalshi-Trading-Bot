@@ -292,13 +292,11 @@ const ABOUT = {
 <li>It bets 2.5× Sniper's stake, with more of its account at work at once.</li>
 <li>Every buy gets a take-profit (never above 99¢): it banks a win once the bid reaches a target it learns.</li>
 <li>Until it has trades of its own it starts from what Sniper has learned; after that it learns only from itself.</li></ul>`,
-  gambler: `<p><b>🎲 Default Gambler</b> bets on the prediction the way you bet in the Kalshi app: it decides whether the coin will finish UP or DOWN, then puts money on that side.</p>
-<ul><li>Once per coin per window: the first moment the prediction is at least 60% sure of a side, it bets on it (not in the last 30 seconds).</li>
-<li>The stake grows with how sure it is (the same curve as Default): a small bet at 60%, its full share of the account for one market at 95%+.</li>
-<li>It buys at whatever sellers are asking, walking up the offers until the stake is spent, like "put $X on it" in the app (partial contracts when that option is on).</li>
-<li>Its only price rule: never at 99¢ or more, where even a right call pays nothing after the fee. No profit-edge limit, no waiting for dips, no warning-sign rule, no top-ups.</li>
-<li>It follows Default's lessons: a setup that has kept losing for Default is skipped, and a rule from Default's playbook can skip a bet or make it smaller. It only reads them: its own bets never change Default's lessons.</li>
-<li>It holds every bet to the end: its stop-loss starts off (you can switch it on below). A right call pays $1 a contract; a wrong one loses what it paid, so at high prices one miss costs many wins.</li></ul>`,
+  gambler: `<p><b>🎲 Default Gambler</b> is an exact copy of Default, except how it buys: Default only buys a contract that is priced right for its prediction; the Gambler bets big on the prediction itself, UP or DOWN, at whatever the price is.</p>
+<ul><li>Everything else is Default's: the same prediction, the same checks (clear of 50/50, price on the predicted side unless super sure, settled after a sudden move), Default's lessons, the warning-sign rule, the take-profit on early buys, the stop-loss, and topping a market up over several buys.</li>
+<li>The bet: up to twice Default's per-market share of the account (at most 30%), growing with how sure the call is: a quarter of that at a lean, all of it from 80% sure.</li>
+<li>Any price up to 98¢, with 3¢ of room for the price to move; never 99¢ or more, where even a right call pays nothing after the fee. No profit-edge limit.</li>
+<li>It follows Default's lessons without teaching them: its bets never change Default's lessons.</li></ul>`,
   amalgam: `<p><b>🧬 Amalgamation</b> makes its own call, then asks the other four traders whether it is a good trade.</p>
 <ul><li>Its own mind: the model's chance, nudged by the coin's move over the last minute. It needs to be 58%+ sure of a side before it asks anyone.</li>
 <li>It decides from 14 minutes before the close until 1 minute before, and pays between 10¢ and 95¢.</li>

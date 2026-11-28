@@ -35,6 +35,10 @@ const SNIPER: TreeStep[] = [
 ];
 
 export const TREES: Record<string, TreeStep[]> = {
+  // Default Gambler: Default's checks, with the buy steps of a bet on the call (any price under 99¢)
+  get gambler(): TreeStep[] {
+    return TREES.paper.map((s) => (s.id === "edge" ? { ...s, label: "Stake for the bet (any price under 99¢)" } : s.id === "size" ? { ...s, label: "Bet can be filled under 99¢" } : s.id === "buy" ? { ...s, label: "BET" } : s));
+  },
   paper: [
     ...COMMON,
     { id: "call", label: "Prediction clear of 50/50" },
@@ -56,19 +60,6 @@ export const TREES: Record<string, TreeStep[]> = {
     { id: "line", label: "Price on that side of the line" },
     { id: "sure", label: "Model above its learned threshold" },
     ...TAIL,
-  ],
-  gambler: [
-    { id: "data", label: "Market data ready" },
-    { id: "clock", label: "This 15-minute window's market" },
-    { id: "done", label: "Not already sold out of this window" },
-    { id: "book", label: "Fresh order book" },
-    { id: "time", label: "At least 30 seconds left" },
-    { id: "holding", label: "No bet on this window yet" },
-    { id: "sure", label: "Prediction at least 60% sure" },
-    { id: "price", label: "Someone selling that side under 99¢" },
-    { id: "lessons", label: "Default's lessons allow it" },
-    { id: "cash", label: "Stake and cash for the bet" },
-    { id: "buy", label: "BET" },
   ],
   amalgam: [
     ...COMMON,

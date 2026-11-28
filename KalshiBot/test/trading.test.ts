@@ -458,48 +458,48 @@ test("automatic move to the crypto shard: on, a refused order gets the cash move
   }
 });
 
-test("Default Gambler bets on the prediction like the app: once per coin per window from 60% sure, at whatever the price is under 99c", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "gambler-"));
+test("Default Gambler is Default with a big bet on the call: the same checks, any price under 99c, a bigger stake", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gamble-"));
   try {
     let t = 1_700_000_000_000;
-    const run = async (p: number, bk: OrderBook, ticks = 3) => {
+    const run = async (gamble: boolean, p: number, bk: OrderBook) => {
       const a = fakeAsset(p, bk, "T-BTC");
-      const tr = new Trader({ getAsset: () => a, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `g${Math.random()}.jsonl`), now: () => t, sniper: "gambler" });
+      const tr = new Trader({ getAsset: () => a, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `g${Math.random()}.jsonl`), now: () => t, gamble });
       tr.setMode("paper");
-      for (let k = 0; k < ticks; k++) { t += 7000; await tr.tick(); await new Promise((r) => setTimeout(r, 5)); }
+      t += 7000;
+      await tr.tick();
+      await new Promise((r) => setTimeout(r, 5));
       return tr;
     };
-    // 80% UP, YES at 44c: one bet on YES, and no second bet in the same window
-    const yes = await run(0.8, deepNo);
-    assert.equal(yes.log.length, 1);
-    assert.equal(yes.log[0].side, "YES");
-    assert.ok(yes.log[0].filled > 0);
-    assert.match(yes.log[0].note, /DEFAULT GAMBLER: the prediction is 80% UP, so it bets on YES/);
-    assert.match(yes.plan.find((r) => r.asset === "BTC")!.reason, /one bet per coin per window/);
-    // a high price does not stop it (no profit-edge limit): YES at 96c with an 80% call still gets a bet
-    const dear = await run(0.8, book([], [[0.04, 500]]), 1);
-    assert.equal(dear.log.length, 1);
-    assert.ok(dear.log[0].avgPrice! >= 0.95);
+    // the same call at a good price: both buy YES, the Gambler puts much more on it
+    const def = await run(false, 0.8, deepNo);
+    const gam = await run(true, 0.8, deepNo);
+    assert.equal(def.log[0].side, "YES");
+    assert.equal(gam.log[0].side, "YES");
+    assert.ok(gam.log[0].requested > def.log[0].requested * 1.4, `${gam.log[0].requested} vs ${def.log[0].requested}`);
+    assert.match(gam.log[0].note, /bets on UP: the prediction is 80% UP/);
+    // a high price: Default will not buy a contract that is not priced right, the Gambler still bets on the call
+    const dear = book([], [[0.04, 500]]); // YES at 96c
+    assert.equal((await run(false, 0.8, dear)).log.length, 0);
+    const g96 = await run(true, 0.8, dear);
+    assert.equal(g96.log.length, 1);
+    assert.ok(g96.log[0].avgPrice! >= 0.95);
     // 99c: nothing to win, no bet
-    const top = await run(0.97, book([], [[0.005, 500]]), 1);
+    const top = await run(true, 0.97, book([], [[0.005, 500]]));
     assert.equal(top.log.length, 0);
     assert.match(top.plan[0].reason, /99¢ even a right call pays nothing/);
-    // under 60% sure: no bet
-    const meh = await run(0.55, deepNo, 1);
-    assert.equal(meh.log.length, 0);
-    assert.match(meh.plan[0].reason, /the prediction is 55% UP: it bets from 60%/);
-    // DOWN: it bets on NO
-    const down = await run(0.2, book([[0.5, 500]], [[0.4, 500]]), 1);
-    assert.equal(down.log.length, 1);
-    assert.equal(down.log[0].side, "NO");
-    // app-like: no stop-loss unless switched on
-    assert.equal(yes.savedCfg.stopLoss, false);
+    // Default's own checks still apply: too close to 50/50, no bet
+    const flat = await run(true, 0.51, deepNo);
+    assert.equal(flat.log.length, 0);
+    assert.match(flat.plan[0].reason, /too close to 50\/50/);
+    // Default's settings: stop-loss on, take-profit off unless given (here none is set up)
+    assert.equal(gam.savedCfg.stopLoss, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("Default Gambler follows Default's lessons: a losing setup is skipped, a playbook rule can shrink the bet, and it never writes to the lessons", async () => {
+test("Default Gambler follows Default's lessons: a losing setup is skipped, a playbook rule shrinks the bet, and it never writes to the lessons", async () => {
   const dir = mkdtempSync(join(tmpdir(), "glessons-"));
   try {
     let t = 1_700_000_000_000;
@@ -511,8 +511,8 @@ test("Default Gambler follows Default's lessons: a losing setup is skipped, a pl
       recordTrade: () => { writes.push("recordTrade"); },
     }) as any;
     const run = async (L: any) => {
-      const a = fakeAsset(0.8, deepNo, "T-BTC");
-      const tr = new Trader({ getAsset: () => a, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `l${Math.random()}.jsonl`), now: () => t, sniper: "gambler", lessons: L });
+      const a = fakeAsset(0.6, deepNo, "T-BTC");
+      const tr = new Trader({ getAsset: () => a, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `l${Math.random()}.jsonl`), now: () => t, gamble: true, lessons: L });
       tr.setMode("paper");
       t += 7000;
       await tr.tick();
@@ -522,13 +522,12 @@ test("Default Gambler follows Default's lessons: a losing setup is skipped, a pl
     const blocked = await run(lessons(true, 1));
     assert.equal(blocked.log.length, 0);
     assert.equal(blocked.plan[0].step, "lessons");
-    assert.match(blocked.plan[0].reason, /Default's lesson blocks it: learned lesson: BTC/);
+    assert.match(blocked.plan[0].reason, /learned lesson: BTC/);
     const full = await run(lessons(false, 1));
     const half = await run(lessons(false, 0.5));
     assert.equal(full.log.length, 1);
     assert.equal(half.log.length, 1);
-    assert.ok(Math.abs(half.log[0].requested - full.log[0].requested / 2) <= 1, `${half.log[0].requested} vs ${full.log[0].requested}`); // the stake is halved
-    assert.match(half.log[0].note, /Stake cut to 50% by Default's lessons: R7/);
+    assert.ok(Math.abs(half.log[0].requested - full.log[0].requested / 2) <= 1, `${half.log[0].requested} vs ${full.log[0].requested}`); // the bet is halved
     assert.deepEqual(writes, []); // read only: never consult (which records), never recordTrade
   } finally {
     rmSync(dir, { recursive: true, force: true });

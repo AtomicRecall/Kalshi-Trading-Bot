@@ -168,6 +168,51 @@ export function evaluateCandidate(i: CandidateInput): Candidate {
   return { ok: true, side: edge.side, tier: "no-edge", hasEdge: false, price: c, pEff: i.winProb, kelly: 0.0001 + conviction * 0.001, targetUsd, wantUsd, winProb: i.winProb, reason: `leans ${edge.side} (${(i.winProb * 100).toFixed(0)}% by the model) at ${(c * 100).toFixed(0)}¢: no price edge, so a small ${(frac * 100).toFixed(1)}%-of-account stake` };
 }
 
+/**
+ * Default Gambler: Default's decision with a different buy. Instead of only buying when the contract is priced right (an edge, a price ceiling), it
+ * bets on the call itself: a big stake on UP or DOWN, at whatever sellers ask, up to 98¢ (at 99¢ even a right call pays nothing after the fee).
+ *  - stake: up to twice Default's per-market share of the account (at most 30%), growing with how sure the call is: a quarter of that at a lean,
+ *    the whole of it from 80% sure;
+ *  - like Default, it tops a market up to that amount over several buys, and the account-wide limit on money at work still applies.
+ */
+export const GAMBLE = { maxPrice: 0.98, slip: 0.03, sizeMult: 2, maxShare: 0.3, fullAt: 0.8, minStrength: 0.25, maxSlippage: 0.15 };
+
+export function gambleCandidate(i: CandidateInput): Candidate {
+  const { cfg, edge } = i;
+  if (!i.lean || !edge) return { ok: false, reason: "no call right now (too close to call)" };
+  if (i.conflict) return { ok: false, reason: i.conflict };
+  if (i.secondsToClose < cfg.minSecondsLeft) return { ok: false, reason: `only ${Math.round(i.secondsToClose)}s left (minimum ${cfg.minSecondsLeft}s)` };
+  if (!i.book) return { ok: false, reason: "no fresh order book" };
+  if (i.heldSide && i.heldSide !== edge.side) return { ok: false, reason: `${i.heldSide} is already held (position or your resting orders) in this market; will not fight it` };
+  if (!(i.equityUsd > 0)) return { ok: false, reason: "account equity unknown" };
+  const best = askLadder(i.book, edge.side)[0];
+  if (!best) return { ok: false, reason: `nobody is selling ${edge.side} right now` };
+  const c = best.price;
+  if (c > GAMBLE.maxPrice + 1e-9) return { ok: false, reason: `${edge.side} costs ${Math.round(c * 100)}¢: at 99¢ even a right call pays nothing after the fee` };
+  const p = RISK_PRESETS[cfg.risk];
+  const cap = Math.min(GAMBLE.maxShare, p.perMarket * GAMBLE.sizeMult);
+  const strength = Math.max(GAMBLE.minStrength, Math.min(1, (i.winProb - 0.5) / (GAMBLE.fullAt - 0.5)));
+  const targetUsd = Math.max(cap * strength * i.equityUsd, cfg.minOrderUsd * 1.5);
+  const wantUsd = targetUsd - i.marketExposureUsd;
+  if (wantUsd < c) return { ok: false, reason: i.marketExposureUsd > 0 ? `already at the target of ${targetUsd.toFixed(2)} dollars here` : `its stake for this market (${targetUsd.toFixed(2)} dollars) is less than one contract costs (${Math.round(c * 100)}¢): the account is too small to buy here` };
+  const fee = feePerContract(c, i.sizeHint ?? 10);
+  const hasEdge = i.winProb - c - fee > 0;
+  const dir = i.lean;
+  return {
+    ok: true,
+    side: edge.side,
+    tier: hasEdge ? (edge.strong ? "super" : "confident") : "no-edge",
+    hasEdge,
+    price: c,
+    pEff: i.winProb,
+    kelly: cap * strength,
+    targetUsd,
+    wantUsd,
+    winProb: i.winProb,
+    reason: `bets on ${dir}: the prediction is ${(i.winProb * 100).toFixed(0)}% ${dir}, so ${((targetUsd / i.equityUsd) * 100).toFixed(1)}% of its account goes on ${edge.side} at about ${Math.round(c * 100)}¢ (wins ${Math.round((1 - c) * 100)}¢ a contract if right, loses what it paid if wrong)`,
+  };
+}
+
 export interface AllocationState {
   cashUsd: number;
   equityUsd: number;

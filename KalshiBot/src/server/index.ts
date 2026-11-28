@@ -112,7 +112,7 @@ const server = createServer(async (req, res) => {
         liveTabs.delete(res);
         release();
         const n = pages.open();
-        console.log(n ? `Browser tab closed (${n} still open).` : pages.autoExit ? "Browser tab closed (none open): the bot stops in 8 seconds unless a tab reconnects." : "Browser tab closed (none open).");
+        console.log(n ? `Browser tab closed (${n} still open).` : pages.autoExit ? "Browser tab closed (none open): the bot stops in 3 seconds unless a tab reconnects." : "Browser tab closed (none open).");
       };
       req.on("close", end);
       res.on("close", end);

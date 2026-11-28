@@ -53,13 +53,11 @@ export function nextStep(bot, r) {
     case "done":
       return "Nothing more this window: it looks again when the next 15-minute window opens.";
     case "holding":
-      if (k === "gambler") return "It has already bet on this coin this window: it waits for the result, and bets again next window.";
       return "It already holds this: it waits for the result (or its stop-loss / take-profit).";
     case "time":
       if (k === "sniper" || k === "spicy") return s > 300 ? `Wait ${mmss(s - 300)}: it only buys in the last 5 minutes.` : "Too close to the close this window: next window.";
       if (k === "sniper2") return s >= 120 ? `Wait ${mmss(s - 120)}: it only buys with under 2 minutes left.` : "Too close to the close this window: next window.";
       if (k === "amalgam") return s > 840 ? `Wait ${mmss(s - 840)}: it decides from 14 minutes before the close.` : "Under a minute left: next window.";
-      if (k === "gambler") return "Under 30 seconds left: it bets again on the next window.";
       return "Wait for the right time in the window.";
     case "graph":
       return "Needs the projected price graph (it appears once enough price history is in).";
@@ -69,7 +67,6 @@ export function nextStep(bot, r) {
       return "Needs the projected paths and the prediction to point the same way.";
     case "price": {
       if (k === "amalgam") return "Needs someone selling that side between 10¢ and 95¢.";
-      if (k === "gambler") return "Needs someone selling that side below 99¢.";
       if (/waiting until the last 2\.5 minutes/.test(t) && s != null) return `Wait ${mmss(s - 150)}: below 87¢ it only buys in the last 2.5 minutes.`;
       return "Needs the winning side to cost between 80¢ and 99¢.";
     }
@@ -78,7 +75,6 @@ export function nextStep(bot, r) {
       return m ? `Needs the coin further from the target: ${m[0]} of the ${m[1]} needed (it needs less as the close gets nearer).` : "Needs the coin further from the target line.";
     }
     case "sure": {
-      if (k === "gambler") return "Waits until the prediction is at least 60% sure of one side, then bets on it.";
       const m = grab(/([\d.]+)% sure.*needs ([\d.]+)%/, t);
       return m ? `Needs the model more sure: ${m[0]}% now, ${m[1]}% needed.` : "Needs the model more sure of the result.";
     }
@@ -108,7 +104,8 @@ export function nextStep(bot, r) {
       return "Waits for the coin's price to cross to the side it predicts (unless it becomes super sure).";
     case "edge":
       if (/nobody is offering/.test(t)) return "Nobody is selling that side right now: waits for an offer.";
-      if (/already at the target/.test(t)) return "It already has as much in this market as it wants.";
+      if (/already at the target/.test(t)) return k === "gambler" ? "Its full bet is already on this market." : "It already has as much in this market as it wants.";
+      if (/99¢ even a right call/.test(t)) return "Waits for that side to cost less than 99¢.";
       if (/too small to buy here/.test(t)) return "Its stake here is smaller than one contract: it needs a bigger account (or a surer call, which earns a bigger stake).";
       return "Waits for the price to drop below its chance of winning (no profit expected at this price).";
     case "lessons":

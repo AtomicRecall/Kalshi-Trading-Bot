@@ -81,7 +81,7 @@ export class Runtime {
   /** Amalgamation: its own call, bought only when enough of the other traders call it a good trade. */
   amalgam: Trader;
   amalgamLedger: Ledger;
-  /** Default Gambler: bets on the prediction like the Kalshi app (once per coin per window, from 60% sure, at whatever the price is under 99¢). */
+  /** Default Gambler: Default exactly, except that it bets big on its UP / DOWN call at any price under 99¢ instead of only buying contracts priced right. */
   gambler: Trader;
   gamblerLedger: Ledger;
   /** Machine Learning mode: paper only; the aim is lessons, not profit. */
@@ -172,8 +172,13 @@ export class Runtime {
     this.gamblerLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-gambler.jsonl", "ledger-results-gambler.json");
     this.gamblerLedger.paperSince = () => this.resets.gambler;
     this.gamblerLedger.liveSince = () => this.resets.live.gambler;
-    // no waiting for dips: the Gambler bets on the prediction as it is; it follows Default's lessons (read only, its bets never teach them)
-    this.gambler = new Trader({ ...common(), dipGuard: false, lessons: this.learner, paperSince: () => this.resets.gambler, sniper: "gambler", paperAccount: () => this.gamblerLedger.account("paper"), liveAccount: () => this.gamblerLedger.account("live"), logPath: join(o.dataDir, "trades-gambler.jsonl"), settingsPath: join(o.dataDir, "gambler-settings.json"), warnGatePath: join(o.dataDir, "warngate-gambler.json") });
+    // Default exactly (its checks, take-profit and stop-loss), but it bets big on its UP / DOWN call at any price under 99¢; it follows Default's lessons (read only)
+    this.gambler = new Trader({ ...common(), gamble: true, takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-gambler.json"), lessons: this.learner, paperSince: () => this.resets.gambler, paperAccount: () => this.gamblerLedger.account("paper"), liveAccount: () => this.gamblerLedger.account("live"), logPath: join(o.dataDir, "trades-gambler.jsonl"), settingsPath: join(o.dataDir, "gambler-settings.json"), warnGatePath: join(o.dataDir, "warngate-gambler.json") });
+    // the same take-profit as Default: until it has buys of its own, it starts from the targets Default has learned (after that it learns from its own)
+    if (this.gambler.tp && this.trader.tp && !this.gambler.tp.entries.length && JSON.stringify(this.gambler.tp.params) !== JSON.stringify(this.trader.tp.params)) {
+      this.gambler.tp.params = { ...this.trader.tp.params };
+      this.gambler.tp.save();
+    }
     this.syncSettings();
     this.handleTrade = createTradeHandler({ trader: this.trader, env: o.envName, tradeApi: env("TRADE_API", o.apiBase), onConfig: () => this.syncSettings() });
 
@@ -673,7 +678,7 @@ export class Runtime {
       if (!a) return json({ error: "unknown trader" }, 404), true;
       await a.ledger.refresh().catch(() => {});
       const sm = a.trader.summary();
-      json({ which: name, mode: sm.mode, learning: this.ml, env: this.envName, realMoney: this.envName !== "demo", account: sm.account, plan: sm.plan.slice(0, 12), positions: sm.positions, stops: sm.stops, stopLoss: a.trader.savedCfg.stopLoss, tp: a.trader.tp ? a.trader.tp.snapshot() : null, stopCfg: { stopLoss: a.trader.savedCfg.stopLoss, stopCents: a.trader.savedCfg.stopCents, thesisStop: a.trader.savedCfg.thesisStop, thesisSd: a.trader.savedCfg.thesisSd, stopHoldSec: a.trader.savedCfg.stopHoldSec, stopChart: a.trader.savedCfg.stopChart, stopTrend: a.trader.savedCfg.stopTrend, stopTrendMoves: a.trader.savedCfg.stopTrendMoves }, brief: a.ledger.brief(), entries: a.ledger.entries().slice(0, url.searchParams.get("full") ? 400 : 20), entryTotal: a.ledger.entries().length, orders: url.searchParams.get("full") ? a.trader.log.slice(-60).reverse().map((e) => ({ at: e.at, mode: e.mode, asset: e.asset, ticker: e.ticker, side: e.side, requested: e.requested, filled: e.filled, avgPrice: e.avgPrice, limitPrice: e.limitPrice, status: e.status, note: (e.note ?? "").slice(0, 240) })) : undefined, paperReset: { since: this.resets[a.resetKey], archived: a.ledger.paperArchived() }, liveReset: { since: this.resets.live[a.resetKey], archived: a.ledger.liveArchived() }, params: name === "paper" ? null : a.trader.snj.params, snLearn: name === "paper" ? null : this.snLearn(a.trader), gate: a.trader.gate.status(), spicy: name === "spicy" ? { conf: SPICY_CONF, ...spicyLimits(RISK_PRESETS[a.trader.cfg.risk]) } : null, amalgam: a.trader.council ? { ...a.trader.council.snapshot(), perMarket: RISK_PRESETS[a.trader.cfg.risk].perMarket, deployed: RISK_PRESETS[a.trader.cfg.risk].deployed } : null });
+      json({ which: name, mode: sm.mode, learning: this.ml, env: this.envName, realMoney: this.envName !== "demo", account: sm.account, plan: sm.plan.slice(0, 12), positions: sm.positions, stops: sm.stops, stopLoss: a.trader.savedCfg.stopLoss, tp: a.trader.tp ? a.trader.tp.snapshot() : null, stopCfg: { stopLoss: a.trader.savedCfg.stopLoss, stopCents: a.trader.savedCfg.stopCents, thesisStop: a.trader.savedCfg.thesisStop, thesisSd: a.trader.savedCfg.thesisSd, stopHoldSec: a.trader.savedCfg.stopHoldSec, stopChart: a.trader.savedCfg.stopChart, stopTrend: a.trader.savedCfg.stopTrend, stopTrendMoves: a.trader.savedCfg.stopTrendMoves }, brief: a.ledger.brief(), entries: a.ledger.entries().slice(0, url.searchParams.get("full") ? 400 : 20), entryTotal: a.ledger.entries().length, orders: url.searchParams.get("full") ? a.trader.log.slice(-60).reverse().map((e) => ({ at: e.at, mode: e.mode, asset: e.asset, ticker: e.ticker, side: e.side, requested: e.requested, filled: e.filled, avgPrice: e.avgPrice, limitPrice: e.limitPrice, status: e.status, note: (e.note ?? "").slice(0, 240) })) : undefined, paperReset: { since: this.resets[a.resetKey], archived: a.ledger.paperArchived() }, liveReset: { since: this.resets.live[a.resetKey], archived: a.ledger.liveArchived() }, params: name === "paper" || name === "gambler" ? null : a.trader.snj.params, snLearn: name === "paper" || name === "gambler" ? null : this.snLearn(a.trader), gate: a.trader.gate.status(), spicy: name === "spicy" ? { conf: SPICY_CONF, ...spicyLimits(RISK_PRESETS[a.trader.cfg.risk]) } : null, amalgam: a.trader.council ? { ...a.trader.council.snapshot(), perMarket: RISK_PRESETS[a.trader.cfg.risk].perMarket, deployed: RISK_PRESETS[a.trader.cfg.risk].deployed } : null });
       return true;
     }
     if (p === "/api/ml/state") return json(this.mlState()), true;

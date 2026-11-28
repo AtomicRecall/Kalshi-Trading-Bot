@@ -3,7 +3,7 @@
  * moment the tab is closed. When started from Start Kalshi Bot (AUTO_EXIT=1), closing the last tab stops the server: a few seconds after the
  * last connection ends, if no tab has connected again (as a reloaded tab does), onLastClosed runs.
  */
-export const BYE_GRACE_MS = 8_000;
+export const BYE_GRACE_MS = 3_000;
 
 export class Pages {
   readonly autoExit: boolean;

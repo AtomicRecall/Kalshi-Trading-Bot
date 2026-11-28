@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { Engine } from "../server/engine.ts";
 import type { Collector } from "../data/collector.ts";
 import { askLadder, assessEdge, fillCost, type Side } from "../kalshi/liquidity.ts";
-import { allocate, buildBuy, evaluateCandidate, confidenceStake, SMALL_ACCOUNT_USD, DEFAULT_TRADE_CONFIG, RISK_PRESETS, SUPER_CONF, type BuyPlan, type Candidate, type Risk, type RiskPreset, type TradeConfig, roundQty, qtyStep } from "./strategy.ts";
+import { allocate, buildBuy, evaluateCandidate, gambleCandidate, GAMBLE, confidenceStake, SMALL_ACCOUNT_USD, DEFAULT_TRADE_CONFIG, RISK_PRESETS, SUPER_CONF, type BuyPlan, type Candidate, type Risk, type RiskPreset, type TradeConfig, roundQty, qtyStep } from "./strategy.ts";
 import { TradeClient, TradeError, type AccountSnapshot, CRYPTO_SHARD } from "./tradeClient.ts";
 import { orderFee } from "../kalshi/fees.ts";
 import { settlementPrice, tradeProfit } from "../ledger/profit.ts";
@@ -119,7 +119,12 @@ export interface TraderDeps {
   /** The "Sniper" algorithm: only the last 5 minutes, only contracts priced 88-99¢, only when the projected graph is aligned with the prediction. Paper, or real money when you start it that way (buy-only, same rules).
    *  "spicy" is Spicy Sniper: Sniper's brain, but 95% sure is enough for it and it bets 2.5x as much (SPICY_CONF, spicyLimits).
    *  "amalgam" is Amalgamation: its own call, bought when enough of the other traders call it a good trade (amalgamation.ts). */
-  sniper?: "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler";
+  sniper?: "sniper" | "sniper2" | "spicy" | "amalgam";
+  /**
+   * Default Gambler: Default exactly (its checks, lessons, warning-sign rule, take-profit, stop-loss, top-ups), except the buy: instead of only buying a
+   * contract that is priced right, it bets big on its UP / DOWN call at whatever sellers ask, up to 98¢ (see gambleCandidate in strategy.ts).
+   */
+  gamble?: boolean;
   /** Amalgamation ("amalgam"): the other traders it asks for their opinion before a buy, and where it keeps what it has learned about them. */
   advisers?: () => { key: string; name: string; trader: Trader }[];
   councilPath?: string | null;
@@ -200,8 +205,6 @@ export const DECISIONS_MAX = 4000;
 
 /** Spicy Sniper trusts itself to be right 95% of the time: where Sniper's brain asks the model for more (up to 99.5%), 95% is enough for it. */
 export const SPICY_CONF = 0.95;
-/** Default Gambler: bets from 60% sure, never at 99¢ or more, not in the last 30 seconds (the order needs time to go out), and allows the price 3¢ of room to move before its order lands. */
-export const GAMBLER = { minP: 0.6, maxPrice: 0.98, minSecs: 30, slip: 0.03 };
 /** Spicy Sniper's limits at a risk level: 2.5x Sniper's stake in one market (at most half its account), and 25 points more of its account at work at once (at most 95%). */
 export function spicyLimits(rp: RiskPreset) {
   const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
@@ -378,8 +381,6 @@ export class Trader {
     if (deps.sniper === "spicy") this.snj.capP = SPICY_CONF;
     this.gate = new WarnGate(deps.warnGatePath ?? null, () => this.now());
     this.loadLog();
-    // Default Gambler bets like the Kalshi app and holds its bets to the end: its stop-loss starts off (it can be switched on in its tab)
-    if (deps.sniper === "gambler") this.base = { ...this.base, stopLoss: false };
     this.loadSettings();
   }
 
@@ -833,77 +834,6 @@ export class Trader {
   }
 
   /**
-   * DEFAULT GAMBLER: bets on the prediction the way you bet in the Kalshi app. Once per coin per window, as soon as the prediction is at least 60% sure
-   * of a side, it puts money on that side: the stake grows with how sure it is (the same curve as Default), and it buys at whatever sellers ask, walking
-   * up the offers until the stake is spent (partial contracts when that option is on). The only price rule: never at 99¢ or more, where even a right call
-   * pays nothing after the fee. It follows Default's lessons (read only). No profit-edge ceiling, no waiting for dips, no warning-sign gate, no top-ups.
-   */
-  private tryGambler(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
-    const { sig, m, book, symbol, acct, note0, pUse } = x;
-    const no = (step: string, reason: string, state: PlanRow["state"] = "no-call", side?: Side) => rows.push({ step, asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose, ...(side ? { side } : {}) });
-    const pc = (v: number) => `${Math.round(v * 100)}%`;
-    const secs = sig.secondsToClose;
-    if (secs < GAMBLER.minSecs) return no("time", `under ${GAMBLER.minSecs}s left: too late to bet on this window`);
-    const ms = this.marketState(m.ticker, x.planMode);
-    if (ms.exposure > 0) return no("holding", "already bet on this window: one bet per coin per window", "at-target");
-    if (x.planMode === "live" && ms.conflict) return no("holding", ms.conflict, "blocked");
-    // 1) the prediction: which way, and how sure
-    const side: Side = pUse >= 0.5 ? "YES" : "NO";
-    const pSide = side === "YES" ? pUse : 1 - pUse;
-    const dir = side === "YES" ? "UP" : "DOWN";
-    if (pSide < GAMBLER.minP) return no("sure", `the prediction is ${pc(pSide)} ${dir}: it bets from ${pc(GAMBLER.minP)}`, "no-call", side);
-    // 2) the price: whatever sellers ask, but never 99¢ or more
-    const all = askLadder(book, side);
-    if (!all.length) return no("price", `the prediction is ${pc(pSide)} ${dir}, but nobody is selling ${side} right now`, "no-call", side);
-    if (all[0].price > GAMBLER.maxPrice + 1e-9) return no("price", `the prediction is ${pc(pSide)} ${dir}, but ${side} costs ${Math.round(all[0].price * 100)}¢: at 99¢ even a right call pays nothing after the fee`, "no-call", side);
-    const lad = all.filter((l) => l.price <= GAMBLER.maxPrice + 1e-9);
-    // 3) Default's lessons, the same ones Default follows: a setup that has kept losing is skipped, and a playbook rule can skip the bet or shrink it.
-    //    Read only: the Gambler's bets never change how those lessons are scored.
-    const L = this.deps.lessons;
-    const price0 = lad[0].price;
-    const closeMs = Date.parse(m.closeTime);
-    const tier: "edge" | "no-edge" = pSide - price0 - orderFee(1, price0) > 0 ? "edge" : "no-edge";
-    const lessonIn = { asset: symbol, tier, price: price0, secs, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0 };
-    const lesson = L?.check(lessonIn);
-    if (lesson?.veto) return no("lessons", `the prediction is ${pc(pSide)} ${dir}, but Default's lesson blocks it: ${lesson.reasons[0]}`, "blocked", side);
-    const cons = L?.peek({ ...lessonIn, side, patterns: note0.patterns.map((p) => p.name) });
-    if (cons?.skip) return no("lessons", `the prediction is ${pc(pSide)} ${dir}, but Default's lesson ${cons.skip.id} applies: ${cons.skip.text} (learned because ${cons.skip.because})`, "blocked", side);
-    const cut = cons && cons.factor < 1 ? cons.factor : 1;
-    // 4) the stake: a share of its account that grows with how sure it is (the same curve as Default), within the cash and the room left
-    const rp = RISK_PRESETS[this.cfg.risk];
-    const frac = Math.min(0.2, rp.perMarket * (acct.equityUsd < SMALL_ACCOUNT_USD ? 1.5 : 1)) * confidenceStake(pSide) * cut;
-    const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
-    const stake = Math.min(acct.cashUsd, room, frac * acct.equityUsd);
-    // 5) buy what the stake pays for, walking up the offers (fee included), like the app's "put $X on it"
-    const pt = this.cfg.partial;
-    const step = qtyStep(pt);
-    const offered = lad.reduce((a, l) => a + l.size, 0);
-    const top = roundQty(Math.min(this.cfg.maxContractsPerOrder, offered, stake / lad[0].price), pt);
-    let pick: { n: number; avg: number; worst: number } | null = null;
-    for (let k = 0, last = -1; k <= 400; k++) {
-      const n = pt ? roundQty(top * (1 - k / 400), true) : top - k;
-      if (n < step) break;
-      if (n === last) continue;
-      last = n;
-      const f = fillCost(lad, n);
-      if (!f.fully || f.avgPrice === null || f.worstPrice === null) continue;
-      if (n * f.avgPrice + orderFee(n, f.avgPrice) > stake + 1e-9) continue;
-      pick = { n, avg: f.avgPrice, worst: f.worstPrice };
-      break;
-    }
-    if (!pick) return no("cash", `the prediction is ${pc(pSide)} ${dir}, but its stake (${stake.toFixed(2)} dollars) is too small for ${pt ? "0.01 of a" : "one"} contract at ${Math.round(lad[0].price * 100)}¢`, "blocked", side);
-    // like a market order in the app: a little room (3¢) for the price to move before the order lands, never 99¢ or more
-    const limit = Math.min(GAMBLER.maxPrice, Math.round((pick.worst + GAMBLER.slip) * 1000) / 1000);
-    const reason = `DEFAULT GAMBLER: the prediction is ${pc(pSide)} ${dir}, so it bets on ${side}: ${pick.n} at about ${Math.round(pick.avg * 100)}¢ (limit ${Math.round(limit * 100)}¢) (about ${(pick.n * pick.avg).toFixed(2)} dollars, ${Math.round((frac * 100) * 10) / 10}% of its account at this confidence), ${Math.round(secs)}s before the close. It wins ${Math.round((1 - pick.avg) * 100)}¢ a contract if right and loses what it paid if wrong.${cut < 1 && cons ? ` Stake cut to ${Math.round(cut * 100)}% by Default's lessons: ${cons.rules.map((r) => `${r.id}: ${r.text}`).join("; ")}.` : ""}`;
-    const plan = { action: "buy" as const, side, contracts: pick.n, limitPrice: limit, expectedAvg: pick.avg, costUsd: pick.n * pick.avg } as Extract<BuyPlan, { action: "buy" }>;
-    const c = { ok: true, side, tier: "no-edge", hasEdge: false, price: pick.avg, pEff: pSide, kelly: 0.001, targetUsd: stake, wantUsd: stake, winProb: pSide, reason } as Extract<Candidate, { ok: true }>;
-    const row: PlanRow = { step: "buy", asset: symbol, ticker: m.ticker, state: "will-buy", side, contracts: pick.n, limitPrice: limit, expectedAvg: pick.avg, costUsd: plan.costUsd, tier: "no-edge", winProb: pSide, secondsToClose: secs, reason };
-    rows.push(row);
-    const ctx: TradeCtx = { closeMs, winRaw: pSide, winCal: pSide, secs, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0, price0: sig.price0 ?? 0, sd: sig.sd ?? 0, strikeGap: sig.strikeGap ?? null, patterns: note0.patterns, why: [reason], context: note0.context };
-    queue.push({ row, ticker: m.ticker, symbol, c, book, plan, ctx });
-  }
-
-  /**
    * AMALGAMATION (see amalgamation.ts): its own mind picks a side (the model's chance, nudged by the coin's trend), then every other trader is asked
    * whether that is a good trade. It buys when the trusted share of "good trade" answers reaches what it has learned to need, and holds to the end
    * under the usual stop-loss. Every call of its own mind is remembered with the answers, bought or not, so the result can teach it whom to trust and
@@ -1234,7 +1164,7 @@ export class Trader {
 
   /** The Snipers queue their buys directly: the same gate, applied to the queue. */
   private applyGate(queue: { row: PlanRow; ticker: string; symbol: string; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx }[], mode: TradeMode) {
-    if (!this.deps.sniper || this.deps.sniper === "gambler" || !queue.length) return;
+    if (!this.deps.sniper || !queue.length) return;
     const keep: typeof queue = [];
     for (const q of queue) {
       const v = q.row.side ? this.gateVerdict(q.symbol, q.ticker, q.row.side, q.plan.expectedAvg, q.ctx.secs, q.ctx.closeMs, mode) : { block: null, note: null };
@@ -1496,7 +1426,7 @@ export class Trader {
         continue;
       }
       if (this.deps.sniper) {
-        if (book) (this.deps.sniper === "sniper2" ? this.trySniper2 : this.deps.sniper === "amalgam" ? this.tryAmalgam : this.deps.sniper === "gambler" ? this.tryGambler : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
+        if (book) (this.deps.sniper === "sniper2" ? this.trySniper2 : this.deps.sniper === "amalgam" ? this.tryAmalgam : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
         else rows.push({ step: "book", asset: symbol, ticker: m.ticker, state: "waiting", reason: "no fresh order book", secondsToClose: sig.secondsToClose });
         continue;
       }
@@ -1521,13 +1451,15 @@ export class Trader {
       }
       const ms = this.marketState(m.ticker, planMode);
       const winProb = edge.side === "YES" ? pUse : 1 - pUse;
-      const c = evaluateCandidate({ cfg: this.cfg, lean, edge, winProb, secondsToClose: sig.secondsToClose, book, equityUsd: acct.equityUsd, marketExposureUsd: ms.exposure, heldSide: ms.side, conflict: ms.conflict });
+      // Default buys a contract only when it is priced right; Default Gambler bets big on the call itself, at whatever the price is under 99¢
+      const c = (this.deps.gamble ? gambleCandidate : evaluateCandidate)({ cfg: this.cfg, lean, edge, winProb, secondsToClose: sig.secondsToClose, book, equityUsd: acct.equityUsd, marketExposureUsd: ms.exposure, heldSide: ms.side, conflict: ms.conflict });
       if (!c.ok) {
         const atTarget = /already at the target/.test(c.reason);
         rows.push({ step: "edge", asset: symbol, ticker: m.ticker, state: atTarget ? "at-target" : "blocked", side: edge.side, reason: c.reason, secondsToClose: sig.secondsToClose, winProb });
       } else if (book) {
         // Learned lessons: do not repeat a situation that has statistically lost money before.
-        const lesson = this.deps.learner?.check({ asset: symbol, tier: c.hasEdge ? "edge" : "no-edge", price: c.price, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0 });
+        // (Default Gambler follows Default's lessons without teaching them: deps.lessons, read only)
+        const lesson = (this.deps.learner ?? this.deps.lessons)?.check({ asset: symbol, tier: c.hasEdge ? "edge" : "no-edge", price: c.price, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0 });
         if (lesson?.veto) {
           rows.push({ step: "lessons", asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: lesson.reasons[0], secondsToClose: sig.secondsToClose, winProb });
         } else {
@@ -1535,7 +1467,8 @@ export class Trader {
           const note = note0;
           const closeMs = Date.parse(m.closeTime);
           // The playbook: rules written after earlier mistakes. A rule can block this buy or shrink it.
-          const cons = this.deps.learner?.consult({ asset: symbol, side: c.side, tier: c.hasEdge ? "edge" : "no-edge", price: c.price, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0, patterns: note.patterns.map((p) => p.name), ticker: m.ticker, closeMs });
+          const consIn = { asset: symbol, side: c.side, tier: (c.hasEdge ? "edge" : "no-edge") as "edge" | "no-edge", price: c.price, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0, patterns: note.patterns.map((p) => p.name), ticker: m.ticker, closeMs };
+          const cons = this.deps.learner ? this.deps.learner.consult(consIn) : this.deps.lessons?.peek(consIn);
           if (cons?.skip) {
             rows.push({ step: "lessons", asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: `lesson ${cons.skip.id} applied: ${cons.skip.text} (learned because ${cons.skip.because})`, secondsToClose: sig.secondsToClose, winProb });
           } else {
@@ -1563,7 +1496,9 @@ export class Trader {
     for (const pl of plans) {
       const x = pl.cand.ref;
       planned.add(x.symbol);
-      const bp = buildBuy(x.c.side, x.c.winProb, pl.spendUsd, x.book, this.cfg, x.c.hasEdge);
+      // Default Gambler: any price under 99¢ (no profit ceiling), a wider walk up the offers, and 3¢ of room for the price to move before the order lands
+      const bp0 = this.deps.gamble ? buildBuy(x.c.side, x.c.winProb, pl.spendUsd, x.book, { ...this.cfg, maxNoEdgePrice: GAMBLE.maxPrice, maxSlippage: GAMBLE.maxSlippage }, false) : buildBuy(x.c.side, x.c.winProb, pl.spendUsd, x.book, this.cfg, x.c.hasEdge);
+      const bp = this.deps.gamble && bp0.action === "buy" ? { ...bp0, limitPrice: Math.min(GAMBLE.maxPrice, Math.round((bp0.limitPrice + GAMBLE.slip) * 1000) / 1000) } : bp0;
       if (bp.action === "skip") {
         rows.push({ step: "size", asset: x.symbol, ticker: x.ticker, state: "blocked", side: x.c.side, reason: bp.reason, secondsToClose: x.secs, winProb: x.c.winProb });
         continue;
