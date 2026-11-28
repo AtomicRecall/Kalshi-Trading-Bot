@@ -44,8 +44,18 @@ export interface RestingOrder {
   committedUsd: number;
 }
 
+/**
+ * Kalshi splits each account's cash into exchange shards, one per group of markets, and an order is checked only against the cash on its market's
+ * shard. The 15-minute crypto markets are on shard 2 ("Crypto and Commodities"). The Kalshi app moves cash there by itself when you place an order;
+ * orders sent through the API do not, so crypto orders are refused ("insufficient balance") while the cash sits on another shard.
+ */
+export const CRYPTO_SHARD = 2;
+
 export interface AccountSnapshot {
+  /** Cash on every shard together. */
   balanceUsd: number | null;
+  /** Cash on each exchange shard (Kalshi's balance_breakdown), when it reports it: what an order on that shard's markets can actually use. */
+  shardCashUsd?: Record<number, number>;
   /** Kalshi's own mark-to-market value of the positions you hold (portfolio_value), when it reports it. */
   portfolioUsd?: number | null;
   positions: AccountPosition[];
@@ -123,10 +133,10 @@ export interface SellOrder {
 }
 
 export function buildSellBody(o: SellOrder, api: OrderApi): { path: string; body: Record<string, unknown> } {
-  if (!(o.contracts >= 1) || !Number.isFinite(o.contracts)) throw new Error("contracts must be at least 1");
+  const count = api === "legacy" ? Math.floor(o.contracts) : Math.floor(o.contracts * 100 + 1e-6) / 100; // V2 takes partial contracts (hundredths)
+  if (!(count >= (api === "legacy" ? 1 : 0.01)) || !Number.isFinite(o.contracts)) throw new Error(api === "legacy" ? "contracts must be at least 1" : "contracts must be at least 0.01");
   if (!(o.minPrice > 0 && o.minPrice < 1)) throw new Error("minimum price must be between 0 and 1");
   if (o.side !== "YES" && o.side !== "NO") throw new Error("side must be YES or NO");
-  const count = Math.floor(o.contracts);
   if (api === "legacy") {
     const cents = Math.round(o.minPrice * 100);
     return {
@@ -160,12 +170,36 @@ export function buildSellBody(o: SellOrder, api: OrderApi): { path: string; body
   };
 }
 
+/** GET /portfolio/balance: total cash (cents, or a dollar string), Kalshi's value of the positions, and the cash on each exchange shard. */
+export function parseBalance(j: any): { cashUsd: number | null; portfolioUsd: number | null; shardCashUsd?: Record<number, number> } {
+  const cents = num(j?.balance);
+  const pv = num(j?.portfolio_value);
+  const out: { cashUsd: number | null; portfolioUsd: number | null; shardCashUsd?: Record<number, number> } = { cashUsd: cents !== null ? cents / 100 : num(j?.balance_dollars), portfolioUsd: pv !== null ? pv / 100 : num(j?.portfolio_value_dollars) };
+  if (Array.isArray(j?.balance_breakdown)) {
+    const shards: Record<number, number> = {};
+    for (const r of j.balance_breakdown) {
+      const i = num(r?.exchange_index);
+      const v = num(r?.balance);
+      if (i !== null && v !== null) shards[i] = (shards[i] ?? 0) + v; // dollars (Kalshi sums subaccounts already)
+    }
+    out.shardCashUsd = shards;
+  }
+  return out;
+}
+
+/** The intra-account transfer: from one shard's cash to another's, amount in centicents (1/100 of a cent: $1 = 10,000). */
+export function buildShardTransferBody(amountUsd: number, fromShard: number, toShard: number, clientTransferId: string) {
+  if (!(amountUsd >= 0.01) || !Number.isFinite(amountUsd)) throw new Error("the amount must be at least $0.01");
+  if (fromShard === toShard) throw new Error("the cash is already on that shard");
+  return { source: "event_contract", destination: "event_contract", amount: Math.round(amountUsd * 100) * 100, source_exchange_shard: fromShard, destination_exchange_shard: toShard, client_transfer_id: clientTransferId };
+}
+
 /** Request bodies. Every order the app can produce is a buy, except the stop-loss sale above. */
 export function buildBuyBody(o: BuyOrder, api: OrderApi): { path: string; body: Record<string, unknown> } {
-  if (!(o.contracts >= 1) || !Number.isFinite(o.contracts)) throw new Error("contracts must be at least 1");
+  const count = api === "legacy" ? Math.floor(o.contracts) : Math.floor(o.contracts * 100 + 1e-6) / 100; // V2 takes partial contracts (hundredths)
+  if (!(count >= (api === "legacy" ? 1 : 0.01)) || !Number.isFinite(o.contracts)) throw new Error(api === "legacy" ? "contracts must be at least 1" : "contracts must be at least 0.01");
   if (!(o.limitPrice > 0 && o.limitPrice < 1)) throw new Error("limit price must be between 0 and 1");
   if (o.side !== "YES" && o.side !== "NO") throw new Error("side must be YES or NO");
-  const count = Math.floor(o.contracts);
   if (api === "legacy") {
     const cents = Math.round(o.limitPrice * 100);
     return {
@@ -267,11 +301,49 @@ export class TradeClient {
   }
 
   /** Cash, plus Kalshi's own value of the positions held (so the total is Kalshi's number, not our guess). */
-  async balanceInfo(): Promise<{ cashUsd: number | null; portfolioUsd: number | null }> {
+  async balanceInfo(): Promise<{ cashUsd: number | null; portfolioUsd: number | null; shardCashUsd?: Record<number, number> }> {
     const j = await this.request("GET", "/portfolio/balance");
-    const cents = num(j?.balance);
-    const pv = num(j?.portfolio_value);
-    return { cashUsd: cents !== null ? cents / 100 : num(j?.balance_dollars), portfolioUsd: pv !== null ? pv / 100 : num(j?.portfolio_value_dollars) };
+    return parseBalance(j);
+  }
+
+  /** One shard top-up at a time for every trader using this key, so two traders short of cash at once do not both move it. */
+  private moving: Promise<unknown> = Promise.resolve();
+  /** How long to wait between balance reads while a move goes through (tests set it to 0). */
+  moveWaitMs = 1000;
+
+  /**
+   * Make sure shard `toShard` holds at least `needUsd`: if it is short, the shortfall is moved over from the shard holding the most cash (what the
+   * Kalshi app does by itself before an order). Kalshi processes a move shortly after, so this waits (up to about 5 s) until the balance shows it.
+   */
+  async ensureShardCash(needUsd: number, toShard: number, newId: () => string): Promise<{ movedUsd: number; fromShard: number | null; haveUsd: number }> {
+    const run = async () => {
+      const b = await this.balanceInfo();
+      const shards = b.shardCashUsd;
+      if (!shards) throw new Error("Kalshi did not report the cash on each shard");
+      const have = shards[toShard] ?? 0;
+      if (have >= needUsd - 1e-9) return { movedUsd: 0, fromShard: null, haveUsd: have };
+      const from = Object.entries(shards).map(([i, v]) => ({ i: Number(i), v })).filter((x) => x.i !== toShard && x.v >= 0.01).sort((a, z) => z.v - a.v)[0];
+      if (!from) return { movedUsd: 0, fromShard: null, haveUsd: have };
+      const amt = Math.min(Math.ceil((needUsd - have) * 100 - 1e-6) / 100, Math.floor(from.v * 100 + 1e-6) / 100);
+      if (!(amt >= 0.01)) return { movedUsd: 0, fromShard: null, haveUsd: have };
+      await this.moveCash(amt, from.i, toShard, newId());
+      for (let k = 0; k < 5; k++) {
+        await new Promise((r) => setTimeout(r, this.moveWaitMs));
+        const now = await this.balanceInfo().catch(() => null);
+        const h = now?.shardCashUsd?.[toShard];
+        if (h !== undefined && h >= have + amt - 0.005) return { movedUsd: amt, fromShard: from.i, haveUsd: h };
+      }
+      return { movedUsd: amt, fromShard: from.i, haveUsd: have }; // sent, but Kalshi does not show it yet
+    };
+    const p = this.moving.then(run, run);
+    this.moving = p.catch(() => {});
+    return p;
+  }
+
+  /** Move cash between two exchange shards of this account (Kalshi's intra-account transfer). Nothing leaves the account. Kalshi processes it shortly after. */
+  async moveCash(amountUsd: number, fromShard: number, toShard: number, clientTransferId: string): Promise<{ transferId: string | null }> {
+    const j = await this.request("POST", "/portfolio/intra_exchange_instance_transfer", buildShardTransferBody(amountUsd, fromShard, toShard, clientTransferId));
+    return { transferId: j?.transfer_id ?? null };
   }
 
   /** Net YES position in the market: positive = long YES, negative = long NO, 0 = none. Throws if it cannot be read. */
@@ -294,7 +366,7 @@ export class TradeClient {
   /** Everything the bot must respect before buying: cash, positions you already hold, and your resting orders. */
   async account(now = Date.now()): Promise<AccountSnapshot> {
     const [bal, pos, ord] = await Promise.all([this.balanceInfo(), this.request("GET", "/portfolio/positions?limit=200"), this.request("GET", "/portfolio/orders?status=resting&limit=200")]);
-    return { balanceUsd: bal.cashUsd, portfolioUsd: bal.portfolioUsd, positions: parsePositions(pos), resting: parseRestingOrders(ord), fetchedAt: now };
+    return { balanceUsd: bal.cashUsd, portfolioUsd: bal.portfolioUsd, ...(bal.shardCashUsd ? { shardCashUsd: bal.shardCashUsd } : {}), positions: parsePositions(pos), resting: parseRestingOrders(ord), fetchedAt: now };
   }
 
   /** Stop-loss sale of contracts the bot bought (the trader checks the account holds them first). */

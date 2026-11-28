@@ -1,16 +1,15 @@
-// The header is a fast ledger: account value, profit today and all time (paper and live), and every position still undecided.
+// The header shows every active position of every trader (open, or waiting for its payout), and a pop-up in the top right corner for every trade a trader makes.
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x, d = 2) => (x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "$") + Math.abs(Number(x)).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }));
 const sgn = (x, d = 2) => (x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "+$") + Math.abs(Number(x)).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }));
 const cls = (x) => (x > 0.004 ? "up" : x < -0.004 ? "down" : "dim");
 const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+const cents = (x) => (x == null || !isFinite(x) ? "—" : Math.round(x * 100) + "¢");
 
-let st = null; // /api/trade/state
-let brief = null; // /api/ledger/brief
-const algos = { sniper: null, sniper2: null, spicy: null, market: null, amalgam: null }; // /api/algo/state
-const ALGOS = [["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"], ["market", "Market Player"], ["amalgam", "Amalgamation"]];
-let mlst = null; // /api/ml/state
+const TRADERS = [["paper", "📝 Default"], ["sniper", "🎯 Sniper"], ["sniper2", "🎯 Sniper 2"], ["spicy", "🌶️ Spicy Sniper"], ["amalgam", "🧬 Amalgamation"], ["gambler", "🎲 Default Gambler"]];
+const LABEL = Object.fromEntries(TRADERS);
+const state = { paper: null, sniper: null, sniper2: null, spicy: null, amalgam: null, gambler: null }; // /api/trade/state and /api/algo/state
 let last = "";
 
 async function getJson(url) {
@@ -18,96 +17,127 @@ async function getJson(url) {
   if (!r.ok) throw new Error(String(r.status));
   return r.json();
 }
-const pollTrade = () => getJson("/api/trade/state").then((j) => { st = j; paint(); }).catch(() => {});
-const pollBrief = () => getJson("/api/ledger/brief").then((j) => { brief = j; paint(); }).catch(() => { brief = null; paint(); });
-const pollMl = () => getJson("/api/ml/state").then((j) => { mlst = j; paint(); }).catch(() => {});
-const pollAlgos = () => Promise.all(ALGOS.map(([k]) => getJson("/api/algo/state?which=" + k).then((j) => { algos[k] = j; }).catch(() => {}))).then(paint);
+// every trader's state; the P&L and balances table on the TRADERS tab (ledger.js) gets it too ("traderstates"), so it is fetched once
+const pollTrade = () => {};
+const pollAlgos = () => Promise.all(TRADERS.map(([k]) => getJson("/api/algo/state?which=" + k).then((j) => { state[k] = j; }).catch(() => {}))).then(() => { paint(); window.dispatchEvent(new CustomEvent("traderstates", { detail: state })); });
 
-function pnlChip(label, m) {
-  if (!m || !m.all.trades) return `<span class="fl-c fl-pnl"><span class="dim">${label}</span> <span class="dim">no trades yet</span></span>`;
-  const t = m.today;
-  return `<span class="fl-c fl-pnl"><span class="dim">${label}</span> today <b class="${cls(t.pnlUsd)}">${sgn(t.pnlUsd)}</b> · all time <b class="${cls(m.all.pnlUsd)}">${sgn(m.all.pnlUsd)}</b> <span class="dim">${m.all.wins}W–${m.all.losses}L${m.all.winRate != null ? " · " + Math.round(m.all.winRate * 100) + "%" : ""}</span></span>`;
-}
-
-function chip(p) {
-  const tag = p.mode === "paper" ? '<i class="fl-t paper">PAPER</i>' : '<i class="fl-t live">LIVE</i>';
-  const what = `<b>${esc(p.asset)}</b> <span class="${p.side === "YES" ? "up" : "down"}">${p.side === "YES" ? "▲" : "▼"}${p.side}</span> ×${p.contracts} @${Math.round(p.avgPrice * 100)}¢${p.buys && p.buys.length > 1 ? `<span class="dim" title="average of ${p.buys.length} buys: ${p.buys.map((b) => b.contracts + ' @ ' + Math.round(b.price * 100) + '¢').join(', ')}"> avg of ${p.buys.length}</span>` : ""}`;
+function chip(key, p) {
+  // the trader stands out; paper or real money is plain text next to it
+  const tag = `<span class="fl-mode">${p.mode === "paper" ? "paper" : "real money"}</span>`;
+  const what = `<b>${esc(p.asset)}</b> <span class="${p.side === "YES" ? "up" : "down"}">${p.side === "YES" ? "▲" : "▼"}${p.side}</span> ×${p.contracts} @${cents(p.avgPrice)}`;
+  const who = `<i class="fl-who">${esc(LABEL[key])}</i>`;
   if (p.phase === "open") {
     const s = p.standing;
-    const stand = s ? `<span class="${s.ahead ? "up" : "down"}">${s.ahead ? "ahead" : "behind"} ${usd(Math.abs(s.margin), Math.abs(s.margin) < 10 ? 2 : 0)}</span>` : '<span class="dim">…</span>';
-    return `<span class="fl-p open">${tag} ${what} ${stand} <span class="dim mono">${mmss(p.secsLeft || 0)}</span></span>`;
+    const stand = s ? `<span class="${s.ahead ? "up" : "down"}">${s.ahead ? "ahead" : "behind"} ${usd(Math.abs(s.margin), Math.abs(s.margin) < 10 ? 2 : 0)}</span>` : "";
+    const b = p.bidNow;
+    const bid = b && b.ifSoldUsd != null ? ` <span class="dim">sell now</span> <b class="${cls(b.ifSoldUsd)}">${sgn(b.ifSoldUsd)}</b>` : "";
+    return `<span class="fl-p open">${who} ${tag} ${what} ${stand}${bid} <span class="dim mono">${mmss(p.secsLeft || 0)}</span></span>`;
   }
-  if (p.phase === "pending") {
-    const est = p.estPnlUsd;
-    return `<span class="fl-p pend">${tag} ${what} <span class="dim">awaiting payout</span>${est != null ? ` <b class="${cls(est)}">${p.ownWon ? "would win" : "would lose"} ${sgn(est)}</b>` : ""}</span>`;
-  }
-  if (p.phase === "settled") return `<span class="fl-p ${p.won ? "won" : "lost"}">${tag} ${what} <b class="${p.won ? "up" : "down"}">${p.won ? "✓ won" : "✗ lost"} ${sgn(p.pnlUsd)}</b></span>`;
   return "";
 }
 
-// BID NOW: every open position of every trader, the bid it would sell into, and what it makes or loses if sold now / if it wins / if it loses
-function bidNowRow() {
-  const items = [];
-  const add = (label, list, mode) => { for (const p of list || []) if (p.phase === "open" && p.bidNow && (p.mode === mode || !mode)) items.push({ label, p }); };
-  if (st) add("Paper", st.positions);
-  for (const [k, label] of ALGOS) if (algos[k]) add(label, algos[k].positions);
-  if (!items.length) return "";
-  const sg = (x) => (x >= 0 ? "+" : "-") + usd(Math.abs(x));
-  const chips = items.slice(0, 12).map(({ label, p }) => {
-    const b = p.bidNow;
-    return `<span class="fl-p open"><i class="fl-t ${p.mode === "paper" ? "paper" : "live"}">${esc(label)}</i> <b>${esc(p.asset)}</b> <span class="${p.side === "YES" ? "up" : "down"}">${p.side}</span> paid ${Math.round(p.avgPrice * 100)}¢ · bid <b>${b.bid == null ? "—" : Math.round(b.bid * 100) + "¢"}</b>${b.ifSoldUsd == null ? "" : ` · sell now <b class="${cls(b.ifSoldUsd)}">${sg(b.ifSoldUsd)}</b>`} · win <b class="up">${sg(b.ifWinUsd)}</b> · lose <b class="down">${sg(b.ifLoseUsd)}</b></span>`;
-  }).join("");
-  return `<div class="fl-row"><span class="dim small"><b>BID NOW</b> · ${items.length} open</span>${chips}${items.length > 12 ? `<span class="dim small">+${items.length - 12} more</span>` : ""}</div>`;
+// the loading screen covers the page (nothing can be clicked) until every trader's state has loaded
+let loaded = false;
+function ready() {
+  if (loaded) return;
+  // one trader that never answers does not lock the page for good: after 20 s with the server answering, the page opens anyway
+  const missing = performance.now() > 20_000 && TRADERS.some(([k]) => state[k]) ? [] : TRADERS.filter(([k]) => !state[k]);
+  const el = document.getElementById("loading");
+  if (missing.length) {
+    const msg = el && el.querySelector(".ld-msg");
+    if (msg) msg.textContent = `Loading traders… ${TRADERS.length - missing.length} of ${TRADERS.length}`;
+    return;
+  }
+  loaded = true;
+  if (!el) return;
+  el.classList.add("done");
+  document.body.classList.remove("is-loading");
+  setTimeout(() => el.remove(), 400);
 }
+// the server not answering yet (still starting): say so on the loading screen
+setTimeout(() => {
+  const msg = !loaded && document.querySelector("#loading .ld-msg");
+  if (msg && TRADERS.every(([k]) => !state[k])) msg.textContent = "Waiting for the server to answer… (is it running?)";
+}, 8000);
 
 function paint() {
   const el = $("#fl");
   if (!el) return;
-  const parts = [];
-  if (st) {
-    const a = st.account;
-    const mode = st.mode;
-    const badge = mode === "live" ? (st.realMoney ? '<i class="fl-t live">LIVE · REAL</i>' : '<i class="fl-t live">LIVE · DEMO $</i>') : mode === "paper" ? '<i class="fl-t paper">PAPER</i>' : '<i class="fl-t off">OFF</i>';
-    parts.push(`<span class="fl-c">${badge}${a ? ` <span class="dim">cash</span> <b>${usd(a.cashUsd)}</b> <span class="dim">total</span> <b>${usd(a.equityUsd)}</b>${a.source === "live" && a.ageMs > 30000 ? ' <span class="down">stale</span>' : ""}` : ""}</span>`);
-  }
-  if (mlst && mlst.on) {
-    parts.push(`<span class="fl-c"><b>🧠 learning</b> <b>${mlst.lessons.tradeRules}</b> lessons · ${mlst.learning.windows} windows learned from</span>`);
-  }
-  if (brief) {
-    parts.push(pnlChip("📝 paper", brief.paper));
-    if (brief.live.all.trades || (st && st.mode === "live")) parts.push(pnlChip("💵 live", brief.live));
-  }
-  for (const [k, label] of [["sniper", "🎯 Sniper"], ["sniper2", "🎯 Sniper 2"], ["spicy", "🌶️ Spicy Sniper"], ["market", "📈 Market Player"], ["amalgam", "🧬 Amalgamation"]]) {
-    const a = algos[k];
-    if (!a || !a.account) continue;
-    const b = a.mode === "live" ? a.brief.live : a.brief.paper;
-    const badge = a.mode === "live" ? '<i class="fl-t live">REAL</i>' : a.mode === "paper" ? '<i class="fl-t paper">PAPER</i>' : '<i class="fl-t off">OFF</i>';
-    parts.push(`<span class="fl-c">${badge} <span class="dim">${label}</span> total <b>${usd(a.account.equityUsd)}</b> <span class="dim">today</span> <b class="${cls(b.today.pnlUsd)}">${sgn(b.today.pnlUsd)}</b> <span class="dim">all</span> <b class="${cls(b.all.pnlUsd)}">${sgn(b.all.pnlUsd)}</b></span>`);
-  }
-  const pos = (st && st.positions ? st.positions : []).filter((p) => p.phase === "open" || p.phase === "pending" || (p.phase === "settled" && p.closedAgoSec < 600));
-  const shown = pos.slice(0, 8).map(chip).filter(Boolean);
-  const nOpen = pos.filter((p) => p.phase === "open").length;
-  const nPend = pos.filter((p) => p.phase === "pending").length;
-  const html = `<div class="fl-row">${parts.join("")}</div>${bidNowRow()}<div class="fl-row">${shown.length ? `<span class="dim small">positions · ${nOpen} open · ${nPend} pending</span>${shown.join("")}${pos.length > shown.length ? `<span class="dim small">+${pos.length - shown.length} more</span>` : ""}` : '<span class="dim small">no open or pending positions</span>'}</div>`;
+  // lifeline.js asks before closing the tab while real money is running (closing the last tab stops the bot)
+  window.__realMoneyRunning = TRADERS.some(([k]) => state[k] && state[k].mode === "live");
+  const chips = [];
+  // only positions still open in their window: finished trades waiting for their payout are not shown
+  for (const [k] of TRADERS) for (const p of (state[k] && state[k].positions) || []) if (p.phase === "open") chips.push(chip(k, p));
+  ready();
+  const html = chips.length
+    ? `<div class="fl-row"><span class="dim small"><b>POSITIONS</b> · ${chips.length} active</span>${chips.join("")}</div>`
+    : '<div class="fl-row"><span class="dim small">No active positions.</span></div>';
   if (html === last) return;
   last = html;
   el.innerHTML = html;
 }
 
-$("#fl").addEventListener("click", (e) => {
-  const go = e.target.closest("[data-go]");
-  const tab = go ? go.dataset.go : "ledger";
-  const b = document.querySelector(`#tabs button[data-tab="${tab}"]`);
-  if (b) b.click();
+// a click on the positions opens the P&L and balances at the top of the TRADERS tab
+$("#fl").addEventListener("click", () => {
+  document.querySelector('#tabs button[data-tab="traders"]')?.click();
+  document.getElementById("tr-ledger")?.scrollIntoView({ behavior: "smooth" });
 });
 
+// --- trade pop-ups, top right: one for every buy and every sale, by any trader ---
+const box = document.createElement("div");
+box.id = "toasts";
+box.setAttribute("aria-live", "polite");
+document.body.appendChild(box);
+let since = null; // the server's clock: only trades made after the page opened pop up
+const seen = new Set();
+
+function toast(r) {
+  const id = [r.bot, r.kind, r.at, r.ticker, r.side, r.contracts].join("|");
+  if (seen.has(id)) return;
+  seen.add(id);
+  const real = r.mode !== "paper";
+  const sell = r.kind === "sell";
+  const el = document.createElement("div");
+  el.className = `toast ${sell ? "sell" : "buy"}${real ? " real" : ""}`;
+  el.title = "Click to close";
+  const head = `<div class="toast-h"><i class="fl-t ${real ? "live" : "paper"}">${real ? "REAL" : "PAPER"}</i> <b>${esc(LABEL[r.bot] || r.botName)}</b> ${sell ? "sold" : "bought"}</div>`;
+  const body = `<div><b>${esc(r.asset)}</b> <span class="${r.side === "YES" ? "up" : "down"}">${esc(r.side)}</span> ×${r.contracts} @ ${cents(r.price)}${sell && r.pnlUsd != null ? ` · <b class="${cls(r.pnlUsd)}">${sgn(r.pnlUsd)}</b>` : ""}</div>`;
+  const why = sell && r.reason ? `<div class="dim small">${esc(r.reason)}</div>` : "";
+  el.innerHTML = head + body + why + `<div class="dim small mono">${new Date(r.at).toLocaleTimeString()}</div>`;
+  const close = () => { el.classList.add("out"); setTimeout(() => el.remove(), 300); };
+  el.addEventListener("click", close);
+  box.prepend(el);
+  while (box.children.length > 6) box.lastElementChild.remove();
+  setTimeout(close, 10_000);
+}
+
+// the page title: the latest contract bought and who bought it
+function titleFor(r) {
+  const who = LABEL[r.bot] ? LABEL[r.bot].replace(/^\S+\s/, "") : r.botName; // without the emoji
+  document.title = `${who} bought ${r.asset} ${r.side} ×${r.contracts} @ ${cents(r.price)}${r.mode !== "paper" ? " (REAL)" : ""} · Kalshi Trading Bot`;
+}
+
+const pollTrades = () => getJson("/api/trades/recent?since=" + (since ?? Date.now() - 86_400_000) + "&limit=500").then((j) => {
+  if (since == null) {
+    // opening the page: the title shows the last buy of the past day; only newer trades pop up
+    const lastBuy = (j.rows || []).filter((r) => r.kind === "buy").pop();
+    if (lastBuy) titleFor(lastBuy);
+    since = j.at;
+    return;
+  }
+  for (const r of j.rows || []) {
+    toast(r);
+    if (r.kind === "buy") titleFor(r);
+    since = Math.max(since, r.at - 1);
+  }
+  if (seen.size > 500) seen.clear();
+}).catch(() => {});
+
 pollTrade();
-pollBrief();
 pollAlgos();
-pollMl();
-setInterval(pollMl, 5000);
-setInterval(pollTrade, 2000);
-setInterval(pollBrief, 5000);
-setInterval(pollAlgos, 4000);
+setInterval(pollAlgos, 3000);
+setInterval(pollTrades, 2000);
 // the page may be on another environment after a switch: refresh straight away
-window.addEventListener("envchange", () => { last = ""; pollTrade(); pollBrief(); pollAlgos(); });
+window.addEventListener("envchange", () => { last = ""; pollTrade(); pollAlgos(); });
+window.addEventListener("keychange", () => { last = ""; pollTrade(); pollAlgos(); });
+window.addEventListener("tradechange", () => { pollTrade(); pollAlgos(); });

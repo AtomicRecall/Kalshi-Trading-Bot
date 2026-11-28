@@ -2,8 +2,8 @@ import { sniperCard } from "/sniper-card.js";
 import { copyBtn } from "/copy.js";
 import { snapSvg, snapCaption, SHARP_SD, BROAD_MIN } from "/snapchart.js";
 import { gateLine, gateRecent, gateState } from "/gate.js";
-// JOURNAL tab: always reachable (also in Machine Learning mode). One list under PAPER TRADING that combines the journals of Paper, Sniper,
-// Sniper 2, Spicy Sniper and Market Player, newest first: what each trade was for, what it cost, what happened, and what to think about next time. Each finished trade also shows
+// The journal, at the bottom of the HOW? tab (it was the JOURNAL tab): always reachable (also in Machine Learning mode). One list under PAPER TRADING that combines the journals of Paper, Sniper,
+// Sniper 2, Spicy Sniper and Amalgamation, newest first: what each trade was for, what it cost, what happened, and what to think about next time. Each finished trade also shows
 // its chart snapshot, which can be compared with the most similar past trades; the pattern check at the top looks at the late, high-price buys.
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -13,9 +13,9 @@ const cents = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
 const et = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
 
 let learn = null; // Paper trader: /api/learning/state
-let sn = { sniper: null, sniper2: null, spicy: null, market: null, amalgam: null }; // /api/algo/journal?which=
-const SN = [["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"], ["market", "Market Player"], ["amalgam", "Amalgamation"]];
-const whoName = (w) => (w === "paper" ? "Paper" : (SN.find(([k]) => k === w) || [w, w])[1]);
+let sn = { sniper: null, sniper2: null, spicy: null, amalgam: null }; // /api/algo/journal?which=
+const SN = [["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"], ["amalgam", "Amalgamation"]];
+const whoName = (w) => (w === "paper" ? "Default" : (SN.find(([k]) => k === w) || [w, w])[1]);
 let err = null;
 let last = "";
 let timer = 0;
@@ -140,7 +140,7 @@ function paperCard(j) {
     snapBlock(j.snapId || "paper:" + j.mode + ":" + j.ticker + ":" + j.at, !!st),
     '<div class="small"><b>Why:</b></div>' + lines(en ? en.why : []),
   ];
-  parts.push(copyBtn({ mode: j.mode, ticker: j.ticker, side: j.side, contracts: j.contracts, at: j.at, closeMs: j.closeMs }));
+  parts.push(copyBtn({ who: "paper", mode: j.mode, ticker: j.ticker, side: j.side, contracts: j.contracts, at: j.at, closeMs: j.closeMs, asset: j.asset, price: j.avgPrice ?? j.price ?? j.entry }));
   if (r) parts.push('<div class="small"><b>What happened:</b></div>' + lines(r.happened), '<div class="small"><b>What did not go as planned:</b></div>' + lines(r.notAsPlanned), '<div class="small"><b>Why:</b></div>' + lines(r.why), nextTime(j, en, r, st));
   const bad = s ? s.pnlUsd < 0 : st && !st.won;
   return '<div class="lesson kd ' + (st || s ? (bad ? "bad" : "") : "off") + '"><div class="kd-h">' + badge + " · <b>" + esc(j.asset) + " " + esc(j.side) + "</b> ×" + j.contracts + " @ " + cents(j.avgPrice) + ' <span class="dim small">' + et.format(new Date(j.at)) + " ET · " + (j.mode === "paper" ? "paper" : "real") + "</span></div>" + parts.join("") + "</div>";
@@ -156,7 +156,7 @@ function patternBox() {
   const sign = "⚠ right after a sharp move its way (" + SHARP_SD + "+ SD in 5 min) or " + BROAD_MIN + "+ other coins moving the same way";
   const table = (t) => '<table class="small tp-table pat-table"><tr><th></th><th class="num">positions</th><th class="num">won</th><th class="num">win rate</th><th class="num">needs</th><th class="num">profit</th></tr>' + row("all of them", t.all) + row(sign, t.sharp) + row("the rest", t.rest) + "</table>";
   const gates = study.gates || {};
-  const names = [["paper", "Paper"], ...SN];
+  const names = [["paper", "Default"], ...SN];
   const gateHtml = '<div class="small" style="margin-top:6px"><b>⚠ Warning-sign rule (automatic, per trader)</b>: each trader skips these setups while they lose at the prices it pays, keeps watching every skipped one as if it had bought it, and buys them again once its record says they pay.</div><ul class="tight small">' +
     names.map(([k, n]) => (gates[k] ? "<li>" + gateLine(n, gates[k]) + (gates[k].recent && gates[k].recent.length ? '<details><summary class="dim">its last ' + gates[k].recent.length + " setups</summary>" + gateRecent(gates[k]) + "</details>" : "") + "</li>" : "")).join("") + "</ul>";
   const grid = showLosses ? '<div class="snap-grid">' + study.losses.map((s) => '<div class="snap-cell">' + snapSvg(s, { w: 240, h: 72, compact: true }) + snapCaption(s, { compact: true }) + '<div class="small dim">' + et.format(new Date(s.at)) + " ET · " + esc(whoName(s.who)) + "</div></div>").join("") + "</div>" : "";
@@ -183,7 +183,7 @@ function render() {
   for (const [k, name] of SN) if (sn[k]) for (const e of sn[k].entries || []) {
     const id = k + ":" + e.mode + ":" + e.ticker + ":" + e.at;
     const closed = e.status !== "open";
-    items.push({ k, at: e.at, html: tag(name.toUpperCase()) + sniperCard(e, snapBlock(id, closed)) });
+    items.push({ k, at: e.at, html: tag(name.toUpperCase()) + sniperCard(e, snapBlock(id, closed), k) });
     if (closed) ids.push(id);
   }
   items.sort((a, b) => b.at - a.at);
@@ -199,16 +199,14 @@ function render() {
     const minP = k === "spicy" ? Math.min(p ? p.minP : 1, 0.95) : p ? p.minP : 0;
     // Amalgamation's requirements are its council's (whom it trusts, how much agreement it needs): shown in its panel on PUT THE HOUSE DOWN
     if (k === "amalgam") return s ? '<div class="small"><b>' + name + "</b>: " + s.trades + " reviewed (" + s.wins + " good), net <b class=\"" + (s.netUsd >= 0 ? "up" : "down") + '">' + sgn(s.netUsd) + "</b> · its own call, bought when enough of the other traders call it a good trade; it learns whom to trust and how much agreement to ask for</div>" : "";
-    // Market Player asks the model for nothing: it trades the market's trend
-    if (k === "market") return s ? '<div class="small"><b>' + name + "</b>: " + s.trades + " reviewed (" + s.wins + " good), net <b class=\"" + (s.netUsd >= 0 ? "up" : "down") + '">' + sgn(s.netUsd) + "</b> · buys the market's trend and sells at a profit, a stop-loss, or a minute before the close (no prediction)</div>" : "";
     return s && p ? '<div class="small"><b>' + name + "</b>: " + s.trades + " reviewed (" + s.wins + " good), net <b class=\"" + (s.netUsd >= 0 ? "up" : "down") + '">' + sgn(s.netUsd) + "</b> · needs model " + Math.round(minP * 100) + "%+, " + p.minFav.toFixed(2) + "× distance, stop width ×" + p.stopMult + "</div>" : "";
   }).join("");
   const html =
-    '<div class="t small dim">PAPER TRADING <span class="seg" style="margin-left:8px">' + [["all", "All"], ["paper", "Paper"], ...SN].map(([k, l]) => '<button data-jf="' + k + '" class="' + (filter === k ? "on" : "") + '">' + l + " (" + counts[k] + ")</button>").join("") + "</span></div>" +
-    '<div class="hd-warn small">Every paper trade of Paper, Sniper, Sniper 2, Spicy Sniper and Market Player in one list, newest first. Profit is what a trade ended for minus what it cost, after fees; a loss is the whole cost: contracts × price + Kalshi\'s fee. A trade sold early by its stop-loss or take-profit ends at that sale.</div>' +
+    '<div class="t small dim">PAPER TRADING <span class="seg" style="margin-left:8px">' + [["all", "All"], ["paper", "Default"], ...SN].map(([k, l]) => '<button data-jf="' + k + '" class="' + (filter === k ? "on" : "") + '">' + l + " (" + counts[k] + ")</button>").join("") + "</span></div>" +
+    '<div class="hd-warn small">Every paper trade of Default, Sniper, Sniper 2, Spicy Sniper and Amalgamation in one list, newest first. Profit is what a trade ended for minus what it cost, after fees; a loss is the whole cost: contracts × price + Kalshi\'s fee. A trade sold early by its stop-loss or take-profit ends at that sale.</div>' +
     patternBox() +
     knobs +
-    (shown.length ? shown.slice(0, 60).map((x) => x.html).join("") : '<div class="small dim" style="margin-top:8px">No trades yet. Start Paper, Sniper, Sniper 2, Spicy Sniper or Market Player on FAKE MONEY and each trade appears here with what it cost, why it bought, what happened and what it learned.</div>') +
+    (shown.length ? shown.slice(0, 60).map((x) => x.html).join("") : '<div class="small dim" style="margin-top:8px">No trades yet. Start Default, Sniper, Sniper 2, Spicy Sniper or Amalgamation on FAKE MONEY and each trade appears here with what it cost, why it bought, what happened and what it learned.</div>') +
     (learn && learn.saved ? '<div class="small dim" style="margin-top:8px">💾 saved to data/' + esc(learn.saved.rulesFile || "learning.jsonl") + "</div>" : "");
   if (html !== last) { last = html; el.innerHTML = html; }
   void loadSnaps(ids.slice(0, 120));
@@ -230,6 +228,7 @@ $("#jn-body").addEventListener("click", (e) => {
 });
 $("#jn-body").addEventListener("toggle", (e) => { if (e.target.id === "jn-pattern") patOpen = e.target.open; }, true);
 window.addEventListener("tabchange", (e) => {
-  if (e.detail === "journal") { last = ""; poll(); if (!timer) timer = setInterval(() => !$("#view-journal").hidden && poll(), 5000); }
+  // the journal sits at the bottom of the HOW? tab: it refreshes while that tab is showing
+  if (e.detail === "how") { last = ""; poll(); if (!timer) timer = setInterval(() => !$("#view-how").hidden && poll(), 5000); }
 });
-if (new URLSearchParams(location.search).get("tab") === "journal") { poll(); timer = setInterval(() => !$("#view-journal").hidden && poll(), 5000); }
+if (["journal", "how"].includes(new URLSearchParams(location.search).get("tab"))) { poll(); timer = setInterval(() => !$("#view-how").hidden && poll(), 5000); }

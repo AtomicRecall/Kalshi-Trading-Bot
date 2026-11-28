@@ -1,5 +1,6 @@
-// "Copy with real money" on every paper trade: one real BUY of the same contract, or of the cheapest same-side contract that can be filled.
-// The server first says what it would do (a dry run); you confirm that, then type the confirmation phrases.
+// "Copy with real money" on every paper trade: one real BUY of exactly the same contract (the same market and the same side). It never buys another
+// market or another coin: when that one can't be bought, it says why and buys nothing.
+// The server first says what it would do (a dry run); one OK confirms it (nothing to type).
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x) => "$" + Number(x).toFixed(2);
 
@@ -14,7 +15,9 @@ export function stillBuyable(t, now = Date.now()) {
 export function copyBtn(t) {
   if (!t || t.mode !== "paper" || !t.ticker || !(t.contracts >= 1) || (t.side !== "YES" && t.side !== "NO")) return "";
   if (!stillBuyable(t)) return "";
-  return `<button class="btn sm copy-real" data-copy="1" data-ticker="${esc(t.ticker)}" data-side="${t.side}" data-n="${Math.floor(t.contracts)}" title="Buy this with real money: the same contract, or the cheapest one of the same side that can be filled">Copy with real money</button>`;
+  const paid = [t.price, t.avgPrice, t.entry].find((x) => Number.isFinite(x));
+  const price = paid !== undefined ? ` data-price="${paid}"` : "";
+  return `<button class="btn sm copy-real" data-copy="1" data-ticker="${esc(t.ticker)}" data-side="${t.side}" data-n="${Math.floor(t.contracts)}"${t.who ? ` data-who="${esc(t.who)}"` : ""}${t.asset ? ` data-asset="${esc(t.asset)}"` : ""}${price} title="Buy exactly this contract with real money: ${esc(t.asset || "")} ${t.side} on ${esc(t.ticker)}">Copy with real money</button>`;
 }
 
 async function post(body) {
@@ -30,7 +33,9 @@ document.addEventListener("click", async (e) => {
   if (!b) return;
   e.preventDefault();
   e.stopPropagation();
-  const t = { ticker: b.dataset.ticker, side: b.dataset.side, contracts: Number(b.dataset.n) };
+  // the copy is bought through the trader whose paper trade it is, and counts as that trader's real trade (never another trader's)
+  const t = { ticker: b.dataset.ticker, side: b.dataset.side, contracts: Number(b.dataset.n), which: b.dataset.who || "paper" };
+  const paidC = b.dataset.price ? Math.round(Number(b.dataset.price) * 100) : null;
   const old = b.textContent;
   b.disabled = true;
   b.textContent = "checking…";
@@ -40,22 +45,19 @@ document.addEventListener("click", async (e) => {
     const lines = [
       `COPY WITH REAL MONEY (${real ? "your REAL Kalshi account" : "your Kalshi DEMO account"})`,
       "",
-      p.kind === "exact" ? "Same contract: " + p.ticker : "The same contract can't be filled, so it would buy the cheapest " + p.side + " contract that can be: " + p.asset + " (" + p.ticker + ")",
+      "The same contract: " + p.side + " on " + p.asset + " (" + p.ticker + ")",
+      paidC !== null ? "The paper trade paid " + paidC + "¢; it costs about " + Math.round(p.estAvgPrice * 100) + "¢ now." : null,
       `Buy ${p.contracts} ${p.side}${p.wanted !== p.contracts ? " (the paper trade had " + p.wanted + "; cut to what your cash and the order book allow)" : ""} at about ${Math.round(p.estAvgPrice * 100)}¢ (limit ${Math.round(p.limitPrice * 100)}¢), ${p.secsLeft}s left in its window.`,
-      `Cost about ${usd(p.estCostUsd)} + ${usd(p.estFeeUsd)} fee = ${usd(p.estCostUsd + p.estFeeUsd)} of ${usd(p.cashUsd)} cash. If it loses, you lose all of that. If the stop-loss option is on for Paper, it sells this position when the stop is hit (only these contracts).`,
+      `Cost about ${usd(p.estCostUsd)} + ${usd(p.estFeeUsd)} fee = ${usd(p.estCostUsd + p.estFeeUsd)} of ${usd(p.cashUsd)} cash. If it loses, you lose all of that. If the stop-loss option is on for this trader, it sells this position when the stop is hit (only these contracts).`,
       "",
       "Continue?",
     ];
-    if (!confirm(lines.join("\n"))) return;
-    const typed = (prompt("Type PUT THE HOUSE DOWN to confirm this real-money buy.") || "").trim();
-    if (typed !== "PUT THE HOUSE DOWN") return alert("Not confirmed: the phrase must be exactly PUT THE HOUSE DOWN.");
-    let confirmReal = "";
-    if (real) {
-      confirmReal = (prompt("This is the REAL Kalshi API. Type REAL MONEY to confirm.") || "").trim();
-      if (confirmReal !== "REAL MONEY") return alert("Not confirmed: the phrase must be exactly REAL MONEY.");
-    }
+    // the server must answer with the very contract that was clicked: anything else is refused here too
+    if (p.ticker !== t.ticker || p.side !== t.side) return alert("Copy with real money: the server offered " + p.side + " on " + p.ticker + " instead of " + t.side + " on " + t.ticker + ". Nothing was bought.");
+    if (!confirm(lines.filter((x) => x !== null).join("\n"))) return;
+    // the OK above is the confirmation: no phrase to type (the page sends the server's confirmation words itself)
     b.textContent = "buying…";
-    const { j: done } = await post({ ...t, dryRun: false, confirm: "PUT THE HOUSE DOWN", confirmReal });
+    const { j: done } = await post({ ...t, dryRun: false, confirm: "PUT THE HOUSE DOWN", confirmReal: real ? "REAL MONEY" : "" });
     const r = done.result;
     alert(r.filled > 0 ? `Bought ${r.filled} ${done.side} on ${done.ticker} at an average of ${Math.round((r.avgPrice || done.estAvgPrice) * 100)}¢ (${r.status}).` : `Nothing was filled (${r.status}). Your account was not charged.`);
   } catch (err) {

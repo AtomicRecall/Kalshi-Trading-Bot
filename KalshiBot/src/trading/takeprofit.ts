@@ -10,9 +10,6 @@ import { settlementPrice, tradeProfit } from "../ledger/profit.ts";
  *
  * Spicy Sniper has its own, with its own rules (SPICY_TP): it buys only in the last minutes at 80-99¢, so every buy gets a target 1-20¢ above the
  * price paid, and a target above 99¢ sells at 99¢: the win is banked before the window settles.
- *
- * Market Player has one too (MARKET_TP): a target 4-25¢ above the price paid, a basic stop 10¢ below it whose multiple is learned here, and it
- * sells whatever is left a minute before the close, so its replays end there and not at the settlement.
  */
 export const TP_MIN = 10;
 export const TP_MAX = 60;
@@ -23,9 +20,9 @@ export const TP_EARLY_SECS = 600;
 export const STOP_MULT_MIN = 0.4;
 export const STOP_MULT_MAX = 2.5;
 export const autoStopWidth = (entry: number) => Math.min(0.3, Math.max(0.06, 0.35 * entry));
-/** The basic stop width under a trader's rules: a flat distance when its rules give one (Market Player), else Paper's 35% of the price paid. */
-const baseWidth = (entry: number, rules?: Pick<TpRules, "stopBase">) => rules?.stopBase ?? autoStopWidth(entry);
-const stopFrom = (entry: number, mult: number, rules?: Pick<TpRules, "stopBase">) => Math.max(0.01, Math.round((entry - baseWidth(entry, rules) * mult) * 100) / 100);
+/** The basic stop width: Paper's 35% of the price paid. */
+const baseWidth = (entry: number, _rules?: unknown) => autoStopWidth(entry);
+const stopFrom = (entry: number, mult: number, rules?: unknown) => Math.max(0.01, Math.round((entry - baseWidth(entry, rules) * mult) * 100) / 100);
 const SAMPLE_MS = 2000;
 const WINDOW_TRADES = 40;
 const MIN_TRADES = 5;
@@ -44,19 +41,13 @@ export interface TpRules {
   cap: number;
   /** true: a target above the cap is lowered to it (the win is taken at the cap); false: that buy gets no take-profit. */
   clamp: boolean;
-  /** Whether it also learns the automatic stop width (Paper, Market Player); the Snipers learn theirs in their journal. */
+  /** Whether it also learns the automatic stop width (Paper); the Snipers learn theirs in their journal. */
   stopLearning: boolean;
-  /** Whatever is left is sold at the bid when this many seconds are left, instead of being held to the settlement (Market Player); replays do the same. */
-  exitSecs?: number;
-  /** A flat basic stop distance below the price paid, in dollars, in place of Paper's 35% of the price (Market Player). The learned multiple applies to it. */
-  stopBase?: number;
 }
 /** Paper: buys in the first 5 minutes get a target 10-60¢ above the price paid (starting at 32¢), only when that is 97¢ or less. */
 export const PAPER_TP: TpRules = { min: TP_MIN, max: TP_MAX, start: TP_DEFAULT, manualMin: 5, manualMax: 90, earlySecs: TP_EARLY_SECS, cap: 0.97, clamp: false, stopLearning: true };
 /** Spicy Sniper: every buy gets a target 1-20¢ above the price paid, never above 99¢. It starts at 20¢, which for its 80-99¢ buys means selling at 99¢. */
 export const SPICY_TP: TpRules = { min: 1, max: 20, start: 20, manualMin: 1, manualMax: 20, earlySecs: 0, cap: 0.99, clamp: true, stopLearning: false };
-/** Market Player: every buy gets a target 4-25¢ above the price paid (starting at 10¢), never above 99¢; a basic stop 10¢ below it, whose multiple is learned here; and what is left is sold 60 s before the close. */
-export const MARKET_TP: TpRules = { min: 4, max: 25, start: 10, manualMin: 2, manualMax: 40, earlySecs: 0, cap: 0.99, clamp: true, stopLearning: true, exitSecs: 60, stopBase: 0.1 };
 
 /** The chart check's part of a stop lesson: it held off the stop while the chart turned back; did that pay against selling when the stop was first hit? */
 export function chartCheckLine(e: { contracts: number; entry: number; side: "YES" | "NO"; held?: { bid: number; move: number; times: number } }, net: number, after: string, fmt: (usd: number) => string): string {
@@ -105,13 +96,13 @@ export interface TpEntry {
   levelCents: number | null;
   /** [seconds left, bid] after the buy, oldest first. */
   samples: [number, number][];
-  exit?: { kind: "take-profit" | "stop-loss" | "time-exit"; price: number; at: number; trend?: boolean };
+  exit?: { kind: "take-profit" | "stop-loss"; price: number; at: number; trend?: boolean };
   /** The chart check held off its stop (see Trader): the first time's bid, the chart's turn, how many times. */
   held?: { at: number; bid: number; move: number; times: number };
   outcome?: "yes" | "no";
   status: "open" | "reviewed";
   result?: {
-    how: "take-profit" | "stop-loss" | "time-exit" | "held";
+    how: "take-profit" | "stop-loss" | "held";
     netUsd: number;
     holdNetUsd: number | null;
     /** How far above the price paid the bid went at its highest (¢). */
@@ -139,16 +130,14 @@ const cents = (x: number) => `${Math.round(x * 100)}¢`;
 const money = (x: number) => `${x < 0 ? "-" : "+"}$${Math.abs(x).toFixed(2)}`;
 
 /** Replay a watched buy with the take-profit at `levelCents` (null = none): what it would have made after fees, and how it would have ended. Under rules
- * that lower a target to their cap (Spicy Sniper's, Market Player's), the replay lowers it the same way; under rules with a time exit (Market Player's)
- * it sells what is left at the bid once that little time remains. */
-export function simulate(e: Pick<TpEntry, "contracts" | "entry" | "stopBid" | "samples" | "side">, outcome: "yes" | "no", levelCents: number | null, rules?: Pick<TpRules, "cap" | "clamp" | "exitSecs">) {
+ * that lower a target to their cap (Spicy Sniper's), the replay lowers it the same way. */
+export function simulate(e: Pick<TpEntry, "contracts" | "entry" | "stopBid" | "samples" | "side">, outcome: "yes" | "no", levelCents: number | null, rules?: Pick<TpRules, "cap" | "clamp">) {
   const buyFee = orderFee(e.contracts, e.entry);
   const target = levelCents === null ? null : rules?.clamp ? tpTarget(e.entry, levelCents, rules) : e.entry + levelCents / 100;
-  const done = (end: number, how: "take-profit" | "stop-loss" | "time-exit" | "held", sell: boolean) => ({ how, netUsd: tradeProfit({ contracts: e.contracts, buyPrice: e.entry, endPrice: end, buyFee, sellFee: sell ? orderFee(e.contracts, end) : 0 }).netUsd });
+  const done = (end: number, how: "take-profit" | "stop-loss" | "held", sell: boolean) => ({ how, netUsd: tradeProfit({ contracts: e.contracts, buyPrice: e.entry, endPrice: end, buyFee, sellFee: sell ? orderFee(e.contracts, end) : 0 }).netUsd });
   for (const [secs, bid] of e.samples) {
     if (e.stopBid !== null && secs > 45 && bid <= e.stopBid) return done(bid, "stop-loss", true);
     if (target !== null && target <= 0.99 && secs > 20 && bid >= target) return done(target, "take-profit", true);
-    if (rules?.exitSecs && secs <= rules.exitSecs) return done(bid, "time-exit", true);
   }
   return done(settlementPrice(e.side, outcome), "held", false);
 }
@@ -251,7 +240,7 @@ export class TakeProfit {
     return baseWidth(entry, this.rules);
   }
 
-  exited(ticker: string, kind: "take-profit" | "stop-loss" | "time-exit", price: number, at: number, trend = false) {
+  exited(ticker: string, kind: "take-profit" | "stop-loss", price: number, at: number, trend = false) {
     let hit = false;
     for (const e of this.entries) {
       if (e.ticker !== ticker || e.status !== "open" || e.exit) continue;
@@ -292,7 +281,7 @@ export class TakeProfit {
     const o = e.outcome;
     const hold = o ? simulate({ ...e, stopBid: null, samples: [] }, o, null).netUsd : null;
     let net: number;
-    let how: "take-profit" | "stop-loss" | "time-exit" | "held";
+    let how: "take-profit" | "stop-loss" | "held";
     if (e.exit) {
       how = e.exit.kind;
       net = tradeProfit({ contracts: e.contracts, buyPrice: e.entry, endPrice: e.exit.price, buyFee: orderFee(e.contracts, e.entry), sellFee: orderFee(e.contracts, e.exit.price) }).netUsd;
@@ -318,7 +307,6 @@ export class TakeProfit {
     let happened: string;
     if (how === "take-profit") happened = `${head} The bid reached the target and it sold at ${cents(e.exit!.price)}: ${money(net)} after fees.${hold !== null ? ` Holding to the end would have made ${money(hold)}.` : ""}`;
     else if (how === "stop-loss") happened = `${head} The ${e.exit!.trend ? "trend stop-loss (the coin's chart turned against it)" : "stop-loss"} sold it at ${cents(e.exit!.price)}: ${money(net)} after fees.${hold !== null ? ` Holding to the end would have made ${money(hold)}.` : ""}`;
-    else if (how === "time-exit") happened = `${head} It never reached the target${peakCents !== null ? ` (the bid peaked ${peakCents >= 0 ? "+" : ""}${peakCents}¢ from the price paid)` : ""}, so it sold what was left at ${cents(e.exit!.price)} before the close: ${money(net)} after fees.${hold !== null ? ` Holding to the end would have made ${money(hold)}.` : ""}`;
     else happened = `${head} It never sold early${peakCents !== null ? `: the bid peaked ${peakCents >= 0 ? "+" : ""}${peakCents}¢ from the price paid` : ""}${o ? `, and the window ended ${o.toUpperCase()}` : ""}: ${money(net)} after fees.`;
     let next: string;
     if (bestCents === null || bestNet === null) next = "The result was never reported, so this trade is not used for learning.";
@@ -358,15 +346,7 @@ export class TakeProfit {
       out.stop.push(st?.change ? `Edit applied: ${st.change}.` : better ? `Edit: this trade alone pulls the stop width toward ×${st!.bestMult}; the width (now ×${this.params.stopMult.toFixed(1)}) moves only on the last ${WINDOW_TRADES} trades together, at most ×0.1 a review, so one trade does not change it.` : `Edit: none. This trade does not argue for a different width (now ×${this.params.stopMult.toFixed(1)}).`);
     }
     // the chart check held off its stop: whether it sold later or the bid came back, compare with selling when the stop was first hit
-    if (e.held) out.stop.push(chartCheckLine(e, r.netUsd, e.exit ? (e.exit.kind === "time-exit" ? `it sold what was left at ${cents(e.exit.price)} before the close` : `${e.exit.kind === "take-profit" ? "its take-profit" : "the stop"} sold it at ${cents(e.exit.price)}`) : "the bid came back and it was held to the end", money));
-    // sold before the close without reaching its target (Market Player): the take-profit part says what a different target would have done
-    if (e.exit?.kind === "time-exit") {
-      out.tp.push(`It never reached its take-profit: ${e.levelCents === null ? "none was set" : `the target was +${e.levelCents}¢ (sell at ${cents(tpTarget(e.entry, e.levelCents, this.rules) ?? e.entry)})`}${r.peakCents !== null ? ` and the bid peaked ${r.peakCents >= 0 ? "+" : ""}${r.peakCents}¢ from the price paid` : ""}. It sold what was left at ${cents(e.exit.price)} before the close: ${money(r.netUsd)} after fees.`);
-      if (hold !== null) out.tp.push(`If it had stayed to the end${ended}: ${money(hold)}. ${hold > r.netUsd + 0.005 ? `Selling before the close cost ${money(hold - r.netUsd)} here.` : `Selling before the close saved ${money(r.netUsd - hold)} here.`}`);
-      else out.tp.push("The result was never reported, so it cannot be said whether holding would have been better.");
-      if (r.bestCents !== null && r.bestNetUsd !== null) out.tp.push(r.bestNetUsd > r.netUsd + 0.005 ? `Best target for this trade: +${r.bestCents}¢ would have made ${money(r.bestNetUsd)} instead of ${money(r.netUsd)}.` : `No target would have beaten this ${money(r.netUsd)}: the price never offered more.`);
-      out.tp.push(r.change ? `Edit applied: ${r.change}.` : `Edit: ${r.bestCents !== null && e.levelCents !== null && r.bestCents !== e.levelCents && r.bestNetUsd !== null && r.bestNetUsd > r.netUsd + 0.005 ? `this trade alone pulls the target toward +${r.bestCents}¢` : "nothing to change from this trade alone"}; the target (now +${this.levelCents()}¢) moves only on the last ${WINDOW_TRADES} trades together, at most 2¢ a review, so one trade does not change it.`);
-    }
+    if (e.held) out.stop.push(chartCheckLine(e, r.netUsd, e.exit ? `${e.exit.kind === "take-profit" ? "its take-profit" : "the stop"} sold it at ${cents(e.exit.price)}` : "the bid came back and it was held to the end", money));
     if (e.exit?.kind === "take-profit") {
       out.tp.push(`It took profit: bought at ${cents(e.entry)}, the target was +${e.levelCents ?? "?"}¢ and it sold at ${cents(e.exit.price)}: ${money(r.netUsd)} after fees.`);
       if (hold !== null) out.tp.push(`If it had stayed to the end${ended}: ${money(hold)}. ${hold > r.netUsd + 0.005 ? `Selling cost ${money(hold - r.netUsd)} here, so taking profit was a bad idea on this trade.` : `Selling saved ${money(r.netUsd - hold)} here, so taking profit was a good idea on this trade.`}`);

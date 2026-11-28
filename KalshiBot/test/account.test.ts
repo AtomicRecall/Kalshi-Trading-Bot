@@ -110,12 +110,12 @@ test("trader options survive a restart, but trading mode always starts OFF", () 
     const mk = () => new Trader({ getAsset: () => undefined, listAssets: () => [], env: "demo", logPath: join(dir, "t.jsonl"), settingsPath: join(dir, "trader-settings.json"), now: () => NOW });
     const a = mk();
     a.setRisk("aggressive");
-    a.setRequireEdge(false);
+    a.setPartial(true);
     a.setMode("paper");
     const b = mk();
     assert.equal(b.cfg.risk, "aggressive");
-    assert.equal(b.savedCfg.requireEdge, false); // your saved choice is kept
-    assert.equal(b.cfg.requireEdge, false); // paper may commit without an edge (the test option)
+    assert.equal(b.savedCfg.partial, true); // whole / partial contracts is kept
+    assert.equal(b.cfg.requireEdge, false); // "only buy when profit is expected" is retired: always off
     assert.equal(b.mode, "off");
     writeFileSync(join(dir, "trader-settings.json"), "{broken"); // damaged file: the backup copy is used
     assert.equal(mk().cfg.risk, "aggressive");

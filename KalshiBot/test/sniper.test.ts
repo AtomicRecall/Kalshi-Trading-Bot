@@ -181,7 +181,7 @@ test("Sniper 2 waits for 85c, checks the distance from the target and the time, 
   assert.equal(ok.tr.snj.kind, "sniper2");
   assert.equal(ok.tr.snj.params.minP, 0.6);
   assert.match((await run2({ bk: ask86, p: 0.7, secs: 130 })).reason, /not under 2 minutes yet/);
-  assert.match((await run2({ bk: ask86, p: 0.7, secs: 100, edge: true })).reason, /no expected profit \(only buy when profit is expected is on\)/); // the shared option applies here too
+  assert.match((await run2({ bk: ask86, p: 0.7, secs: 100, edge: true })).reason, /^SNIPER 2: YES reached 87¢/); // "only buy when profit is expected" is retired: it buys
   assert.match((await run2({ bk: book([[0.7, 500]], [[0.28, 500]]), p: 0.7, secs: 100 })).reason, /waiting for a contract to reach 85¢/);
   assert.match((await run2({ bk: ask86, p: 0.55, sd: 0.3, secs: 100 })).reason, /only 55% sure \(needs 60%\)/);
   assert.match((await run2({ bk: ask86, p: 0.7, price0: 99.8, sd: 0.3, secs: 100 })).reason, /wrong side of the line/);
@@ -248,7 +248,9 @@ test("sell orders: V2 selling YES offers it, selling NO bids YES at 1-p; legacy 
   assert.deepEqual([n.body.side, n.body.price], ["bid", "0.4000"]);
   const l = buildSellBody({ ticker: "T", side: "NO", contracts: 5, minPrice: 0.6, clientOrderId: "c" }, "legacy");
   assert.deepEqual([l.body.action, l.body.side, l.body.no_price], ["sell", "no", 60]);
-  assert.throws(() => buildSellBody({ ticker: "T", side: "YES", contracts: 0, minPrice: 0.6, clientOrderId: "c" }, "v2"), /at least 1/);
+  assert.throws(() => buildSellBody({ ticker: "T", side: "YES", contracts: 0, minPrice: 0.6, clientOrderId: "c" }, "v2"), /at least 0.01/);
+  assert.equal(buildSellBody({ ticker: "T", side: "YES", contracts: 2.37, minPrice: 0.6, clientOrderId: "c" }, "v2").body.count, "2.37"); // partial holdings sell in hundredths
+  assert.throws(() => buildSellBody({ ticker: "T", side: "YES", contracts: 0.5, minPrice: 0.6, clientOrderId: "c" }, "legacy"), /at least 1/);
 });
 
 test("real-money stop-loss: a real buy is protected like a paper one and sold (only what the bot bought, never more than the account holds) when the stop is hit", async () => {
@@ -307,7 +309,7 @@ test("real-money stop-loss: a real buy is protected like a paper one and sold (o
   assert.equal(two.tr.guards.size, 1);
 });
 
-test("real orders are priced from the book as it is at send time: a price that ran away is not chased, the limit stays within 2c of the current ask, and a fresh account read saves a slow call", async () => {
+test("real orders follow the paper rule at send time: a price that ran away is not chased, the plan's own limit is sent, and a fresh account read saves a slow call", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fast-"));
   try {
     const b = { bk: book([[0.88, 500]], [[0.09, 500]]) }; // YES ask 91c
@@ -333,9 +335,9 @@ test("real orders are priced from the book as it is at send time: a price that r
     assert.equal(placed.length, 0);
     assert.match(tr.log.at(-1)!.note, /price moved from about 91¢ to 97¢/);
     b.bk = book([[0.88, 500]], [[0.09, 500]]); // back to 91c
-    await exec(0.95); // a loose limit is tightened to the current ask + 2c
+    await exec(0.95); // the plan's limit is sent as it is, exactly what a paper buy fills against
     assert.equal(placed.length, 1);
-    assert.equal(placed[0].limitPrice, 0.93);
+    assert.equal(placed[0].limitPrice, 0.95);
     assert.equal(netCalls, 0); // the account read is fresh: no extra round trip before the order
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

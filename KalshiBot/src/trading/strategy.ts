@@ -35,8 +35,12 @@ export interface TradeConfig {
   maxContractsPerOrder: number;
   /** Orders smaller than this are not worth the fees and churn. */
   minOrderUsd: number;
-  /** true (default): only buy when the expected profit after Kalshi's fee is positive, however small. false: also buy the leaned side with no profit expected. */
+  /** Retired option ("only buy when profit is expected"): always off. Kept so older saved settings still load. */
   requireEdge: boolean;
+  /** false (default): whole contracts only. true: partial contracts too, down to 0.01 of a contract (Kalshi's fixed-point sizes), so a stake buys exactly what it can afford. */
+  partial: boolean;
+  /** Real money: when Kalshi refuses an order because its crypto shard is short of cash, move the shortfall over from your other shard and send it again (what the Kalshi app does by itself). Off by default. */
+  autoShard: boolean;
   /** Highest price it will pay per contract when buying without an edge. */
   maxNoEdgePrice: number;
   /** Sell a held contract if its bid collapses (paper and real money; a real one sells only what this bot bought). */
@@ -64,7 +68,9 @@ export const DEFAULT_TRADE_CONFIG: TradeConfig = {
   minEdgeAtLimit: 0.005,
   maxContractsPerOrder: 200,
   minOrderUsd: 2,
-  requireEdge: true,
+  requireEdge: false,
+  partial: false,
+  autoShard: false,
   maxNoEdgePrice: 0.95,
   stopLoss: true,
   stopCents: null,
@@ -147,7 +153,7 @@ export function evaluateCandidate(i: CandidateInput): Candidate {
       const frac = Math.min(Math.min(0.2, p.perMarket * small) * confidenceStake(i.winProb), Math.max(kelly, 0));
       const targetUsd = Math.max(frac * i.equityUsd, cfg.minOrderUsd * 1.5);
       const wantUsd = targetUsd - i.marketExposureUsd;
-      if (wantUsd < c) return { ok: false, reason: `already at the target of ${targetUsd.toFixed(2)} dollars here` };
+      if (wantUsd < c) return { ok: false, reason: i.marketExposureUsd > 0 ? `already at the target of ${targetUsd.toFixed(2)} dollars here` : `its stake for this market (${targetUsd.toFixed(2)} dollars) is less than one contract costs (${Math.round(c * 100)}¢): the account is too small to buy here` };
       return { ok: true, side: edge.side, tier, hasEdge: true, price: c, pEff, kelly: Math.max(kelly, 0.0005), targetUsd, wantUsd, winProb: i.winProb, reason: `${tier}: model ${(i.winProb * 100).toFixed(1)}% vs ${(c * 100).toFixed(0)}¢ + ${(fee * 100).toFixed(0)}¢ fee = expected profit ${edge.cents!.toFixed(1)}¢ per contract; stake ${(targetUsd / i.equityUsd * 100).toFixed(1)}% of account` };
     }
   }
@@ -158,7 +164,7 @@ export function evaluateCandidate(i: CandidateInput): Candidate {
   const frac = p.perMarket * 0.4 * conviction;
   const targetUsd = frac * i.equityUsd;
   const wantUsd = targetUsd - i.marketExposureUsd;
-  if (wantUsd < c) return { ok: false, reason: `already at the target of ${targetUsd.toFixed(2)} dollars here` };
+  if (wantUsd < c) return { ok: false, reason: i.marketExposureUsd > 0 ? `already at the target of ${targetUsd.toFixed(2)} dollars here` : `its stake for this market (${targetUsd.toFixed(2)} dollars) is less than one contract costs (${Math.round(c * 100)}¢): the account is too small to buy here` };
   return { ok: true, side: edge.side, tier: "no-edge", hasEdge: false, price: c, pEff: i.winProb, kelly: 0.0001 + conviction * 0.001, targetUsd, wantUsd, winProb: i.winProb, reason: `leans ${edge.side} (${(i.winProb * 100).toFixed(0)}% by the model) at ${(c * 100).toFixed(0)}¢: no price edge, so a small ${(frac * 100).toFixed(1)}%-of-account stake` };
 }
 
@@ -195,6 +201,11 @@ export type BuyPlan =
   | { action: "skip"; reason: string }
   | { action: "buy"; side: Side; contracts: number; limitPrice: number; expectedAvg: number; costUsd: number };
 
+/** The smallest size an order can have: one contract, or 0.01 of one with partial contracts on. */
+export const qtyStep = (partial: boolean) => (partial ? 0.01 : 1);
+/** Round a number of contracts down to what can be ordered: whole contracts, or hundredths of one with partial contracts on. */
+export const roundQty = (x: number, partial: boolean) => (partial ? Math.floor(x * 100 + 1e-6) / 100 : Math.floor(x + 1e-9));
+
 /** Turn a dollar allocation into a concrete immediate-or-cancel buy: contracts and the worst price accepted. */
 export function buildBuy(side: Side, winProb: number, spendUsd: number, book: OrderBook, cfg: TradeConfig, hasEdge = true): BuyPlan {
   if (spendUsd < cfg.minOrderUsd) return { action: "skip", reason: `next top-up (${spendUsd.toFixed(2)} dollars) is below the ${cfg.minOrderUsd} dollar minimum order` };
@@ -204,7 +215,18 @@ export function buildBuy(side: Side, winProb: number, spendUsd: number, book: Or
   const ceiling = hasEdge ? maxProfitablePrice(winProb, cfg.minEdgeAtLimit, 40) : cfg.maxNoEdgePrice;
   const ok = ladder.filter((l) => l.price <= ceiling + 1e-9);
   if (!ok.length) return { action: "skip", reason: `best ${side} ask ${ladder[0].price.toFixed(2)} is above my ceiling ${ceiling.toFixed(2)}` };
-  for (let n = Math.min(cfg.maxContractsPerOrder, Math.floor(spendUsd / ok[0].price)); n >= 1; n--) {
+  // the biggest size first, then smaller ones: whole contracts one by one; partial contracts in small steps (at most 400 tries), so the stake buys as much as it can
+  const top = roundQty(Math.min(cfg.maxContractsPerOrder, spendUsd / ok[0].price), cfg.partial);
+  const step = qtyStep(cfg.partial);
+  const sizes: number[] = [];
+  if (!cfg.partial) for (let n = top; n >= 1; n--) sizes.push(n);
+  else for (let k = 0, last = -1; k <= 400; k++) {
+    const n = roundQty(top * (1 - k / 400), true);
+    if (n < step) break;
+    if (n !== last) sizes.push(n);
+    last = n;
+  }
+  for (const n of sizes) {
     const f = fillCost(ok, n);
     if (!f.fully || f.avgPrice === null || f.worstPrice === null) continue;
     if ((f.slippage ?? 0) > cfg.maxSlippage) continue;
@@ -213,5 +235,5 @@ export function buildBuy(side: Side, winProb: number, spendUsd: number, book: Or
     if (hasEdge && expectedProfit(winProb, f.avgPrice, n) < cfg.minEdgeAtLimit - 1e-9) continue;
     return { action: "buy", side, contracts: n, limitPrice: f.worstPrice, expectedAvg: f.avgPrice, costUsd: n * f.avgPrice };
   }
-  return { action: "skip", reason: `${spendUsd.toFixed(2)} dollars cannot buy even one contract at an acceptable price` };
+  return { action: "skip", reason: `${spendUsd.toFixed(2)} dollars cannot buy even ${cfg.partial ? "0.01 of a" : "one"} contract at an acceptable price` };
 }

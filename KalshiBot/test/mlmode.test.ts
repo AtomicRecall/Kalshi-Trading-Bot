@@ -48,10 +48,8 @@ test("Machine Learning mode: paper only, small stakes, buys leans with no expect
   try {
     let ml = false;
     const tr = new Trader({ getAsset: () => undefined, listAssets: () => [], env: "demo", logPath: join(dir, "t.jsonl"), now: () => NOW, learning: () => ml });
-    tr.cfg = { ...tr.cfg, requireEdge: false, risk: "aggressive" }; // whatever was saved...
-    assert.equal(tr.cfg.requireEdge, false); // the saved no-edge test option applies on paper...
-    tr.cfg = { ...tr.cfg, requireEdge: true };
-    assert.equal(tr.cfg.requireEdge, true);
+    tr.cfg = { ...tr.cfg, requireEdge: true, risk: "aggressive" }; // even an old saved "only buy when profit is expected"...
+    assert.equal(tr.cfg.requireEdge, false); // ...is off: the option is retired
     assert.equal(tr.cfg.risk, "aggressive");
     ml = true;
     assert.equal(tr.cfg.requireEdge, false); // learning: also takes leans with no expected profit

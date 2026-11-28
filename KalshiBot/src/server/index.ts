@@ -3,14 +3,21 @@ import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { exec } from "node:child_process";
 import { resolveApiBase, startEnvFor, KALSHI_ENVS } from "../kalshi/client.ts";
 import { TrainerPool } from "./pool.ts";
 import { Runtime } from "./runtime.ts";
 import { tradeGuard } from "./tradeRoutes.ts";
+import { Pages } from "./pages.ts";
 import { Ledger } from "../ledger/ledger.ts";
+import { PaperResets, type PaperAccountName } from "../persist/resets.ts";
 
 const env = (k: string, d: string) => process.env[k] ?? d;
 const PORT = Number(env("PORT", "5173"));
+// closing the last browser tab stops the server, however it was started (Start Kalshi Bot, npm start, ...); AUTO_EXIT=0 keeps it running without a tab
+const pages = new Pages({ autoExit: env("AUTO_EXIT", "1") !== "0" });
+// every open tab's connection (/api/page/live): each is told "bye" when the server stops, so the tabs close at once
+const liveTabs = new Set<import("node:http").ServerResponse>();
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const pool = new TrainerPool(Number(env("TRAIN_THREADS", "2")));
 
@@ -30,10 +37,10 @@ const REAL_PHRASE = "USE REAL KALSHI";
 
 /** One ledger per environment, readable at any time whichever environment the server is running (they only read that environment's saved order log). */
 const ledgers = new Map<string, Ledger>();
-type Who = "paper" | "sniper" | "sniper2" | "spicy" | "market" | "amalgam";
-const LEDGER_FILES: Record<Who, [string, string]> = { paper: ["trades.jsonl", "ledger-results.json"], sniper: ["trades-sniper.jsonl", "ledger-results-sniper.json"], sniper2: ["trades-sniper2.jsonl", "ledger-results-sniper2.json"], spicy: ["trades-spicy.jsonl", "ledger-results-spicy.json"], market: ["trades-market.jsonl", "ledger-results-market.json"], amalgam: ["trades-amalgam.jsonl", "ledger-results-amalgam.json"] };
-const whoOf = (v: string | null): Who => (v === "sniper" || v === "sniper2" || v === "spicy" || v === "market" || v === "amalgam" ? v : "paper");
-/** Each trader (Paper, Sniper, Sniper 2, Spicy Sniper, Market Player) has its own order log, so its own ledger. */
+type Who = "paper" | "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler";
+const LEDGER_FILES: Record<Who, [string, string]> = { paper: ["trades.jsonl", "ledger-results.json"], sniper: ["trades-sniper.jsonl", "ledger-results-sniper.json"], sniper2: ["trades-sniper2.jsonl", "ledger-results-sniper2.json"], spicy: ["trades-spicy.jsonl", "ledger-results-spicy.json"], amalgam: ["trades-amalgam.jsonl", "ledger-results-amalgam.json"], gambler: ["trades-gambler.jsonl", "ledger-results-gambler.json"] };
+const whoOf = (v: string | null): Who => (v === "sniper" || v === "sniper2" || v === "spicy" || v === "amalgam" || v === "gambler" ? v : "paper");
+/** Each trader (Paper, Sniper, Sniper 2, Spicy Sniper, Amalgamation) has its own order log, so its own ledger. */
 function ledgerFor(envName: "demo" | "prod", who: Who = "paper"): Ledger {
   if (current.envName === envName) return current.algo(who)!.ledger;
   const dir = current.envName === envName ? current.dataDir : envName === "demo" ? join(ROOT, "data") : join(ROOT, "data", "prod");
@@ -41,9 +48,26 @@ function ledgerFor(envName: "demo" | "prod", who: Who = "paper"): Ledger {
   let l = ledgers.get(key);
   if (!l) {
     l = new Ledger(envName, dir, KALSHI_ENVS[envName], undefined, LEDGER_FILES[who][0], LEDGER_FILES[who][1]);
+    // that environment's own P&L resets (its data folder keeps them)
+    const rk = RESET_KEY[who];
+    l.paperSince = () => resetsFor(envName)[rk];
+    l.liveSince = () => resetsFor(envName).live[rk];
     ledgers.set(key, l);
   }
   return l;
+}
+/** Which reset slot each trader's P&L uses. */
+const RESET_KEY: Record<Who, PaperAccountName> = { paper: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", amalgam: "amalgam", gambler: "gambler" };
+/** The P&L resets of an environment: the running one's, or (read from its data folder, a few seconds at most old) the other one's. */
+const otherResets = new Map<string, { at: number; r: PaperResets }>();
+function resetsFor(envName: "demo" | "prod"): PaperResets {
+  if (current.envName === envName) return current.resets;
+  const dir = envName === "demo" ? join(ROOT, "data") : join(ROOT, "data", "prod");
+  const c = otherResets.get(dir);
+  if (c && Date.now() - c.at < 3000) return c.r;
+  const r = new PaperResets(dir);
+  otherResets.set(dir, { at: Date.now(), r });
+  return r;
 }
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml" };
@@ -67,11 +91,38 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify(body));
   };
   try {
+    // ---- the open pages: each tab keeps this connection open; it ends when the tab is closed (see src/server/pages.ts)
+    if (url.pathname === "/api/page/live" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
+      res.write(`data: ${JSON.stringify({ autoExit: pages.autoExit })}\n\n`);
+      // one bot tab at a time: an older tab (a second window, a restored tab) would keep the server alive after you close the one you use, so it is
+      // told to step aside: it closes itself, or goes quiet and stops counting as open
+      for (const old of liveTabs) {
+        try { old.write("event: replaced\ndata: {}\n\n"); } catch {}
+      }
+      const release = pages.connect();
+      liveTabs.add(res);
+      console.log(`Browser tab opened (${pages.open()} open).`);
+      const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
+      let ended = false;
+      const end = () => {
+        if (ended) return;
+        ended = true;
+        clearInterval(ping);
+        liveTabs.delete(res);
+        release();
+        const n = pages.open();
+        console.log(n ? `Browser tab closed (${n} still open).` : pages.autoExit ? "Browser tab closed (none open): the bot stops in 8 seconds unless a tab reconnects." : "Browser tab closed (none open).");
+      };
+      req.on("close", end);
+      res.on("close", end);
+      return;
+    }
     // ---- environment switch: demo.kalshi.co <-> kalshi.com
     if (url.pathname === "/api/env" && req.method === "GET") {
       const bad = tradeGuard(req, false, SWITCH_TOKEN);
       if (bad) return json(403, { error: bad });
-      return json(200, { env: current.envName, apiBase: current.apiBase, token: SWITCH_TOKEN, switching, options: { demo: KALSHI_ENVS.demo, prod: KALSHI_ENVS.prod } });
+      return json(200, { env: current.envName, apiBase: current.apiBase, token: SWITCH_TOKEN, switching, ready: current.allReady, options: { demo: KALSHI_ENVS.demo, prod: KALSHI_ENVS.prod } });
     }
     if (url.pathname === "/api/env/switch" && req.method === "POST") {
       const bad = tradeGuard(req, true, SWITCH_TOKEN);
@@ -108,17 +159,43 @@ const server = createServer(async (req, res) => {
       return json(200, current.mlState());
     }
 
+    // ---- real-money P&L resets: the bot's count of real profit and loss starts again from zero (nothing changes on Kalshi; no trade is deleted)
+    if (url.pathname === "/api/live/reset" && req.method === "POST") {
+      const bad = tradeGuard(req, true, SWITCH_TOKEN);
+      if (bad) return json(403, { error: bad });
+      const body = await readJson(req);
+      const map: Record<string, PaperAccountName | "all"> = { paper: "house", house: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", amalgam: "amalgam", gambler: "gambler", all: "all" };
+      const which = map[String(body.which)];
+      if (!which) return json(400, { error: "which must be paper, sniper, sniper2, spicy, amalgam, gambler or all" });
+      const envName: "demo" | "prod" = body.env === "prod" ? "prod" : body.env === "demo" ? "demo" : current.envName === "prod" ? "prod" : "demo";
+      const whos: Who[] = which === "all" ? ["paper", "sniper", "sniper2", "spicy", "amalgam", "gambler"] : [(Object.keys(RESET_KEY) as Who[]).find((w) => RESET_KEY[w] === which)!];
+      const archived: Partial<Record<PaperAccountName, number>> = {};
+      for (const w of whos) archived[RESET_KEY[w]] = ledgerFor(envName, w).entries().filter((e) => e.mode === "live").length;
+      const r = resetsFor(envName);
+      r.resetLive(which, archived);
+      otherResets.delete(envName === "demo" ? join(ROOT, "data") : join(ROOT, "data", "prod"));
+      return json(200, { ok: true, env: envName });
+    }
     // ---- paper P&L resets
     if (url.pathname === "/api/paper/reset" && req.method === "POST") {
       const bad = tradeGuard(req, true, SWITCH_TOKEN);
       if (bad) return json(403, { error: bad });
       const body = await readJson(req);
-      const map: Record<string, "house" | "sniper" | "sniper2" | "spicy" | "market" | "amalgam" | "all"> = { paper: "house", house: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", market: "market", amalgam: "amalgam", all: "all" };
+      const map: Record<string, "house" | "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler" | "all"> = { paper: "house", house: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", amalgam: "amalgam", gambler: "gambler", all: "all" };
       const which = map[String(body.which)];
-      if (!which) return json(400, { error: "which must be paper, sniper, sniper2, spicy, market, amalgam or all" });
+      if (!which) return json(400, { error: "which must be paper, sniper, sniper2, spicy, amalgam, gambler or all" });
       const count = (l: { entries: () => { mode: string }[] }) => l.entries().filter((e) => e.mode === "paper").length;
-      current.resets.reset(which, { house: count(current.ledger), sniper: count(current.sniperLedger), sniper2: count(current.sniper2Ledger), spicy: count(current.spicyLedger), market: count(current.marketLedger), amalgam: count(current.amalgamLedger) });
-      for (const t of [current.trader, current.sniper, current.sniper2, current.spicy, current.market, current.amalgam]) t.clearPaperPlan();
+      // the Ledger tab may be showing the other environment: its own data folder keeps its resets
+      const envName: "demo" | "prod" = body.env === "prod" ? "prod" : body.env === "demo" ? "demo" : current.envName === "prod" ? "prod" : "demo";
+      if (envName !== current.envName) {
+        const led = (w: Who) => count(ledgerFor(envName, w));
+        resetsFor(envName).reset(which, { house: led("paper"), sniper: led("sniper"), sniper2: led("sniper2"), spicy: led("spicy"), amalgam: led("amalgam"), gambler: led("gambler") });
+        otherResets.delete(envName === "demo" ? join(ROOT, "data") : join(ROOT, "data", "prod"));
+        return json(200, { ok: true, env: envName });
+      }
+      current.resets.reset(which, { house: count(current.ledger), sniper: count(current.sniperLedger), sniper2: count(current.sniper2Ledger), spicy: count(current.spicyLedger), amalgam: count(current.amalgamLedger), gambler: count(current.gamblerLedger) });
+      // only the trader(s) whose paper P&L was reset start their plan over
+      for (const [w, t] of [["house", current.trader], ["sniper", current.sniper], ["sniper2", current.sniper2], ["spicy", current.spicy], ["amalgam", current.amalgam], ["gambler", current.gambler]] as const) if (which === "all" || which === w) t.clearPaperPlan();
       return json(200, { ok: true });
     }
 
@@ -153,9 +230,9 @@ const server = createServer(async (req, res) => {
       } catch (e) {
         return json(400, { error: e instanceof Error ? e.message : String(e) });
       }
-      return json(200, { modes: { paper: current.trader.mode, sniper: current.sniper.mode, sniper2: current.sniper2.mode, spicy: current.spicy.mode, market: current.market.mode, amalgam: current.amalgam.mode } });
+      return json(200, { modes: { paper: current.trader.mode, sniper: current.sniper.mode, sniper2: current.sniper2.mode, spicy: current.spicy.mode, amalgam: current.amalgam.mode, gambler: current.gambler.mode } });
     }
-    // ---- copy a paper trade with real money: one buy of the same contract, or the cheapest fillable one of the same side
+    // ---- copy a paper trade with real money: one buy of exactly the same contract (same market, same side), never another one
     if (url.pathname === "/api/copy-real" && req.method === "POST") {
       const bad = tradeGuard(req, true, SWITCH_TOKEN);
       if (bad) return json(403, { error: bad });
@@ -169,7 +246,14 @@ const server = createServer(async (req, res) => {
         if (current.envName !== "demo" && body.confirmReal !== "REAL MONEY") return json(400, { error: "this is the REAL Kalshi API: type REAL MONEY to confirm" });
       }
       try {
-        return json(200, await current.trader.copyReal({ ticker: body.ticker, side, contracts }, !dry));
+        // through the trader whose paper trade is copied: it is that trader's real trade (its log, its P&L, its stop-loss), never Default's
+        const a = current.algo(String(body.which ?? "paper"));
+        if (!a) return json(400, { error: "unknown trader" });
+        if (a.trader !== current.trader) {
+          if (!current.trader.client) throw new Error("connect your Kalshi API key first");
+          if (a.trader.client !== current.trader.client) a.trader.setClient(current.trader.client);
+        }
+        return json(200, await a.trader.copyReal({ ticker: body.ticker, side, contracts }, !dry));
       } catch (e) {
         return json(400, { error: e instanceof Error ? e.message : String(e) });
       }
@@ -180,7 +264,7 @@ const server = createServer(async (req, res) => {
       if (bad) return json(403, { error: bad });
       const body = await readJson(req);
       const target = current.algo(String(body.which))?.trader ?? null;
-      if (!target) return json(400, { error: "which must be paper, sniper, sniper2, spicy, market or amalgam" });
+      if (!target) return json(400, { error: "which must be paper, sniper, sniper2, spicy, amalgam or gambler" });
       // Amalgamation's council: how much agreement it needs, and whether that follows what it learned
       if (target.council && (typeof body.amAuto === "boolean" || "amNeed" in body)) {
         try {
@@ -238,7 +322,7 @@ const server = createServer(async (req, res) => {
         res.writeHead(200, { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="ledger-${envName}-${who}-${mode}.csv"`, "cache-control": "no-store" });
         return res.end(led.csv(mode));
       }
-      return json(200, { ...led.view(mode), who, activeEnv: current.envName });
+      return json(200, { ...led.view(mode), who, activeEnv: current.envName, resets: { paper: { since: led.paperSince(), archived: led.paperArchived() }, live: { since: led.liveSince(), archived: led.liveArchived() } } });
     }
 
     if (await current.handle(req, res, url)) return;
@@ -264,8 +348,35 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, "127.0.0.1", () => console.log(`Kalshi 15-minute crypto analyzer [${current.envName.toUpperCase()} ${current.apiBase}]: http://localhost:${PORT}  (${[...current.rts.keys()].join(", ")})`));
 current.start();
 
-process.on("SIGINT", () => {
+// The server opens its own browser tab once every coin has loaded (after 10 minutes it opens anyway), however it was started. A tab opened this way has
+// only this page in its history, which is what lets it close itself when the server stops. NO_BROWSER=1 skips it.
+function openBrowser(url: string): void {
+  const cmd = process.platform === "win32" ? `start "" "${url}"` : process.platform === "darwin" ? `open "${url}"` : `xdg-open "${url}"`;
+  exec(cmd, () => {});
+}
+if (!env("NO_BROWSER", "")) {
+  const t0 = Date.now();
+  const wait = setInterval(() => {
+    if (pages.open() > 0) return clearInterval(wait); // a tab is already open (reloaded by hand): no second one
+    if (!current.allReady && Date.now() - t0 < 600_000) return;
+    clearInterval(wait);
+    openBrowser(`http://localhost:${PORT}`);
+    console.log(`Opened http://localhost:${PORT} in your browser. Closing that tab stops the bot; closing this window closes the tab.`);
+  }, 1000);
+}
+
+let stopping = false;
+function shutdown(why: string): void {
+  if (stopping) return;
+  stopping = true;
+  console.log(why);
+  // tell every open tab first, so it closes itself straight away instead of having to notice that the server is gone
+  for (const res of liveTabs) {
+    try { res.write("event: bye\ndata: {}\n\n"); } catch {}
+  }
   current.stop();
   pool.close();
-  process.exit(0);
-});
+  setTimeout(() => process.exit(0), liveTabs.size ? 300 : 0);
+}
+process.on("SIGINT", () => shutdown("Stopped."));
+pages.onLastClosed = () => shutdown("The last browser tab was closed: the bot stopped. (Start it again with Start Kalshi Bot or npm start.)");

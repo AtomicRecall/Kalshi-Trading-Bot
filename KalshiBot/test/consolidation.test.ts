@@ -106,7 +106,7 @@ test("shared options: risk level and 'only buy when profit is expected' set on o
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("copy a paper trade with real money: the same contract when it can be filled, else the cheapest same-side contract that can be, cut to the cash; one buy, never a sell", async () => {
+test("copy a paper trade with real money: exactly the same contract (never another coin or market), cut to the cash; one buy, never a sell", async () => {
   const dir = mkdtempSync(join(tmpdir(), "copy-"));
   try {
     const mkA = (ticker: string, bk: OrderBook) => {
@@ -147,11 +147,23 @@ test("copy a paper trade with real money: the same contract when it can be fille
     assert.equal(done.result.filled, 10);
     assert.equal(tr.log.at(-1)!.mode, "live");
     assert.match(tr.log.at(-1)!.note, /COPY of a paper trade \(exact, stop-loss at \d+¢\)/);
-    // that contract's window is over: the cheapest YES contract that can be filled is bought instead
-    const f = await tr.copyReal({ ticker: "OLD-WINDOW", side: "YES", contracts: 10 }, true) as any;
-    assert.equal(f.kind, "cheapest");
-    assert.equal(f.ticker, "T-B");
+    // ETH's YES is cheaper, but a copy of BTC's contract never buys it: a copy of ETH's buys ETH's
+    const eth: any = await tr.copyReal({ ticker: "T-B", side: "YES", contracts: 10 }, true);
+    assert.equal(eth.ticker, "T-B");
+    assert.equal(eth.asset, "ETH");
     assert.equal(placed.at(-1).ticker, "T-B");
+    // the same side of the same market: a NO copy buys NO
+    const no: any = await tr.copyReal({ ticker: "T-A", side: "NO", contracts: 5 }, false);
+    assert.equal(no.ticker, "T-A");
+    assert.equal(no.side, "NO");
+    // that contract's window is over: nothing is bought, and it says why (it used to buy the cheapest other contract)
+    await assert.rejects(tr.copyReal({ ticker: "OLD-WINDOW", side: "YES", contracts: 10 }, true), /no longer open.*Nothing was bought/);
+    assert.equal(placed.length, 2);
+    // nobody selling that side of that market: nothing is bought, even though another coin has an offer
+    assets.BTC.collector.bookFor = () => book([], [[0.09, 500]]); // no YES bids, so nobody sells NO
+    await assert.rejects(tr.copyReal({ ticker: "T-A", side: "NO", contracts: 5 }, true), /nobody is selling NO on BTC.*Nothing was bought/);
+    assert.equal(placed.length, 2);
+    assets.BTC.collector.bookFor = () => book([[0.88, 500]], [[0.09, 500]]);
     // the cash limits the size
     cash = 20;
     const small = await tr.copyReal({ ticker: "T-A", side: "YES", contracts: 100 }, false);
@@ -162,6 +174,12 @@ test("copy a paper trade with real money: the same contract when it can be fille
     cash = 500;
     client.netYesPosition = async () => -3;
     await assert.rejects(tr.copyReal({ ticker: "T-A", side: "YES", contracts: 10 }, true), /would reduce it/);
+    assert.equal(placed.length, 2);
+    // under 10 s left in its window: too late
+    client.netYesPosition = async () => 0;
+    const late = new Trader({ getAsset: (s: string) => assets[s], listAssets: () => ["BTC", "ETH"], env: "demo", logPath: join(dir, "t2.jsonl"), now: () => END - 8000 });
+    late.setClient(client);
+    await assert.rejects(late.copyReal({ ticker: "T-A", side: "YES", contracts: 10 }, true), /closes in 8s: too late to copy/);
     assert.equal(placed.length, 2);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

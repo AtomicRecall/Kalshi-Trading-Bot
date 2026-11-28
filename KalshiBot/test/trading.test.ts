@@ -5,8 +5,8 @@ import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPrivateKey, signMessage, authHeaders } from "../src/trading/signer.ts";
-import { TradeClient, buildBuyBody, parseBuyResponse, parsePositions, parseRestingOrders } from "../src/trading/tradeClient.ts";
-import { evaluateCandidate, allocate, buildBuy, DEFAULT_TRADE_CONFIG, RISK_PRESETS, type CandidateInput } from "../src/trading/strategy.ts";
+import { TradeClient, TradeError, parseBalance, buildShardTransferBody, buildBuyBody, parseBuyResponse, parsePositions, parseRestingOrders } from "../src/trading/tradeClient.ts";
+import { evaluateCandidate, allocate, buildBuy, DEFAULT_TRADE_CONFIG, RISK_PRESETS, roundQty, qtyStep, type CandidateInput } from "../src/trading/strategy.ts";
 import { Trader } from "../src/trading/trader.ts";
 import { tradeGuard } from "../src/server/tradeRoutes.ts";
 import { assessEdge } from "../src/kalshi/liquidity.ts";
@@ -45,7 +45,7 @@ test("Ed25519 keys are supported and PEM pasted with literal \\n sequences is re
 test("V2 order bodies: YES buy is a bid; NO buy is the complementary YES price; always immediate-or-cancel", () => {
   const yes = buildBuyBody({ ticker: "T", side: "YES", contracts: 7.9, limitPrice: 0.44, clientOrderId: "c1" }, "v2");
   assert.equal(yes.path, "/portfolio/events/orders");
-  assert.deepEqual(yes.body, { ticker: "T", side: "bid", count: "7.00", price: "0.4400", time_in_force: "immediate_or_cancel", self_trade_prevention_type: "taker_at_cross", client_order_id: "c1", cancel_order_on_pause: true });
+  assert.deepEqual(yes.body, { ticker: "T", side: "bid", count: "7.90", price: "0.4400", time_in_force: "immediate_or_cancel", self_trade_prevention_type: "taker_at_cross", client_order_id: "c1", cancel_order_on_pause: true });
   const no = buildBuyBody({ ticker: "T", side: "NO", contracts: 3, limitPrice: 0.3, clientOrderId: "c2" }, "v2");
   assert.equal(no.body.side, "ask");
   assert.equal(no.body.price, "0.7000"); // buying NO at 30c == offering YES at 70c
@@ -66,7 +66,8 @@ test("legacy order bodies are explicit buys", () => {
 });
 
 test("order builder rejects nonsense and the module exposes no sell path", () => {
-  assert.throws(() => buildBuyBody({ ticker: "T", side: "YES", contracts: 0.5, limitPrice: 0.5, clientOrderId: "c" }, "v2"), /at least 1/);
+  assert.throws(() => buildBuyBody({ ticker: "T", side: "YES", contracts: 0.004, limitPrice: 0.5, clientOrderId: "c" }, "v2"), /at least 0.01/);
+  assert.throws(() => buildBuyBody({ ticker: "T", side: "YES", contracts: 0.5, limitPrice: 0.5, clientOrderId: "c" }, "legacy"), /at least 1/); // the legacy API takes whole contracts only
   assert.throws(() => buildBuyBody({ ticker: "T", side: "YES", contracts: 1, limitPrice: 1.2, clientOrderId: "c" }, "v2"), /between 0 and 1/);
   assert.throws(() => buildBuyBody({ ticker: "T", side: "SELL" as any, contracts: 1, limitPrice: 0.5, clientOrderId: "c" }, "v2"), /YES or NO/);
   const src = readFileSync(new URL("../src/trading/tradeClient.ts", import.meta.url), "utf8") + readFileSync(new URL("../src/trading/trader.ts", import.meta.url), "utf8");
@@ -156,6 +157,11 @@ test("stake is a fraction of the account (no dollar setting), grows with edge, a
 });
 
 test("money already in a market counts toward its target; opposite-side holdings, conflicts, late windows and bad books block", () => {
+  // a stake smaller than one contract with nothing bought yet is not "already holds it": it says the account is too small
+  const tiny = evaluateCandidate(cand({ cfg: { ...DEFAULT_TRADE_CONFIG, requireEdge: false }, edge: assessEdge(0.45, deepNo, "YES", 5, 300), winProb: 0.45, equityUsd: 2 })) as any;
+  assert.equal(tiny.ok, false);
+  assert.match(tiny.reason, /too small to buy here/);
+  assert.doesNotMatch(tiny.reason, /already at the target/);
   const top = evaluateCandidate(cand({ marketExposureUsd: 60 }));
   assert.ok(top.ok && Math.abs(top.wantUsd - 40) < 1e-6); // tops up only the difference
   assert.equal(evaluateCandidate(cand({ marketExposureUsd: 100 })).ok, false);
@@ -167,6 +173,22 @@ test("money already in a market counts toward its target; opposite-side holdings
   assert.equal(evaluateCandidate(cand({ lean: null, edge: null })).ok, false);
   const empty = book([], []);
   assert.equal(evaluateCandidate(cand({ edge: assessEdge(0.8, empty, "YES", 5, 300), book: empty })).ok, false); // not buyable
+});
+
+test("partial contracts: with the option on, a stake buys hundredths of a contract; off, whole contracts only", () => {
+  const whole = buildBuy("YES", 0.95, 10, deepNo, { ...DEFAULT_TRADE_CONFIG }, true); // $10 at 44c
+  assert.equal(whole.action, "buy");
+  if (whole.action === "buy") assert.equal(whole.contracts, 22); // 22 whole contracts ($9.68)
+  const part = buildBuy("YES", 0.95, 10, deepNo, { ...DEFAULT_TRADE_CONFIG, partial: true }, true);
+  assert.equal(part.action, "buy");
+  if (part.action === "buy") {
+    assert.ok(part.contracts > 22 && part.contracts <= 22.73, `${part.contracts}`); // $10 / 44c = 22.72 contracts
+    assert.equal(Math.round(part.contracts * 100) / 100, part.contracts); // in hundredths
+    assert.ok(part.contracts * part.limitPrice <= 10 + 1e-9);
+  }
+  assert.equal(roundQty(3.789, true), 3.78);
+  assert.equal(roundQty(3.789, false), 3);
+  assert.equal(qtyStep(true), 0.01);
 });
 
 test("allocation spreads the budget: scales everyone down to fit the account-wide cap and the cash", () => {
@@ -251,13 +273,14 @@ test("paper mode: virtual $1,000, sizes itself, spreads across markets, never de
   }
 });
 
-function liveFixture(opts: { positions?: any[]; resting?: any[]; balance?: number; net?: number | Error } = {}) {
+function liveFixture(opts: { positions?: any[]; resting?: any[]; balance?: number; net?: number | Error; accountAgeMs?: number } = {}) {
   const placed: any[] = [];
+  const tried: any[] = [];
   const snap = { balanceUsd: opts.balance ?? 500, positions: opts.positions ?? [], resting: opts.resting ?? [], fetchedAt: 0 };
   const client: any = {
     keyId: "ABCDEFGH-1",
     orderApi: "v2",
-    account: async (now: number) => ({ ...snap, fetchedAt: now }),
+    account: async (now: number) => ({ ...snap, fetchedAt: now - (opts.accountAgeMs ?? 0) }),
     netYesPosition: async () => {
       if (opts.net instanceof Error) throw opts.net;
       return opts.net ?? 0;
@@ -268,10 +291,280 @@ function liveFixture(opts: { positions?: any[]; resting?: any[]; balance?: numbe
     },
     balanceUsd: async () => snap.balanceUsd,
   };
-  return { client, placed };
+  return { client, placed, tried };
 }
 
-test("live mode reads the account: sizes from the real balance, respects your positions and resting orders, fails closed", async () => {
+test("real money trades exactly like paper: the same buy and the same size, whatever the real balance; only a refusal for lack of cash sends a smaller order", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "same-"));
+  try {
+    const asset = fakeAsset(0.95, deepNo, "T-BTC");
+    const flat = () => ({ realizedUsd: 0, atWorkUsd: 0, open: 0, pending: 0 });
+    const first = async (mode: "paper" | "live", balance: number) => {
+      let t = 1_700_000_000_000;
+      const fx = liveFixture({ balance });
+      // Kalshi's own check: every contract at the full limit price, plus the fee, must be covered by the cash
+      const place = fx.client.placeBuy;
+      fx.client.placeBuy = async (o: any) => {
+        if (o.contracts * o.limitPrice + Math.ceil(7 * o.contracts * o.limitPrice * (1 - o.limitPrice)) / 100 > balance) {
+          fx.tried.push(o);
+          throw new TradeError(400, "Kalshi returned HTTP 400", '{"error":{"code":"insufficient_balance","message":"insufficient balance"}}');
+        }
+        return place(o);
+      };
+      const tr = new Trader({ getAsset: () => asset, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `t${Math.random()}.jsonl`), now: () => t, paperAccount: flat, liveAccount: flat });
+      tr.setClient(fx.client);
+      tr.setMode(mode);
+      for (let k = 0; k < 3 && !tr.log.length; k++) {
+        t += 7000;
+        await tr.tick();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      return { tr, fx, e: tr.log[0] };
+    };
+    const paper = await first("paper", 500);
+    assert.ok(paper.e && paper.e.requested > 0);
+    for (const bal of [50_000, 500]) {
+      const live = await first("live", bal);
+      assert.equal(live.fx.placed.length, 1);
+      assert.equal(live.fx.placed[0].side, paper.e.side);
+      assert.equal(live.fx.placed[0].contracts, paper.e.requested);
+      assert.equal(live.fx.placed[0].limitPrice, paper.e.limitPrice);
+    }
+    // a small account: the exact paper order is still sent first; only Kalshi's refusal sends what the cash covers
+    const poor = await first("live", 5);
+    assert.equal(poor.fx.tried.length, 1);
+    assert.equal(poor.fx.tried[0].contracts, paper.e.requested);
+    assert.equal(poor.fx.tried[0].limitPrice, paper.e.limitPrice);
+    assert.equal(poor.fx.placed.length, 1);
+    assert.ok(poor.fx.placed[0].contracts < paper.e.requested && poor.fx.placed[0].contracts >= 1);
+    assert.equal(poor.e.requested, poor.fx.placed[0].contracts); // the log shows what went through
+    assert.match(poor.e.note, /refused the paper size of \d+: insufficient balance; sent \d+/);
+    // no cash at all: the paper order is still sent, and Kalshi's refusal is written down
+    const broke = await first("live", 0);
+    assert.equal(broke.fx.tried.length, 1);
+    assert.equal(broke.fx.tried[0].contracts, paper.e.requested);
+    assert.equal(broke.fx.placed.length, 0);
+    assert.equal(broke.e.status, "error");
+    assert.match(broke.e.note, /Kalshi refused it: insufficient balance/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Kalshi exchange shards: the cash on the crypto shard is read, moves are built right, and a crypto order is sized from the crypto shard's cash", async () => {
+  const b = parseBalance({ balance: 1043, portfolio_value: 0, balance_breakdown: [{ exchange_index: 0, balance: "9.00" }, { exchange_index: 2, balance: "1.43" }] });
+  assert.equal(b.cashUsd, 10.43);
+  assert.deepEqual(b.shardCashUsd, { 0: 9, 2: 1.43 });
+  assert.equal(parseBalance({ balance: 500 }).shardCashUsd, undefined); // no breakdown reported: unknown, not zero
+  const t = buildShardTransferBody(1.5, 0, 2, "id-1");
+  assert.deepEqual(t, { source: "event_contract", destination: "event_contract", amount: 15000, source_exchange_shard: 0, destination_exchange_shard: 2, client_transfer_id: "id-1" }); // centicents
+  assert.throws(() => buildShardTransferBody(1, 2, 2, "x"), /already on that shard/);
+  assert.throws(() => buildShardTransferBody(0, 0, 2, "x"), /at least/);
+  // $50 in total but only $1 on the crypto shard: Kalshi refuses the paper-size order, and the retry is sized to the $1 there and says why
+  const dir = mkdtempSync(join(tmpdir(), "shard-"));
+  try {
+    const asset = fakeAsset(0.95, deepNo, "T-BTC");
+    const flat = () => ({ realizedUsd: 0, atWorkUsd: 0, open: 0, pending: 0 });
+    let t0 = 1_700_000_000_000;
+    const fx = liveFixture({ balance: 50 });
+    fx.client.account = async (now: number) => ({ balanceUsd: 50, shardCashUsd: { 0: 49, 2: 1 }, positions: [], resting: [], fetchedAt: now });
+    const place = fx.client.placeBuy;
+    fx.client.placeBuy = async (o: any) => {
+      if (o.contracts * o.limitPrice > 1) {
+        fx.tried.push(o);
+        throw new TradeError(400, "Kalshi returned HTTP 400", JSON.stringify({ error: { code: "insufficient_balance" } }));
+      }
+      return place(o);
+    };
+    const tr = new Trader({ getAsset: () => asset, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, "s.jsonl"), now: () => t0, paperAccount: flat, liveAccount: flat });
+    tr.setClient(fx.client);
+    tr.setMode("live");
+    for (let k = 0; k < 3 && !tr.log.length; k++) { t0 += 7000; await tr.tick(); await new Promise((r) => setTimeout(r, 5)); }
+    assert.equal(tr.accountView()!.cryptoCashUsd, 1);
+    assert.equal(fx.tried.length, 1);
+    assert.equal(fx.placed.length, 1);
+    assert.ok(fx.placed[0].contracts * fx.placed[0].limitPrice <= 1);
+    assert.match(tr.log[0].note, /only 1\.00 of your 50\.00 is on Kalshi's crypto shard/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("automatic move to the crypto shard: the client moves only the shortfall from the richest shard and waits for it to show", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const k = loadPrivateKey(privateKey.export({ type: "pkcs1", format: "pem" }) as string);
+  const shards: Record<number, number> = { 0: 9.8, 2: 0.63 };
+  const posts: any[] = [];
+  const f = (async (url: string, init: any) => {
+    if (String(url).endsWith("/portfolio/balance")) return new Response(JSON.stringify({ balance: 1043, balance_breakdown: Object.entries(shards).map(([i, v]) => ({ exchange_index: Number(i), balance: v.toFixed(2) })) }));
+    if (String(url).endsWith("/portfolio/intra_exchange_instance_transfer")) {
+      const b = JSON.parse(init.body);
+      posts.push(b);
+      shards[b.source_exchange_shard] -= b.amount / 10000; // Kalshi applies the move
+      shards[b.destination_exchange_shard] += b.amount / 10000;
+      return new Response(JSON.stringify({ transfer_id: "t1" }));
+    }
+    return new Response("{}", { status: 404 });
+  }) as unknown as typeof fetch;
+  const c = new TradeClient("https://x.test/trade-api/v2", "KEY-ID-1234", k, "v2", f);
+  c.moveWaitMs = 0;
+  const r = await c.ensureShardCash(3, 2, () => "id-1");
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0], { source: "event_contract", destination: "event_contract", amount: 23700, source_exchange_shard: 0, destination_exchange_shard: 2, client_transfer_id: "id-1" }); // $2.37 = the shortfall
+  assert.equal(r.movedUsd, 2.37);
+  assert.equal(r.fromShard, 0);
+  assert.ok(Math.abs(r.haveUsd - 3) < 1e-9);
+  // already enough there: nothing is moved
+  const again = await c.ensureShardCash(2, 2, () => "id-2");
+  assert.equal(again.movedUsd, 0);
+  assert.equal(posts.length, 1);
+});
+
+test("automatic move to the crypto shard: on, a refused order gets the cash moved over and is sent again at the paper size; off, nothing is moved", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "autoshard-"));
+  try {
+    const asset = fakeAsset(0.95, deepNo, "T-BTC");
+    const flat = () => ({ realizedUsd: 0, atWorkUsd: 0, open: 0, pending: 0 });
+    const run = async (auto: boolean) => {
+      let t0 = 1_700_000_000_000;
+      const fx = liveFixture({ balance: 500 });
+      let crypto = 1; // $1 on the crypto shard, the rest elsewhere
+      const moves: number[] = [];
+      fx.client.account = async (now: number) => ({ balanceUsd: 500, shardCashUsd: { 0: 500 - crypto, 2: crypto }, positions: [], resting: [], fetchedAt: now });
+      fx.client.ensureShardCash = async (need: number) => { const amt = Math.max(0, Math.ceil((need - crypto) * 100) / 100); moves.push(amt); crypto += amt; return { movedUsd: amt, fromShard: 0, haveUsd: crypto }; };
+      const place = fx.client.placeBuy;
+      fx.client.placeBuy = async (o: any) => {
+        if (o.contracts * o.limitPrice > crypto) { fx.tried.push(o); throw new TradeError(400, "Kalshi returned HTTP 400", JSON.stringify({ error: { code: "insufficient_balance" } })); }
+        return place(o);
+      };
+      const tr = new Trader({ getAsset: () => asset, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `a${auto}.jsonl`), now: () => t0, paperAccount: flat, liveAccount: flat });
+      tr.setAutoShard(auto);
+      tr.setClient(fx.client);
+      tr.setMode("live");
+      for (let k = 0; k < 3 && !tr.log.length; k++) { t0 += 7000; await tr.tick(); await new Promise((r) => setTimeout(r, 5)); }
+      return { tr, fx, moves };
+    };
+    const on = await run(true);
+    assert.equal(on.moves.length, 1);
+    assert.equal(on.fx.tried.length, 1); // the first, refused try
+    assert.equal(on.fx.placed.length, 1);
+    assert.equal(on.fx.placed[0].contracts, on.fx.tried[0].contracts); // sent again at the very same (paper) size
+    assert.match(on.tr.log[0].note, /moved \d+\.\d\d from Kalshi shard 0 to the crypto shard first/);
+    const off = await run(false);
+    assert.equal(off.moves.length, 0); // never moves money unless the setting is on
+    assert.ok(off.fx.placed.length === 0 || off.fx.placed[0].contracts * off.fx.placed[0].limitPrice <= 1); // only what the $1 there covers
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Default Gambler bets on the prediction like the app: once per coin per window from 60% sure, at whatever the price is under 99c", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gambler-"));
+  try {
+    let t = 1_700_000_000_000;
+    const run = async (p: number, bk: OrderBook, ticks = 3) => {
+      const a = fakeAsset(p, bk, "T-BTC");
+      const tr = new Trader({ getAsset: () => a, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `g${Math.random()}.jsonl`), now: () => t, sniper: "gambler" });
+      tr.setMode("paper");
+      for (let k = 0; k < ticks; k++) { t += 7000; await tr.tick(); await new Promise((r) => setTimeout(r, 5)); }
+      return tr;
+    };
+    // 80% UP, YES at 44c: one bet on YES, and no second bet in the same window
+    const yes = await run(0.8, deepNo);
+    assert.equal(yes.log.length, 1);
+    assert.equal(yes.log[0].side, "YES");
+    assert.ok(yes.log[0].filled > 0);
+    assert.match(yes.log[0].note, /DEFAULT GAMBLER: the prediction is 80% UP, so it bets on YES/);
+    assert.match(yes.plan.find((r) => r.asset === "BTC")!.reason, /one bet per coin per window/);
+    // a high price does not stop it (no profit-edge limit): YES at 96c with an 80% call still gets a bet
+    const dear = await run(0.8, book([], [[0.04, 500]]), 1);
+    assert.equal(dear.log.length, 1);
+    assert.ok(dear.log[0].avgPrice! >= 0.95);
+    // 99c: nothing to win, no bet
+    const top = await run(0.97, book([], [[0.005, 500]]), 1);
+    assert.equal(top.log.length, 0);
+    assert.match(top.plan[0].reason, /99¢ even a right call pays nothing/);
+    // under 60% sure: no bet
+    const meh = await run(0.55, deepNo, 1);
+    assert.equal(meh.log.length, 0);
+    assert.match(meh.plan[0].reason, /the prediction is 55% UP: it bets from 60%/);
+    // DOWN: it bets on NO
+    const down = await run(0.2, book([[0.5, 500]], [[0.4, 500]]), 1);
+    assert.equal(down.log.length, 1);
+    assert.equal(down.log[0].side, "NO");
+    // app-like: no stop-loss unless switched on
+    assert.equal(yes.savedCfg.stopLoss, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Default Gambler follows Default's lessons: a losing setup is skipped, a playbook rule can shrink the bet, and it never writes to the lessons", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "glessons-"));
+  try {
+    let t = 1_700_000_000_000;
+    const writes: string[] = [];
+    const lessons = (veto: boolean, factor: number) => ({
+      check: () => ({ veto, reasons: veto ? ["learned lesson: BTC no-edge late has lost 0.30 per contract on average over 12 past cases (25% won)"] : [] }),
+      peek: () => ({ skip: null, factor, rules: factor < 1 ? [{ id: "R7", text: "smaller bets on BTC near 50/50" }] : [] }),
+      consult: () => { writes.push("consult"); return { skip: null, factor: 1, rules: [] }; },
+      recordTrade: () => { writes.push("recordTrade"); },
+    }) as any;
+    const run = async (L: any) => {
+      const a = fakeAsset(0.8, deepNo, "T-BTC");
+      const tr = new Trader({ getAsset: () => a, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `l${Math.random()}.jsonl`), now: () => t, sniper: "gambler", lessons: L });
+      tr.setMode("paper");
+      t += 7000;
+      await tr.tick();
+      await new Promise((r) => setTimeout(r, 5));
+      return tr;
+    };
+    const blocked = await run(lessons(true, 1));
+    assert.equal(blocked.log.length, 0);
+    assert.equal(blocked.plan[0].step, "lessons");
+    assert.match(blocked.plan[0].reason, /Default's lesson blocks it: learned lesson: BTC/);
+    const full = await run(lessons(false, 1));
+    const half = await run(lessons(false, 0.5));
+    assert.equal(full.log.length, 1);
+    assert.equal(half.log.length, 1);
+    assert.ok(Math.abs(half.log[0].requested - full.log[0].requested / 2) <= 1, `${half.log[0].requested} vs ${full.log[0].requested}`); // the stake is halved
+    assert.match(half.log[0].note, /Stake cut to 50% by Default's lessons: R7/);
+    assert.deepEqual(writes, []); // read only: never consult (which records), never recordTrade
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("traders run independently: one trader's buy on the shared Kalshi account does not count as another trader's holding", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "indep-"));
+  try {
+    const asset = fakeAsset(0.95, deepNo, "T-BTC");
+    const flat = () => ({ realizedUsd: 0, atWorkUsd: 0, open: 0, pending: 0 });
+    let t = 1_700_000_000_000;
+    const fx = liveFixture({ balance: 50_000 });
+    const mk = (name: string) => new Trader({ getAsset: () => asset, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, `${name}.jsonl`), now: () => t, paperAccount: flat, liveAccount: flat });
+    const a = mk("a");
+    const b = mk("b");
+    for (const tr of [a, b]) { tr.setClient(fx.client); tr.setMode("live"); }
+    // A buys first; the account now holds YES on T-BTC
+    for (let k = 0; k < 3 && !a.log.length; k++) { t += 7000; await a.tick(); await new Promise((r) => setTimeout(r, 5)); }
+    assert.equal(fx.placed.length, 1);
+    fx.client.account = async (now: number) => ({ balanceUsd: 50_000, positions: [{ ticker: "T-BTC", net: fx.placed[0].contracts, exposureUsd: 50 }], resting: [], fetchedAt: now });
+    await b.refreshAccount();
+    // B still makes its own full buy, as if A did not exist (the same side, so Kalshi allows it)
+    for (let k = 0; k < 3 && !b.log.length; k++) { t += 7000; await b.tick(); await new Promise((r) => setTimeout(r, 5)); }
+    assert.equal(fx.placed.length, 2);
+    assert.equal(fx.placed[1].contracts, fx.placed[0].contracts);
+    assert.ok(!b.plan.some((r) => r.state === "at-target"));
+    // each trader's log holds only its own order
+    assert.equal(a.log.length, 1);
+    assert.equal(b.log.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("live mode reads the account: respects your positions and resting orders, fails closed", async () => {
   const dir = mkdtempSync(join(tmpdir(), "trader-"));
   try {
     const asset = fakeAsset(0.95, deepNo, "T-BTC");
@@ -304,20 +597,17 @@ test("live mode reads the account: sizes from the real balance, respects your po
     const trR = await run(resting);
     assert.equal(resting.placed.length, 0);
     assert.match(trR.lastDecision.BTC, /will not fight/);
-    // money already there counts toward the target: about $50 target, $40 in -> top up ~$10
-    const topup = liveFixture({ balance: 500, positions: [{ ticker: "T-BTC", net: 100, exposureUsd: 40 }] });
-    await run(topup, 2);
-    assert.equal(topup.placed.length, 1);
-    assert.ok(topup.placed[0].contracts <= 32); // only the ~$14 still missing (target 10% of $540 equity), not a fresh $54
-    const nearlyThere = liveFixture({ balance: 500, positions: [{ ticker: "T-BTC", net: 100, exposureUsd: 54 }] });
-    await run(nearlyThere, 2);
-    assert.equal(nearlyThere.placed.length, 0); // a ~$1.80 top-up is not worth an order
+    // a same-side position on the account that this trader did not buy does not shrink its buy: money at work is its own buys, as in paper
+    const other = liveFixture({ balance: 500, positions: [{ ticker: "T-BTC", net: 100, exposureUsd: 40 }] });
+    await run(other, 2);
+    assert.equal(other.placed.length, 1);
+    assert.ok(other.placed[0].contracts > 32);
     // account-wide cap already used -> no buy
     const full = liveFixture({ balance: 100, positions: [{ ticker: "OTHER", net: 5, exposureUsd: 400 }] });
     await run(full);
     assert.equal(full.placed.length, 0);
-    // positions endpoint failing at order time -> no buy
-    const down = liveFixture({ net: new Error("positions endpoint down") });
+    // positions endpoint failing at order time -> no buy (the account read is 10 s old, so the order re-checks the position itself)
+    const down = liveFixture({ net: new Error("positions endpoint down"), accountAgeMs: 10_000 });
     const trD = await run(down);
     assert.equal(down.placed.length, 0);
     assert.equal(trD.log.at(-1)!.status, "error");
@@ -328,7 +618,7 @@ test("live mode reads the account: sizes from the real balance, respects your po
     };
     const trB = await run(broken);
     assert.equal(broken.placed.length, 0);
-    assert.match(trB.lastDecision.all, /cannot read the account|waiting/);
+    assert.match(trB.lastDecision.all, /cannot read the account|waiting|balance unknown/);
     tr.setClient(null);
     assert.equal(tr.mode, "off"); // forgetting the key stops live trading
   } finally {
@@ -349,7 +639,7 @@ test("trading endpoints refuse non-local hosts, cross-origin pages, non-JSON and
 test("without a price edge it still buys the leaned side (small, conviction-scaled), unless edge is required or it cannot be bought", () => {
   const fair = book([], [[0.4, 500]]); // YES ask 0.60 vs model 0.62: no edge
   const loose = { ...DEFAULT_TRADE_CONFIG, requireEdge: false };
-  assert.equal(evaluateCandidate(cand({ book: fair, edge: assessEdge(0.62, fair, "YES", 5, 300), winProb: 0.62 })).ok, false); // default: profit-focused, no profit expected = no buy
+  assert.equal(evaluateCandidate(cand({ book: fair, edge: assessEdge(0.62, fair, "YES", 5, 300), winProb: 0.62 })).ok, true); // default now: "only buy when profit is expected" is off, so it buys the lean
   const noEdge = evaluateCandidate(cand({ book: fair, edge: assessEdge(0.62, fair, "YES", 5, 300), winProb: 0.62, cfg: loose }));
   assert.ok(noEdge.ok);
   if (noEdge.ok) {

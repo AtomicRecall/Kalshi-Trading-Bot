@@ -94,13 +94,22 @@ export function createTradeHandler(opts: TradeRouteOptions) {
         trader.mode = "off";
         return json(200, state());
       }
+      // move cash to Kalshi's crypto shard (an intra-account transfer: nothing leaves the account); only from the button, after you confirm
+      if (pathname === "/api/trade/shard-move") {
+        if (body.confirm !== "MOVE") return json(400, { error: "confirm the move first" });
+        const usd = Number(body.amountUsd);
+        if (!(usd >= 0.01)) return json(400, { error: "the amount must be at least $0.01" });
+        const r = await trader.moveToCryptoShard(usd);
+        return json(200, { ...state(), moved: r });
+      }
       if (pathname === "/api/trade/refresh") {
         await trader.refreshAccount();
         return json(200, state());
       }
       if (pathname === "/api/trade/config") {
         if (body.risk) trader.setRisk(body.risk);
-        if (typeof body.requireEdge === "boolean") trader.setRequireEdge(body.requireEdge);
+        if (typeof body.partial === "boolean") trader.setPartial(body.partial);
+        if (typeof body.autoShard === "boolean") trader.setAutoShard(body.autoShard);
         if (typeof body.stopLoss === "boolean") trader.setStopLoss(body.stopLoss);
         if (body.mode) {
           const m = body.mode;

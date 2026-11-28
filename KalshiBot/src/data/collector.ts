@@ -5,11 +5,13 @@ import { ObsLog } from "./persist.ts";
 import type { MarketOdds, Obs, OrderBook } from "../types.ts";
 
 export type ConnState = "connecting" | "live" | "stale" | "disconnected";
+/** A price poll that has not come back after this long is given up (the request itself times out after 10 s; this is the safety net). */
+export const POLL_HUNG_MS = 30_000;
 
 export interface CollectorConfig {
   pollMs: number;
   marketPollMs: number;
-  /** When set, the order book alone is refreshed this often between the market polls (a trader holds a position here, or Market Player is about to trade). */
+  /** When set, the order book alone is refreshed this often between the market polls (a trader holds a position here). */
   bookPollMs?: number | null;
   staleAfterMs: number;
   backfillHours: number;
@@ -46,6 +48,8 @@ export class Collector extends EventEmitter {
   eventTicker: string | null = null;
   private running = false;
   private inflight = false;
+  /** When the poll in flight started: a poll that has not come back after POLL_HUNG_MS is given up, so one stuck request cannot stop the feed. */
+  private inflightSince = 0;
   private failStreak = 0;
   private timer: NodeJS.Timeout | null = null;
   private marketTimer: NodeJS.Timeout | null = null;
@@ -190,7 +194,7 @@ export class Collector extends EventEmitter {
 
   /**
    * Fetch only the order book of the current market (one request), for when prices must be fresher than the market poll gives: a trader holds a
-   * position here, or Market Player is about to buy. Skipped while a market refresh or another book refresh is in flight, and once the window has
+   * position here, or a copy is about to buy. Skipped while a market refresh or another book refresh is in flight, and once the window has
    * closed. Returns whether a new book was stored.
    */
   async refreshBook(now = Date.now()): Promise<boolean> {
@@ -250,8 +254,13 @@ export class Collector extends EventEmitter {
 
   /** One live poll. Guarded against overlap. Returns number of new observations. */
   async pollOnce(): Promise<number> {
-    if (this.inflight) return 0;
+    if (this.inflight) {
+      if (Date.now() - this.inflightSince < POLL_HUNG_MS) return 0;
+      // the last poll never came back (a request that hung): give it up and poll again, or the coin's price would stop updating for good
+      this.recordError(new Error(`a price request hung for over ${Math.round(POLL_HUNG_MS / 1000)}s: polling again`));
+    }
     this.inflight = true;
+    this.inflightSince = Date.now();
     this.stats.polls++;
     try {
       const ticker = this.liveTicker();
@@ -286,9 +295,22 @@ export class Collector extends EventEmitter {
     if (!this.running) return;
     const delay = this.failStreak ? Math.min(60_000, this.cfg.pollMs * 2 ** Math.min(this.failStreak, 5)) : this.cfg.pollMs;
     this.timer = setTimeout(async () => {
-      await this.pollOnce();
-      this.checkStale();
-      this.loopPoll();
+      // the next poll is always scheduled, whatever happens in this one (an error anywhere here used to stop the coin's feed for good: "STALE")
+      let guard: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const finished = await Promise.race([this.pollOnce().then(() => true), new Promise<boolean>((r) => (guard = setTimeout(() => r(false), POLL_HUNG_MS)))]);
+        if (!finished) {
+          // that poll is stuck: stop waiting for it, let the next one start (STALE used to stay until a restart)
+          this.recordError(new Error(`a price request hung for over ${Math.round(POLL_HUNG_MS / 1000)}s: polling again`));
+          this.inflight = false;
+        }
+        this.checkStale();
+      } catch (e) {
+        this.recordError(e);
+      } finally {
+        clearTimeout(guard);
+        this.loopPoll();
+      }
     }, delay);
   }
 

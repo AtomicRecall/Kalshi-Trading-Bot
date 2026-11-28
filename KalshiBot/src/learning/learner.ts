@@ -356,6 +356,14 @@ export class Learner {
     return a;
   }
 
+  /**
+   * The same answer as consult, without remembering anything: for a trader that follows these lessons without teaching them (Default Gambler), so its
+   * bets never change how the rules are scored.
+   */
+  peek(c: Cand): Applied {
+    return applyRules(this.rules, c);
+  }
+
   private upsertRule(t: TradeRec, draft: Omit<Rule, "id">): { rule: Rule; reinforced: boolean } {
     const sigNew = ruleSignature(draft);
     const existing = this.rules.find((r) => r.active && ruleSignature(r) === sigNew);

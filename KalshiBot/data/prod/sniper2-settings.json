@@ -1,1 +1,1 @@
-{"risk":"aggressive","requireEdge":false,"assets":[],"stopLoss":true,"stopCents":57,"thesisStop":true,"thesisSd":0.25,"stopHoldSec":0}
+{"risk":"aggressive","partial":true,"autoShard":true,"assets":[],"stopLoss":false,"stopCents":57,"thesisStop":true,"thesisSd":0.25,"stopHoldSec":0,"stopChart":true,"stopTrend":false,"stopTrendMoves":1.5}

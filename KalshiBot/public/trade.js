@@ -1,24 +1,27 @@
-// "PUT THE HOUSE DOWN": auto trading with five traders (Paper, Sniper, Sniper 2, Spicy Sniper, Market Player), each runnable on real money or on paper.
-// The API key goes to the local server and is held in memory only.
+// TRADERS tab: the trader picker with Stop all and the shared options next to it (the paper balance is in the page header), then one trader at a time: on the left its clock, its FAKE MONEY and REAL MONEY
+// buttons, its stop-loss and take-profit, its account, positions and results, next orders and attempts. The API key is connected from the header (key.js).
 import { copyBtn } from "/copy.js";
 import { gateLine } from "/gate.js";
-import { splitKeyFile } from "/keyfile.js";
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x, d = 2) => (x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "$") + Math.abs(Number(x)).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }));
 const etTime = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
-const NAMES = { paper: "Paper", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", market: "Market Player", amalgam: "Amalgamation" };
-const ORDER = ["paper", "sniper", "sniper2", "spicy", "market", "amalgam"];
+const NAMES = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", amalgam: "Amalgamation", gambler: "Default Gambler" };
+const ORDER = ["paper", "sniper", "sniper2", "spicy", "amalgam", "gambler"];
 
 let token = "";
 let st = null; // /api/trade/state (key, risk, options)
-const S = { paper: null, sniper: null, sniper2: null, spicy: null, market: null, amalgam: null }; // /api/algo/state?which=
+const S = { paper: null, sniper: null, sniper2: null, spicy: null, amalgam: null, gambler: null }; // /api/algo/state?which=
 let paperInfo = null; // /api/paper/state
 let who = sessionStorage.getItem("hdWho") || "paper";
-// the trader whose stop-loss and take-profit the PUT THE HOUSE DOWN panel shows (the TRADERS tab has its own pick, `who`)
-let cfgWho = NAMES[sessionStorage.getItem("hdCfgWho")] ? sessionStorage.getItem("hdCfgWho") : "paper";
-let tab = sessionStorage.getItem("hdTab") === "log" ? "log" : "plan";
-let secMode = null; // the trades section shows "paper" or "live" trades; null follows the trader (live while it trades real money)
+// the trades section shows a trader's "paper" or "live" trades. It follows what that trader is running (Real money while it runs on real money,
+// else Paper); a toggle you click is kept for that trader only, and only until that trader's mode changes
+const secPick = {};
+const secFor = (k) => {
+  const mode = S[k] ? S[k].mode : "off";
+  const p = secPick[k];
+  return p && p.mode === mode ? p.sec : mode === "live" ? "live" : "paper";
+};
 
 async function api(path, body) {
   const opts = body === undefined ? { cache: "no-store" } : { method: "POST", headers: { "content-type": "application/json", "x-trade-token": token }, body: JSON.stringify(body) };
@@ -38,33 +41,17 @@ async function postJson(path, body) {
   return j;
 }
 
-$("#trade-body").innerHTML = `
-<div class="hd-warn small">Five traders, each on real money or on paper: <b>Paper</b> (the learning trader: predicts first, then bets in proportion to how sure it is), <b>Sniper</b> (waits for the last minutes and buys contracts every projection line agrees on), <b>Sniper 2</b> (buys a contract that has reached 85¢ with under 2 minutes left, with a stop-loss 20-30¢ below), <b>🌶️ Spicy Sniper</b> (Sniper's brain, but it trusts itself to be right 95% of the time, bets 2.5× Sniper's stake and banks its wins with a take-profit) and <b>📈 Market Player</b> (no prediction: in the last 5 minutes it buys a contract that is already rising when the coin makes a strong move the same way, and sells at a profit, at a stop-loss, or a minute before the close). Stop-losses work on paper and on real money: a real stop SELLS the contracts the bot bought, and nothing else; the bot never cancels orders. Real money can be lost. Everything starts OFF every launch.</div>
+const house = document.createElement("div");
+house.innerHTML = `
 <div class="hd-clock small" id="hd-clock"></div>
 <div class="hd-actions" id="hd-buttons">
-  <button id="m-house" class="btn house" title="Choose which traders to run on REAL money, together">PUT THE HOUSE DOWN</button>
-  <button id="m-paper-real" class="btn live">Paper (REAL MONEY)</button>
-  <button id="m-sniper-real" class="btn live">Sniper (REAL MONEY)</button>
-  <button id="m-paper" class="btn">Paper (FAKE MONEY)</button>
-  <button id="m-sniper" class="btn both">Sniper (FAKE MONEY)</button>
-  <button id="m-s2-real" class="btn live">Sniper 2 (REAL MONEY)</button>
-  <button id="m-s2" class="btn both">Sniper 2 (FAKE MONEY)</button>
-  <button id="m-sp-real" class="btn live">Spicy Sniper (REAL MONEY)</button>
-  <button id="m-sp" class="btn spicy">🌶️ Spicy Sniper (FAKE MONEY)</button>
-  <button id="m-mk-real" class="btn live">Market Player (REAL MONEY)</button>
-  <button id="m-mk" class="btn mkt">📈 Market Player (FAKE MONEY)</button>
-  <button id="m-am-real" class="btn live">Amalgamation (REAL MONEY)</button>
-  <button id="m-am" class="btn amal">🧬 Amalgamation (FAKE MONEY)</button>
+  <span class="btn-pair" data-k="paper"><button id="m-paper" class="btn">Default (FAKE MONEY)</button><button id="m-paper-real" class="btn live">Default (REAL MONEY)</button></span>
+  <span class="btn-pair" data-k="sniper"><button id="m-sniper" class="btn both">Sniper (FAKE MONEY)</button><button id="m-sniper-real" class="btn live">Sniper (REAL MONEY)</button></span>
+  <span class="btn-pair" data-k="sniper2"><button id="m-s2" class="btn both">Sniper 2 (FAKE MONEY)</button><button id="m-s2-real" class="btn live">Sniper 2 (REAL MONEY)</button></span>
+  <span class="btn-pair" data-k="spicy"><button id="m-sp" class="btn spicy">🌶️ Spicy Sniper (FAKE MONEY)</button><button id="m-sp-real" class="btn live">Spicy Sniper (REAL MONEY)</button></span>
+  <span class="btn-pair" data-k="amalgam"><button id="m-am" class="btn amal">🧬 Amalgamation (FAKE MONEY)</button><button id="m-am-real" class="btn live">Amalgamation (REAL MONEY)</button></span>
+  <span class="btn-pair" data-k="gambler"><button id="m-gb" class="btn">🎲 Default Gambler (FAKE MONEY)</button><button id="m-gb-real" class="btn live">Default Gambler (REAL MONEY)</button></span>
   <button id="m-stop" class="btn stop">■ Stop all</button>
-</div>
-<div class="hd-sets small">
-  <label class="chk"><input id="c-stop-paper" type="checkbox"> <b>Paper: stop-losses</b></label>
-  <label class="chk"><input id="c-stop-sniper" type="checkbox"> <b>Sniper: stop-losses</b></label>
-  <label class="chk"><input id="c-stop-sniper2" type="checkbox"> <b>Sniper 2: stop-losses</b></label>
-  <label class="chk"><input id="c-stop-spicy" type="checkbox"> <b>Spicy Sniper: stop-losses</b></label>
-  <label class="chk"><input id="c-stop-market" type="checkbox"> <b>Market Player: stop-losses</b></label>
-  <label class="chk"><input id="c-stop-amalgam" type="checkbox"> <b>Amalgamation: stop-losses</b></label>
-  <span class="dim">(Switching one off applies at once, also to positions already open: they are held to the end. On real money a stop sells only the contracts the bot bought, and stays active while your key is connected, even after Stop all.)</span>
 </div>
 <div class="hd-sets small">
   <label>Paper balance $ <input id="c-bal" type="number" min="1" step="any" inputmode="decimal" style="width:130px"></label>
@@ -72,30 +59,17 @@ $("#trade-body").innerHTML = `
   <span class="dim" id="c-bal-note">the amount a paper account starts with; changing it does not delete trades, use Reset to start the P&amp;L over</span>
   <details class="hd-opts"><summary class="btn">Options</summary>
     <div class="hd-opts-body small">
-      <div class="dim">These apply to <b>every</b> trader and to PUT THE HOUSE DOWN.</div>
+      <div class="dim">These apply to <b>every</b> trader.</div>
       <label>Risk level <select id="c-risk"><option value="cautious">Cautious</option><option value="balanced">Balanced (default)</option><option value="aggressive">Aggressive</option></select></label>
       <div id="c-risk-note" class="dim"></div>
-      <label class="chk"><input id="c-req" type="checkbox"> <b>Only buy when profit is expected</b> after Kalshi's fee <span class="dim">(untick to commit to the prediction even with no edge: paper only, real-money buying always requires one)</span></label>
+      <label>Contracts <select id="c-partial"><option value="whole">Whole contracts only</option><option value="partial">Partial contracts (down to 0.01)</option></select></label>
+      <label class="chk"><input id="c-autoshard" type="checkbox"> <b>Move cash to Kalshi's crypto shard automatically</b> <span class="dim">(real money: when Kalshi refuses an order because its crypto shard is short of cash, the bot moves the shortfall over from your other shard and sends the order again, as the Kalshi app does by itself; a move inside your own account, nothing leaves it)</span></label>
+      <div class="dim">Partial contracts: each buy spends exactly its stake, buying hundredths of a contract (like the Kalshi app), instead of rounding down to whole contracts. Applies to paper and real money alike.</div>
       <div class="dim"><b>Machine Learning</b> mode (top of the page) changes the aim to learning, on paper only.</div>
     </div>
   </details>
 </div>
 <div id="c-msg" class="small down"></div>
-<div id="hd-key" class="hd-key"></div>
-<dialog id="hd-choose" class="hd-dialog">
-  <form method="dialog">
-    <h3 style="margin:0 0 6px">PUT THE HOUSE DOWN</h3>
-    <div class="small dim" style="margin-bottom:8px">Which traders should buy with <b>real money</b>? Pick one, or several to run them at the same time. They share the account, the risk level and "only buy when profit is expected".</div>
-    <label class="chk"><input type="checkbox" name="who" value="paper" checked> <b>Paper</b> <span class="dim small">(predict first, bet by confidence)</span></label>
-    <label class="chk"><input type="checkbox" name="who" value="sniper" checked> <b>Sniper</b> <span class="dim small">(last minutes, every projection line agrees)</span></label>
-    <label class="chk"><input type="checkbox" name="who" value="sniper2"> <b>Sniper 2</b> <span class="dim small">(85¢+, under 2 minutes)</span></label>
-    <label class="chk"><input type="checkbox" name="who" value="spicy"> <b>🌶️ Spicy Sniper</b> <span class="dim small">(Sniper's brain, 95% sure is enough, 2.5× the stake)</span></label>
-    <label class="chk"><input type="checkbox" name="who" value="market"> <b>📈 Market Player</b> <span class="dim small">(buys the market's trend, sells at a profit; no prediction)</span></label>
-    <label class="chk"><input type="checkbox" name="who" value="amalgam"> <b>🧬 Amalgamation</b> <span class="dim small">(its own call, bought only when enough of the other traders call it a good trade)</span></label>
-    <div class="small" style="margin-top:10px"><button value="go" class="btn house" id="hd-go">Start the chosen traders</button> <button value="cancel" class="btn">Cancel</button></div>
-  </form>
-</dialog>
-<div class="hd-who" id="cfg-who"></div>
 <div class="hd-sets small" id="hd-stopcfg">
   <b id="sc-title">Stop-loss</b>
   <label class="chk"><input id="sc-on" type="checkbox"> <b>on</b></label>
@@ -118,7 +92,7 @@ $("#trade-body").innerHTML = `
   <div id="am-live" class="tp-live"></div>
 </div>
 <div class="hd-sets small" id="hd-tpcfg" hidden>
-  <b id="tp-title">Take-profit (Paper)</b>
+  <b id="tp-title">Take-profit (Default)</b>
   <label class="chk"><input id="tp-on" type="checkbox"> on</label>
   <label class="chk"><input id="tp-auto" type="radio" name="tp-mode" value="auto"> automatic (learned)</label>
   <label class="chk"><input id="tp-manual" type="radio" name="tp-mode" value="manual"> my own</label>
@@ -127,20 +101,52 @@ $("#trade-body").innerHTML = `
   <span class="dim" id="tp-note">Only for buys made in the first 5 minutes of a window. When the contract's bid reaches the target it is sold and the profit taken.</span>
   <div id="tp-live" class="tp-live"></div>
 </div>
-<div class="small dim" style="margin-top:8px">Each trader's account, positions and results, next orders and attempts are on the <a href="#" data-go-tab="traders"><b>TRADERS</b> tab</a>.</div>`;
+`;
 
 // ------------------------------------------------------------------ the TRADERS tab: pick a trader, then its account, positions and results, next orders and attempts
+// the picker (with Stop all and the shared options next to it) across the top; under it the picked trader on the left and, on the right, what it is
+// thinking or every decision it made (bots.js), only ever for that trader
 $("#traders-body").innerHTML = `
-<div id="hd-who" class="hd-who"></div>
+<div class="tr-pickbar"><div id="hd-who" class="hd-who"></div><div id="tr-global" class="tr-global"></div></div>
 <div id="t-msg" class="small down"></div>
-<div id="hd-stats" class="hd-stats"></div>
-<details id="hd-paperbox" class="hd-paper"><summary id="hd-paper-sum">📝 PAPER TRADING</summary><div id="hd-paper"></div></details>
-<nav class="hd-tabs" id="hd-tabs">
-  <button data-t="plan">Next orders</button><button data-t="log">Attempts</button>
-</nav>
-<div id="hd-pane"></div>`;
+<div class="tr-split">
+  <div class="tr-left">
+    <div id="hd-about" class="hd-about small"></div>
+    <div id="trader-ctrl" class="trader-ctrl"></div>
+    <div id="hd-stats" class="hd-stats"></div>
+    <div id="hd-shard" class="hd-shard small"></div>
+    <section id="hd-paperbox" class="hd-paper"><div id="hd-paper-sum" class="hd-paper-sum">📝 PAPER TRADING</div><div id="hd-paper"></div></section>
+    <div id="trader-risk" class="trader-ctrl"></div>
+  </div>
+  <div class="tr-right"><div id="hd-pane"><div id="hd-live"></div></div></div>
+</div>`;
 
-// ------------------------------------------------------------------ the shared 15-minute clock
+// shared settings above the picker: what the traders are, the paper balance and the options, Stop all
+{
+  const top = $("#traders-top");
+  const stopAll = house.querySelector("#m-stop");
+  stopAll.title = "Stops every trader at once (real-money stop-losses keep protecting what the bot bought while your key is connected)";
+  // Stop all and the shared options sit next to the trader picker
+  $("#tr-global").append(stopAll, house.querySelector(".hd-opts"));
+  // the paper balance sits in the page header
+  const bal = document.createElement("span");
+  bal.className = "hd-bal small";
+  bal.title = "The amount a paper account starts with. Changing it does not delete trades; use Reset to start the P&L over.";
+  const lab = house.querySelector("#c-bal").closest("label");
+  lab.firstChild.textContent = "📝 Paper balance $ ";
+  bal.append(lab, house.querySelector("#c-bal-set"));
+  document.querySelector("header.top .brand").append(bal);
+  // the explanation of the traders now sits in each trader's own tab ("About this trader"); this card only keeps the message line, out of sight
+  top.append(house.querySelector("#c-msg"));
+  top.hidden = true;
+  // the picked trader's own controls: its clock and its two buttons
+  const ctrl = $("#trader-ctrl");
+  ctrl.append(house.querySelector("#hd-clock"), house.querySelector("#hd-buttons"));
+  // its stop-loss, take-profit and (Amalgamation) council sit at the bottom, under its next orders and attempts
+  $("#trader-risk").append(house.querySelector("#hd-stopcfg"), house.querySelector("#hd-amcfg"), house.querySelector("#hd-tpcfg"));
+}
+
+// ------------------------------------------------------------------ the 15-minute clock (shown in each trader's controls)
 const WIN = 900_000;
 function tickClock() {
   const now = Date.now();
@@ -152,51 +158,6 @@ tickClock();
 setInterval(tickClock, 1000);
 
 // ------------------------------------------------------------------ key area
-let keyView = "";
-function renderKey() {
-  const v = [st.connected, st.keyHint, st.realMoney].join("|");
-  if (v === keyView) return;
-  keyView = v;
-  const el = $("#hd-key");
-  if (st.connected) {
-    el.innerHTML = `<span class="small">🔑 Connected <b class="mono">${esc(st.keyHint)}</b> · ${st.realMoney ? '<b class="down">REAL account</b>' : "demo account"}</span> <button id="k-refresh" class="btn sm">Refresh</button> <button id="k-forget" class="btn sm">Forget key</button> <span class="small dim">held in memory only</span>`;
-  } else {
-    el.innerHTML = `<details class="hd-conn" open><summary>🔑 Connect your ${st.realMoney ? "REAL" : "demo"} Kalshi API key to trade with real money</summary>
-      <div class="hd-conn-body">
-        <label class="small">Key ID<input id="k-id" autocomplete="off" spellcheck="false" placeholder="a952bcbe-ec3b-4b5b-b8f9-11dae589608c"></label>
-        <label class="small">Private key (PEM)<textarea id="k-pem" rows="3" autocomplete="off" spellcheck="false" placeholder="-----BEGIN RSA PRIVATE KEY-----"></textarea></label>
-        <div class="small"><input id="k-file" type="file"> <select id="k-api"><option value="v2">order format: V2 (current)</option><option value="legacy">order format: legacy</option></select></div>
-        <button id="k-connect" class="btn">Connect &amp; verify</button> <span id="k-msg" class="small"></span>
-      </div></details>`;
-  }
-  const flash = (id, msg, bad) => { const e = $(id); if (e) { e.textContent = msg; e.className = "small " + (bad ? "down" : "dim"); } };
-  $("#k-refresh")?.addEventListener("click", async () => { try { st = await api("/api/trade/refresh", {}); render(); } catch (e) { flash("#c-msg", e.message, true); } });
-  $("#k-forget")?.addEventListener("click", async () => { st = await api("/api/trade/disconnect", {}); render(); });
-  // one file (or paste) holding the Key ID and the private key fills both boxes
-  const fillKey = (text) => {
-    const k = splitKeyFile(text);
-    if (k.keyId) $("#k-id").value = k.keyId;
-    if (k.pem) $("#k-pem").value = k.pem;
-    flash("#k-msg", k.pem && k.keyId ? "Key ID and private key filled in. Press Connect & verify." : k.pem ? "Private key filled in; no Key ID was found in that text, type it in." : k.keyId ? "Key ID filled in." : "Could not find a Key ID or a private key in that text.", !k.keyId && !k.pem);
-    return !!(k.keyId || k.pem);
-  };
-  $("#k-file")?.addEventListener("change", async (e) => { const f = e.target.files[0]; if (f) fillKey(await f.text()); });
-  for (const id of ["#k-id", "#k-pem"]) {
-    $(id)?.addEventListener("paste", (e) => {
-      const text = e.clipboardData ? e.clipboardData.getData("text") : "";
-      // a whole key file (Key ID + private key) is split between the two boxes; a lone Key ID or lone PEM pastes normally
-      if (/-----BEGIN/.test(text) && (/\S\s+-----BEGIN/.test(text) || /-----END[^-]*-----\s*\S/.test(text) || id === "#k-id")) { e.preventDefault(); fillKey(text); }
-    });
-  }
-  $("#k-connect")?.addEventListener("click", async () => {
-    flash("#k-msg", "verifying…");
-    try {
-      st = await api("/api/trade/connect", { keyId: $("#k-id").value, privateKey: $("#k-pem").value, orderApi: $("#k-api").value });
-      render();
-    } catch (e) { flash("#k-msg", e.message, true); }
-  });
-}
-
 // ------------------------------------------------------------------ the stop-loss learning panel (twin of the take-profit one)
 function renderStopLive(a, k) {
   const el = $("#sc-live");
@@ -240,35 +201,8 @@ const mmss = (sec) => (sec == null ? "" : Math.floor(sec / 60) + "m " + String(M
 const px = (x) => (x == null || !isFinite(x) ? "—" : Number(x).toLocaleString("en-US", { minimumFractionDigits: x < 10 ? 4 : 2, maximumFractionDigits: x < 10 ? 4 : 2 }));
 const cents = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
 
-function planPane(a) {
-  const mode = a.mode;
-  const rows = a.plan || [];
-  const stateTxt = { "will-buy": mode === "off" ? "WOULD BUY" : "WILL BUY", ordering: "ORDERING…", cooling: "WILL BUY", "at-target": "full", blocked: "not buying", "no-call": "no call", waiting: "waiting" };
-  const buys = rows.filter((r) => ["will-buy", "ordering", "cooling"].includes(r.state));
-  const total = buys.reduce((s, r) => s + (r.costUsd || 0), 0);
-  if (!rows.length) return `<div class="dim small">No markets yet.</div>`;
-  const note = mode === "off" ? "Preview only: nothing is sent while OFF." : mode === "paper" ? "Paper: nothing real is sent." : "Live.";
-  const buyHtml = buys.length
-    ? buys.map((r) => `<div class="pl-card"><div class="pl-h"><b>${esc(r.asset)}</b> <span class="pill-side ${r.side === "YES" ? "u" : "d"}">${esc(r.side)} · ${r.side === "YES" ? "UP" : "DOWN"}</span> <b class="up">${stateTxt[r.state]}</b></div>
-        <div class="pl-nums"><span><b>${r.contracts}</b> contracts</span><span>up to <b>${r.limitPrice.toFixed(2)}</b></span><span>≈ <b>${usd(r.costUsd)}</b></span><span>${esc(a.market ? "trend" : a.amalgam ? "council" : tierTxt(r.tier))}${r.winProb != null ? " " + Math.round(r.winProb * 100) + "%" : ""}</span><span>${Math.round(r.secondsToClose)}s left</span></div>
-        <div class="small dim">${esc(r.reason)}</div></div>`).join("") + `<div class="small" style="margin:4px 0 8px"><b>${buys.length}</b> queued, about <b>${usd(total)}</b> in total. One order goes out per second, best opportunity first.</div>`
-    : `<div class="dim small" style="margin-bottom:8px">Nothing to buy right now.</div>`;
-  const rest = rows.filter((r) => !buys.includes(r));
-  const sp = a.spicy;
-  const spicyLine = sp ? `<div class="gate-line small">🌶️ <b>Spicy Sniper</b>: Sniper's checks, but the model only has to be <b>${Math.round(sp.conf * 100)}%</b> sure · up to <b>${Math.round(sp.perMarket * 100)}%</b> of its account in one market, up to ${Math.round(sp.deployed * 100)}% at work at once · each bet is a share of its balance, so its winnings go straight back into the next bets</div>` : "";
-  const mk = a.market;
-  const c2 = (x) => Math.round(x * 100) + "¢";
-  const marketLine = mk ? `<div class="gate-line small">📈 <b>Market Player</b>: no prediction. From <b>${Math.round(mk.lastSecs / 60)} minutes</b> down to ${Math.round(mk.minSecs / 60)} minutes before the close it buys the side the coin just moved hard toward (<b>${mk.burst}+</b> one-minute moves in ${mk.burstSecs} s, still moving in the last ${mk.stillSecs} s) when that contract itself rose <b>${c2(mk.rise)}+</b> in about ${Math.round(mk.riseSecs / 60)} minutes, costs <b>${c2(mk.askMin)}-${c2(mk.askMax)}</b> and has a spread of ${c2(mk.maxSpread)} or less · up to <b>${Math.round(mk.perMarket * 100)}%</b> of its account in one market · it sells at its take-profit, its stop-loss, or ${mk.exitSecs}s before the close, and may buy a market again after a take-profit (at most ${mk.maxBuys} buys a window)</div>` : "";
-  const am = a.amalgam;
-  const amalLine = am ? `<div class="gate-line small">🧬 <b>Amalgamation</b>: its own mind picks a side (the model's chance, nudged by the coin's last-minute trend; it needs <b>${Math.round(am.rules.minP * 100)}%</b>), then it asks every other trader whether that is a good trade. It buys when <b>${Math.round(am.need * 100)}%</b> of the council's trust says yes · trust now: ${am.advisers.map((v) => esc(v.name) + " " + Math.round(v.trust * 100) + "%").join(", ")} · from ${Math.round(am.rules.maxSecs / 60)} minutes to ${Math.round(am.rules.minSecs / 60)} minute before the close, at ${c2(am.rules.askMin)}-${c2(am.rules.askMax)} · up to <b>${Math.round(am.perMarket * 100)}%</b> of its account in one market · held to the end under its stop-loss</div>` : "";
-  return `<div class="small dim" style="margin-bottom:6px">${note}</div>${spicyLine}${marketLine}${amalLine}${a.gate ? `<div class="gate-line small">${gateLine(null, a.gate)}</div>` : ""}${buyHtml}
-    <details ${buys.length ? "" : "open"}><summary class="small dim">${rest.length} market${rest.length === 1 ? "" : "s"} not being bought, and why</summary>
-    <table class="small"><tbody>${rest.map((r) => `<tr><td><b>${esc(r.asset)}</b></td><td class="dim">${stateTxt[r.state]}</td><td class="dim">${esc(r.reason)}</td></tr>`).join("")}</tbody></table></details>`;
-}
-
-// the whole cost of a trade: contracts × price + fee. A loss is all of it.
 const sg = (x) => (x >= 0 ? "+" : "-") + usd(Math.abs(x));
-// the open position's money picture: the bid it would sell into, and what it makes or loses if sold now / if it wins / if it loses
+// what an open position is worth right now: the bid, and the profit or loss if sold now, if it wins, if it loses
 const bidNowBox = (p) => {
   const b = p.bidNow;
   if (!b) return "";
@@ -279,7 +213,7 @@ const costLine = (p) => `${p.contracts} × ${cents(p.avgPrice)} = ${usd(p.costUs
 const buysLine = (p) => (p.buys && p.buys.length > 1 ? `<div class="small dim">${p.buys.length} buys: ${p.buys.map((b) => b.contracts + " @ " + cents(b.price)).join(", ")}</div>` : "");
 function posCard(p) {
   const html = posCardInner(p);
-  const btn = copyBtn(p);
+  const btn = copyBtn({ ...p, who });
   return btn ? html.replace(/<\/div>$/, `<div style="margin-top:6px">${btn}</div></div>`) : html;
 }
 function posCardInner(p) {
@@ -294,7 +228,7 @@ function posCardInner(p) {
     const w = p.stop && p.stop.wait;
     const sgn2 = (x) => (x >= 0 ? "+" : "") + x.toFixed(2);
     const waitLine = !w ? "" : `<div class="small stopwait">${w.verdict === "back" && w.heldSec != null ? `⏸ <b>Stop hit, held off</b> ${Math.round(w.heldSec)}s of ${w.maxSec}s: the chart is turning back toward ${esc(p.side)} (${sgn2(w.move)} one-minute moves in 5 s)` : w.verdict === "against" ? "⛔ <b>Stop hit</b>: the chart keeps moving against it, selling now" : `⏳ <b>Stop hit</b>: ${w.confirmSec > w.sinceSec ? "confirming, " + Math.ceil(w.confirmSec - w.sinceSec) + "s to go" : "selling"}${w.move != null ? ` (chart ${sgn2(w.move)} in 5 s)` : ""}`}</div>`;
-    const stop = p.stop ? `<div class="small" style="margin-top:4px">${p.stop.stopBid != null ? `<b>STOP-LOSS</b> at <b class="down">${cents(p.stop.stopBid)}</b>` : p.stop.trend ? `<b>TREND STOP-LOSS</b>: sells when the coin moves <b class="down">${p.stop.trend.moves}</b> one-minute moves against ${esc(p.side)} in ${p.stop.trend.secs} s${p.stop.trend.move60 != null ? ` <span class="dim">(now ${p.stop.trend.move60 >= 0 ? "+" : ""}${p.stop.trend.move60.toFixed(2)} ${p.stop.trend.move60 >= 0 ? "with" : "against"} it)</span>` : ""}` : ""}${p.stop.takeBid != null ? ` · <b>TAKE-PROFIT</b> at <b class="up">${cents(p.stop.takeBid)}</b>` : ""} (bought at ${cents(p.stop.entry)}). Bid now: <b>${cents(p.stop.bid)}</b>${p.stop.exitSecs != null ? ` · what is left is sold <b>${p.stop.exitSecs}s before the close</b>` : ""}</div>${waitLine}` : "";
+    const stop = p.stop ? `<div class="small" style="margin-top:4px">${p.stop.stopBid != null ? `<b>STOP-LOSS</b> at <b class="down">${cents(p.stop.stopBid)}</b>` : p.stop.trend ? `<b>TREND STOP-LOSS</b>: sells when the coin moves <b class="down">${p.stop.trend.moves}</b> one-minute moves against ${esc(p.side)} in ${p.stop.trend.secs} s${p.stop.trend.move60 != null ? ` <span class="dim">(now ${p.stop.trend.move60 >= 0 ? "+" : ""}${p.stop.trend.move60.toFixed(2)} ${p.stop.trend.move60 >= 0 ? "with" : "against"} it)</span>` : ""}` : ""}${p.stop.takeBid != null ? ` · <b>TAKE-PROFIT</b> at <b class="up">${cents(p.stop.takeBid)}</b>` : ""} (bought at ${cents(p.stop.entry)}). Bid now: <b>${cents(p.stop.bid)}</b></div>${waitLine}` : "";
     return `<div class="held open ${p.side === "YES" ? "u" : "d"}">${head}<div class="phase open">● OPEN · window running · closes in <b>${mmss(p.secsLeft)}</b></div>${bidNowBox(p)}${sd ? `<div class="small ${sd.ahead ? "up" : "down"}">right now ${sd.ahead ? "AHEAD" : "BEHIND"} by ${px(Math.abs(sd.margin))} (price ${px(sd.price)} vs target ${px(sd.strike)})</div><div class="small dim">not decided: it can still go either way</div>` : `<div class="small dim">outcome not decided yet</div>`}${stop}</div>`;
   }
   if (p.phase === "pending") {
@@ -322,17 +256,58 @@ function posGrid(a, mode) {
 }
 
 const paperBadge = (e) => (e.status === "won" ? '<b class="up">WON</b>' : e.status === "lost" ? '<b class="down">LOST</b>' : e.status === "open" ? '<span style="color:var(--blue)">open</span>' : '<span style="color:var(--amber)">pending</span>');
-function logPane(a) {
-  const es = a.entries || [];
-  if (!es.length) return `<div class="dim small">No attempts yet.</div>`;
-  return `<table class="small"><thead><tr><th>Time (ET)</th><th>Market</th><th>Side</th><th>Result</th><th class="num">Profit / loss</th><th></th></tr></thead><tbody>${es
-    .map((e) => `<tr><td class="mono">${etTime.format(new Date(e.at))}</td><td>${esc(e.asset)} <span class="dim">${e.mode === "paper" ? "paper" : "real"}</span></td><td class="${e.side === "YES" ? "up" : "down"}">${esc(e.side)} ×${e.contracts} @ ${Math.round(e.avgPrice * 100)}¢</td><td>${paperBadge(e)}</td><td class="num"><b class="${e.pnlUsd > 0 ? "up" : e.pnlUsd < 0 ? "down" : "dim"}">${e.pnlUsd == null ? "" : (e.pnlUsd > 0 ? "+" : "") + usd(e.pnlUsd)}</b></td><td>${copyBtn({ mode: e.mode, ticker: e.ticker, side: e.side, contracts: e.contracts, at: e.at, closeMs: e.closeMs })}</td></tr>`)
-    .join("")}</tbody></table>`;
+// every order this trader sent (paper or real), filled or not, and why: a real order that did not fill shows here and in the Real money list
+const ORDER_ST = { filled: '<b class="up">FILLED</b>', partial: '<b class="up">PART FILLED</b>', nofill: '<b style="color:var(--amber)">NOT FILLED</b>', blocked: '<span class="dim">NOT SENT</span>', error: '<b class="down">ERROR</b>' };
+function ordersHtml(list, max = 60) {
+  if (!list.length) return "";
+  return `<div class="hd-scroll"><table class="small"><thead><tr><th>Time (ET)</th><th>Market</th><th>Order</th><th>Result</th><th>Why</th></tr></thead><tbody>${list
+    .slice(0, max)
+    .map((o) => `<tr><td class="mono">${etTime.format(new Date(o.at))}</td><td><b>${esc(o.asset)}</b> <span class="dim">${o.mode === "paper" ? "paper" : "real"}</span></td><td class="${o.side === "YES" ? "up" : "down"}">${esc(o.side)} ${o.filled > 0 ? `×${o.filled}${o.filled < o.requested ? ` of ${o.requested}` : ""} @ ${Math.round(o.avgPrice * 100)}¢` : `×${o.requested} up to ${Math.round(o.limitPrice * 100)}¢`}</td><td>${ORDER_ST[o.status] || esc(o.status)}</td><td class="dim">${esc(o.note)}</td></tr>`)
+    .join("")}</tbody></table></div>`;
 }
 
 // ------------------------------------------------------------------ render
 let paneKey = "";
 const modeLabel = (m) => (m === "live" ? '<b class="down">REAL</b>' : m === "paper" ? '<b class="up">FAKE</b>' : '<span class="dim">off</span>');
+// "About this trader": what the picked trader does, in its own tab
+const ABOUT_ALL = "Stop-losses work on paper and on real money: a real stop sells only the contracts this trader bought, and it never cancels orders. Real money can be lost. Every trader starts OFF each time the bot starts.";
+const ABOUT = {
+  paper: `<p><b>📝 Default</b> is the learning trader. It makes a prediction for every coin first (the model's chance, corrected by how its past calls turned out), then buys the side it predicts. It never buys the other side just because it looks cheap.</p>
+<ul><li>Bet size follows how sure it is: a token stake near 50/50, rising to its full share of the account for one market when it is 95%+ sure. It tops a market up over several buys until it reaches that amount.</li>
+<li>It learns from its losses: a setup that keeps losing is skipped or bought smaller ("lessons").</li>
+<li>Before buying it waits for the price to settle after a sudden jump, and it skips late, high-price buys right after a sharp move unless such buys have been paying.</li>
+<li>Buys made in the first 5 minutes of a window get a take-profit: sold once the bid reaches a target it learns over time.</li></ul>`,
+  sniper: `<p><b>🎯 Sniper</b> waits for the last 5 minutes of a window and only buys a contract that every projection line agrees on.</p>
+<ul><li>Every projected path (the typical one, the middle band and the extreme-volatility edge) must stay on the same side of the target, agree with the prediction, and the price must already be on that side.</li>
+<li>It only pays 80-99¢. The cheaper the contract, the more obvious the result has to be (how far the coin is from the target); below 87¢ it only buys in the last 2.5 minutes. It needs less as the close gets nearer.</li>
+<li>The model must also be sure enough for the time left.</li>
+<li>Stake: 1.5× the risk level's share of the account in one market (at most 20%).</li>
+<li>Besides the stop-loss it has a thesis stop: it sells if the price clearly crosses to the wrong side of the target. It learns its own stop width and how sure it needs to be.</li></ul>`,
+  sniper2: `<p><b>🎯 Sniper 2</b> buys a contract that has reached 85¢ with under 2 minutes left.</p>
+<ul><li>The coin must be on the winning side of the target, and the model sure enough of that side: 60% to start, moved between 50% and 90% by what its trades teach it.</li>
+<li>Stake: 1.5× the risk level's share of the account in one market (at most 20%).</li>
+<li>It puts a stop-loss 20-30¢ below the price paid.</li></ul>`,
+  spicy: `<p><b>🌶️ Spicy Sniper</b> has Sniper's brain, but trusts itself to be right 95% of the time.</p>
+<ul><li>The same checks as Sniper (every projection line on one side, 80-99¢, obvious enough, last 5 minutes), but it never asks the model for more than 95% sure.</li>
+<li>It bets 2.5× Sniper's stake, with more of its account at work at once.</li>
+<li>Every buy gets a take-profit (never above 99¢): it banks a win once the bid reaches a target it learns.</li>
+<li>Until it has trades of its own it starts from what Sniper has learned; after that it learns only from itself.</li></ul>`,
+  gambler: `<p><b>🎲 Default Gambler</b> bets on the prediction the way you bet in the Kalshi app: it decides whether the coin will finish UP or DOWN, then puts money on that side.</p>
+<ul><li>Once per coin per window: the first moment the prediction is at least 60% sure of a side, it bets on it (not in the last 30 seconds).</li>
+<li>The stake grows with how sure it is (the same curve as Default): a small bet at 60%, its full share of the account for one market at 95%+.</li>
+<li>It buys at whatever sellers are asking, walking up the offers until the stake is spent, like "put $X on it" in the app (partial contracts when that option is on).</li>
+<li>Its only price rule: never at 99¢ or more, where even a right call pays nothing after the fee. No profit-edge limit, no waiting for dips, no warning-sign rule, no top-ups.</li>
+<li>It follows Default's lessons: a setup that has kept losing for Default is skipped, and a rule from Default's playbook can skip a bet or make it smaller. It only reads them: its own bets never change Default's lessons.</li>
+<li>It holds every bet to the end: its stop-loss starts off (you can switch it on below). A right call pays $1 a contract; a wrong one loses what it paid, so at high prices one miss costs many wins.</li></ul>`,
+  amalgam: `<p><b>🧬 Amalgamation</b> makes its own call, then asks the other four traders whether it is a good trade.</p>
+<ul><li>Its own mind: the model's chance, nudged by the coin's move over the last minute. It needs to be 58%+ sure of a side before it asks anyone.</li>
+<li>It decides from 14 minutes before the close until 1 minute before, and pays between 10¢ and 95¢.</li>
+<li>Each trader's answer counts by how much it trusts that trader. It buys when the trusted share of "good trade" answers reaches what it needs (learned automatically, or your own number in its council settings).</li>
+<li>Every call is remembered with the answers, bought or not, so the results teach it whom to trust and how much agreement to ask for. It holds to the end under the usual stop-loss.</li></ul>`,
+};
+
+// rebuilding big panels every refresh is what makes the page feel slow: only write HTML that changed
+const setHtml = (el, html) => { if (el && el.__h !== html) { el.__h = html; el.innerHTML = html; } };
 function render() {
   if (!st) return;
   token = st.token;
@@ -340,71 +315,63 @@ function render() {
   const anyLive = modes.includes("live");
   const anyOn = modes.some((m) => m !== "off");
   const overall = anyLive ? "live" : anyOn ? "paper" : "off";
-  $("#trade-sum").innerHTML = `PUT THE HOUSE DOWN <span class="trmode ${overall}">${overall === "off" ? "OFF" : overall === "paper" ? "PAPER" : "LIVE"}</span>`;
   const pill = $("#armed");
   pill.hidden = overall === "off";
   pill.className = "pill armed " + overall;
   pill.querySelector("b").textContent = anyLive ? (st.realMoney ? "LIVE · REAL MONEY" : "LIVE · DEMO MONEY") : "PAPER TRADING";
-  renderKey();
 
   const m = (k) => (S[k] ? S[k].mode : "off");
+  // the FAKE MONEY / REAL MONEY buttons: a card with an icon, what it is, and what clicking does now
   const setBtn = (id, on, onText, offText, disabled, title) => {
     const b = $(id);
-    b.textContent = on ? onText : offText;
+    const real = id.endsWith("-real");
+    const html = `<span class="mb-ic">${real ? "💵" : "📝"}</span><span class="mb-t"><b>${real ? "REAL MONEY" : "FAKE MONEY"}</b><small>${on ? "● RUNNING · click to stop" : disabled ? (real ? "needs your Kalshi key" : "unavailable") : real ? "trades on your Kalshi account" : "paper trading, no risk"}</small></span>`;
+    if (b.__h !== html) { b.__h = html; b.innerHTML = html; }
+    b.classList.add("mbtn", real ? "real" : "fake");
     b.classList.toggle("on", on);
     b.disabled = !!disabled;
-    b.title = title || "";
+    b.title = title || (on ? onText : offText);
   };
   const learning = !!(S.paper && S.paper.learning);
   const needKey = !st.connected;
-  const realTitle = learning ? "Machine Learning mode is paper-only" : needKey ? "connect your API key first" : "";
+  const realTitle = learning ? "Machine Learning mode is paper-only" : needKey ? "connect your Kalshi key first (🔑 button at the top)" : "";
   const realOff = learning || needKey;
-  setBtn("#m-house", anyLive, "● BUYING: click to stop the real-money traders", "PUT THE HOUSE DOWN", (realOff && !anyLive), realTitle);
-  setBtn("#m-paper-real", m("paper") === "live", "● Paper (REAL MONEY) running: click to stop", "Paper (REAL MONEY)", realOff && m("paper") !== "live", realTitle);
+  setBtn("#m-paper-real", m("paper") === "live", "● Default (REAL MONEY) running: click to stop", "Default (REAL MONEY)", realOff && m("paper") !== "live", realTitle);
   setBtn("#m-sniper-real", m("sniper") === "live", "● Sniper (REAL MONEY) running: click to stop", "Sniper (REAL MONEY)", realOff && m("sniper") !== "live", realTitle);
-  setBtn("#m-paper", m("paper") === "paper", "● Paper (FAKE MONEY) running: click to stop", "Paper (FAKE MONEY)", false, "");
+  setBtn("#m-paper", m("paper") === "paper", "● Default (FAKE MONEY) running: click to stop", "Default (FAKE MONEY)", false, "");
   setBtn("#m-sniper", m("sniper") === "paper", "● Sniper (FAKE MONEY) running: click to stop", "Sniper (FAKE MONEY)", false, "");
   setBtn("#m-s2-real", m("sniper2") === "live", "● Sniper 2 (REAL MONEY) running: click to stop", "Sniper 2 (REAL MONEY)", realOff && m("sniper2") !== "live", realTitle);
   setBtn("#m-s2", m("sniper2") === "paper", "● Sniper 2 (FAKE MONEY) running: click to stop", "Sniper 2 (FAKE MONEY)", false, "");
   setBtn("#m-sp-real", m("spicy") === "live", "● Spicy Sniper (REAL MONEY) running: click to stop", "Spicy Sniper (REAL MONEY)", realOff && m("spicy") !== "live", realTitle);
   setBtn("#m-sp", m("spicy") === "paper", "● 🌶️ Spicy Sniper (FAKE MONEY) running: click to stop", "🌶️ Spicy Sniper (FAKE MONEY)", false, "");
-  setBtn("#m-mk-real", m("market") === "live", "● Market Player (REAL MONEY) running: click to stop", "Market Player (REAL MONEY)", realOff && m("market") !== "live", realTitle);
-  setBtn("#m-mk", m("market") === "paper", "● 📈 Market Player (FAKE MONEY) running: click to stop", "📈 Market Player (FAKE MONEY)", false, "");
   setBtn("#m-am-real", m("amalgam") === "live", "● Amalgamation (REAL MONEY) running: click to stop", "Amalgamation (REAL MONEY)", realOff && m("amalgam") !== "live", realTitle);
+  setBtn("#m-gb-real", m("gambler") === "live", "● Default Gambler (REAL MONEY) running: click to stop", "Default Gambler (REAL MONEY)", realOff && m("gambler") !== "live", realTitle);
+  setBtn("#m-gb", m("gambler") === "paper", "● 🎲 Default Gambler (FAKE MONEY) running: click to stop", "🎲 Default Gambler (FAKE MONEY)", false, "");
   setBtn("#m-am", m("amalgam") === "paper", "● 🧬 Amalgamation (FAKE MONEY) running: click to stop", "🧬 Amalgamation (FAKE MONEY)", false, "");
 
   const p = st.riskPreset;
   const risk = $("#c-risk");
   if (risk !== document.activeElement) risk.value = st.risk;
-  const reqEl = $("#c-req");
-  if (reqEl !== document.activeElement) reqEl.checked = !!st.savedCfg.requireEdge;
-  const sp = $("#c-stop-paper");
-  if (sp !== document.activeElement && S.paper) sp.checked = !!S.paper.stopLoss;
-  const ss = $("#c-stop-sniper");
-  if (ss !== document.activeElement && S.sniper) ss.checked = !!S.sniper.stopLoss;
-  const ss2 = $("#c-stop-sniper2");
-  if (ss2 !== document.activeElement && S.sniper2) ss2.checked = !!S.sniper2.stopLoss;
-  const ssp = $("#c-stop-spicy");
-  if (ssp !== document.activeElement && S.spicy) ssp.checked = !!S.spicy.stopLoss;
-  const smk = $("#c-stop-market");
-  if (smk !== document.activeElement && S.market) smk.checked = !!S.market.stopLoss;
-  const sam = $("#c-stop-amalgam");
-  if (sam !== document.activeElement && S.amalgam) sam.checked = !!S.amalgam.stopLoss;
+  const autoEl = $("#c-autoshard");
+  if (autoEl !== document.activeElement) autoEl.checked = !!st.savedCfg.autoShard;
+  const partEl = $("#c-partial");
+  if (partEl !== document.activeElement) partEl.value = st.savedCfg.partial ? "partial" : "whole";
   const bal = $("#c-bal");
   if (bal !== document.activeElement && paperInfo && paperInfo.start) bal.value = String(paperInfo.start.usd);
   const spl = S.spicy && S.spicy.spicy;
   $("#c-risk-note").textContent = "Bet size follows confidence: a token stake at a coin flip, rising to " + Math.round(p.perMarket * 100) + "% of the account in one market (1.5x while the account is under $500, at most 20%) at 95%+ sure, and at most " + Math.round(p.deployed * 100) + "% deployed in total." + (spl ? " Spicy Sniper puts up to " + Math.round(spl.perMarket * 100) + "% of its account into one market and up to " + Math.round(spl.deployed * 100) + "% at once." : "");
 
+  setHtml($("#hd-about"), `<div class="hd-about-body">${ABOUT[who] || ""}<p class="dim">${ABOUT_ALL}</p></div>`);
+  // only the picked trader's FAKE MONEY / REAL MONEY buttons
+  document.querySelectorAll("#hd-buttons .btn-pair").forEach((el) => (el.hidden = el.dataset.k !== who));
   // the TRADERS tab: which trader its account, positions, results and orders show
-  $("#hd-who").innerHTML = ORDER.map((k) => `<button data-w="${k}" class="${who === k ? "on" : ""}">${NAMES[k]} ${modeLabel(m(k))}</button>`).join("") + `<span class="small dim"> ← pick a trader to see its account, next orders, positions and results</span>`;
-  // PUT THE HOUSE DOWN: whose stop-loss and take-profit the panels below show
-  $("#cfg-who").innerHTML = `<span class="small dim">Stop-loss and take-profit of</span> ` + ORDER.map((k) => `<button data-w="${k}" class="${cfgWho === k ? "on" : ""}">${NAMES[k]} ${modeLabel(m(k))}</button>`).join("");
+  setHtml($("#hd-who"), ORDER.map((k) => `<button data-w="${k}" class="${who === k ? "on" : ""}">${NAMES[k]} ${modeLabel(m(k))}</button>`).join("") + `<span class="small dim"> ← pick a trader to see its account, next orders, positions and results</span>`);
 
-  const sa = S[cfgWho];
+  const sa = S[who];
   const cfgBox = $("#hd-stopcfg");
   if (sa && sa.stopCfg && !cfgBox.contains(document.activeElement)) {
     const c = sa.stopCfg;
-    $("#sc-title").textContent = NAMES[cfgWho] + " stop-loss";
+    $("#sc-title").textContent = NAMES[who] + " stop-loss";
     $("#sc-on").checked = !!sa.stopLoss;
     $("#sc-cents").value = c.stopCents == null ? "" : String(c.stopCents);
     $("#sc-hold").value = String(c.stopHoldSec || 0);
@@ -415,9 +382,9 @@ function render() {
     for (const id of ["#sc-cents", "#sc-hold", "#sc-chart"]) $(id).closest("label").style.opacity = c.stopTrend ? "0.45" : "";
     $("#sc-th").checked = !!c.thesisStop;
     $("#sc-sd").value = String(c.thesisSd);
-    $("#sc-thesis").hidden = !(cfgWho === "sniper" || cfgWho === "spicy");
+    $("#sc-thesis").hidden = !(who === "sniper" || who === "spicy");
   }
-  renderStopLive(sa, cfgWho);
+  renderStopLive(sa, who);
   // Amalgamation asks the model for nothing of Sniper's and learns no stop width: its stop is the ordinary one for the price paid
   if (sa && sa.amalgam && sa.snLearn && $("#sc-live").children.length >= 2) {
     const sm = sa.snLearn.summary;
@@ -442,14 +409,14 @@ function render() {
     const done = A.cases.filter((c) => c.result);
     const caseRow = (c) => '<div class="small">' + esc(c.asset) + " " + esc(c.side) + " @ " + cents(c.ask) + " · " + pc(c.share) + " of the trust (needed " + pc(c.need) + ') · <b class="' + (c.result.verdict === "good-buy" || c.result.verdict === "good-skip" ? "up" : c.result.verdict === "unknown" ? "dim" : "down") + '">' + verdictTxt[c.result.verdict] + "</b>" + (c.result.change ? ' <span class="up">· ' + esc(c.result.change) + "</span>" : "") + '<div class="dim">' + c.result.lines.map(esc).join(" ") + "</div></div>";
     const s = A.summary;
-    $("#am-live").innerHTML =
+    setHtml($("#am-live"),
       "<div>Right now: it buys when <b class=\"tp-now\">" + pc(A.need) + "</b> of the council's trust says <b>good trade</b> " + (A.auto ? '<span class="dim">(learned automatically; starts at ' + pc(A.rules.needStart) + ", moves between " + pc(A.rules.needMin) + " and " + pc(A.rules.needMax) + ")</span>" : '<span class="dim">(your own; the learned value is ' + pc(A.learnedNeed) + ")</span>") + "</div>" +
       '<div class="dim">Its own mind first has to be ' + pc(A.rules.minP) + "+ sure of a side (the model's chance, nudged by the coin's last-minute trend). Then every other trader is asked whether that is a good trade; each answer counts for the trust below.</div>" +
       '<table class="small"><tbody>' + trustRows + "</tbody></table>" +
       '<div class="dim">' + (A.learning.trades >= A.learning.needs ? "Learning from its last " + A.learning.trades + " calls: average profit per call (a call it would not have bought counts as 0) at each needed share:" : s.calls + " calls so far, " + s.reviewed + " finished. It starts moving the needed share after " + A.learning.needs + " finished calls; each trader's trust moves with every finished call.") + "</div>" + bars +
       (s.reviewed ? '<div class="small">Bought and won <b class="up">' + s.goodBuys + '</b> · bought and lost <b class="down">' + s.badBuys + '</b> · skipped a loser <b class="up">' + s.goodSkips + '</b> · skipped a winner <b class="down">' + s.badSkips + "</b></div>" : "") +
       (A.log.length ? '<div class="small">Latest changes: ' + A.log.slice(0, 3).map((x) => pc(x.from) + "→" + pc(x.to) + " (" + esc(x.why) + ")").join(" · ") + "</div>" : "") +
-      (done.length ? '<div class="dim small" style="margin-top:6px">Every call (' + done.length + ' finished, newest first; scroll for more):</div><div class="hd-scroll tp-recent">' + done.map(caseRow).join("") + "</div>" : "");
+      (done.length ? '<div class="dim small" style="margin-top:6px">Every call (' + done.length + ' finished, newest first; scroll for more):</div><div class="hd-scroll tp-recent">' + done.map(caseRow).join("") + "</div>" : ""));
   }
   // the take-profit panel of a trader that has one: Paper (first-5-minute buys) or Spicy Sniper (every buy, never above 99¢)
   const tpBox = $("#hd-tpcfg");
@@ -458,8 +425,8 @@ function render() {
     const t = sa.tp;
     const R = t.rules || { earlySecs: 600, cap: 0.97, clamp: false, manualMin: 5, manualMax: 90 };
     const capC = Math.round(R.cap * 100);
-    $("#tp-title").textContent = "Take-profit (" + NAMES[cfgWho] + ")";
-    $("#tp-note").textContent = R.earlySecs ? "Only for buys made in the first 5 minutes of a window. When the contract's bid reaches the target it is sold and the profit taken." : "On every buy. When the contract's bid reaches the target it is sold and the win banked before the window settles; a target above " + capC + "¢ sells at " + capC + "¢." + (R.exitSecs ? " What is left is sold " + R.exitSecs + "s before the close." : "");
+    $("#tp-title").textContent = "Take-profit (" + NAMES[who] + ")";
+    $("#tp-note").textContent = R.earlySecs ? "Only for buys made in the first 5 minutes of a window. When the contract's bid reaches the target it is sold and the profit taken." : "On every buy. When the contract's bid reaches the target it is sold and the win banked before the window settles; a target above " + capC + "¢ sells at " + capC + "¢.";
     $("#tp-cents").min = String(R.manualMin);
     $("#tp-cents").max = String(R.manualMax);
     if (!tpBox.contains(document.activeElement)) {
@@ -475,42 +442,40 @@ function render() {
     const rowOf = (e) => {
       const r = e.result;
       const late = e.levelCents === null;
-      return '<div class="small">' + esc(e.asset) + " " + esc(e.side) + " ×" + e.contracts + " @ " + cents(e.entry) + " · <b>" + (r.how === "take-profit" ? "took profit" : r.how === "stop-loss" ? "stopped out" : r.how === "time-exit" ? "sold before the close" : "held to the end") + '</b> <b class="' + (r.netUsd >= 0 ? "up" : "down") + '">' + (r.netUsd >= 0 ? "+" : "-") + usd(Math.abs(r.netUsd)) + "</b>" + (late ? ' <span class="dim">· no take-profit (' + (R.earlySecs && e.secsLeft < R.earlySecs ? "bought with under 5 minutes left" : e.entry >= R.cap ? "no room under " + capC + "¢" : "take-profit off") + ")</span>" : "") + (r.bestCents != null && !late ? ' <span class="dim">· best target would have been +' + r.bestCents + "¢</span>" : "") + (r.change ? ' <span class="up">· ' + esc(r.change) + "</span>" : "") + '<div class="dim">' + esc(r.happened) + " " + esc(r.next) + "</div></div>";
+      return '<div class="small">' + esc(e.asset) + " " + esc(e.side) + " ×" + e.contracts + " @ " + cents(e.entry) + " · <b>" + (r.how === "take-profit" ? "took profit" : r.how === "stop-loss" ? "stopped out" : "held to the end") + '</b> <b class="' + (r.netUsd >= 0 ? "up" : "down") + '">' + (r.netUsd >= 0 ? "+" : "-") + usd(Math.abs(r.netUsd)) + "</b>" + (late ? ' <span class="dim">· no take-profit (' + (R.earlySecs && e.secsLeft < R.earlySecs ? "bought with under 5 minutes left" : e.entry >= R.cap ? "no room under " + capC + "¢" : "take-profit off") + ")</span>" : "") + (r.bestCents != null && !late ? ' <span class="dim">· best target would have been +' + r.bestCents + "¢</span>" : "") + (r.change ? ' <span class="up">· ' + esc(r.change) + "</span>" : "") + '<div class="dim">' + esc(r.happened) + " " + esc(r.next) + "</div></div>";
     };
     const done = t.entries.filter((e) => e.result);
     const recent = done.length ? '<div class="dim small" style="margin-top:6px">Every watched buy (' + done.length + ' finished, newest first; scroll for more):</div><div class="hd-scroll tp-recent">' + done.map(rowOf).join("") + "</div>" : "";
-    $("#tp-live").innerHTML =
-      '<div>Right now: <b class="tp-now">+' + lv + "¢</b> above the price paid " + (t.params.on ? (t.params.auto ? '<span class="dim">(learned automatically; started at +' + t.defaults.learnedCents + "¢, learned value is +" + t.params.learnedCents + "¢)</span>" : '<span class="dim">(your own value; the learned one is +' + t.params.learnedCents + "¢)</span>") : '<b class="down">(take-profit is OFF)</b>') + (R.clamp ? (R.exitSecs ? " · a 50¢ buy sells at <b>" + Math.min(capC, 50 + lv) + "¢</b>, an 85¢ buy at <b>" + Math.min(capC, 85 + lv) + "¢</b>.</div>" : " · a 90¢ buy sells at <b>" + Math.min(capC, 90 + lv) + "¢</b>, a 96¢ buy at <b>" + Math.min(capC, 96 + lv) + "¢</b>.</div>") : ' · a 60¢ buy would sell at <b>' + Math.min(99, 60 + lv) + "¢</b>, a 90¢ buy has no room for one.</div>") +
+    setHtml($("#tp-live"),
+      '<div>Right now: <b class="tp-now">+' + lv + "¢</b> above the price paid " + (t.params.on ? (t.params.auto ? '<span class="dim">(learned automatically; started at +' + t.defaults.learnedCents + "¢, learned value is +" + t.params.learnedCents + "¢)</span>" : '<span class="dim">(your own value; the learned one is +' + t.params.learnedCents + "¢)</span>") : '<b class="down">(take-profit is OFF)</b>') + (R.clamp ? (" · a 90¢ buy sells at <b>" + Math.min(capC, 90 + lv) + "¢</b>, a 96¢ buy at <b>" + Math.min(capC, 96 + lv) + "¢</b>.</div>") : ' · a 60¢ buy would sell at <b>' + Math.min(99, 60 + lv) + "¢</b>, a 90¢ buy has no room for one.</div>") +
       '<div class="dim">' + (t.learning.trades >= t.learning.needs ? "Learning from the last " + t.learning.trades + " watched buys: average profit per contract if each had sold at that target (after fees):" : "Watched " + t.summary.watched + " buys, " + t.summary.reviewed + " finished. It starts adjusting after " + t.learning.needs + " finished buys; until then it uses +" + t.defaults.learnedCents + "¢.") + "</div>" + bars +
       (t.learning.holdAvgCents != null ? '<div class="dim">Holding every one to the end: ' + (t.learning.holdAvgCents >= 0 ? "+" : "") + t.learning.holdAvgCents.toFixed(1) + "¢ a contract.</div>" : "") +
-      (t.log.length ? '<div class="small">Latest changes: ' + t.log.slice(0, 3).map((x) => "+" + x.from + "→+" + x.to + "¢ (" + esc(x.why) + ")").join(" · ") + "</div>" : "") + recent;
+      (t.log.length ? '<div class="small">Latest changes: ' + t.log.slice(0, 3).map((x) => "+" + x.from + "→+" + x.to + "¢ (" + esc(x.why) + ")").join(" · ") + "</div>" : "") + recent);
   }
   // the TRADERS tab: the picked trader's account, positions and results, next orders and attempts
   const a = S[who];
   if (!a) { $("#hd-stats").innerHTML = '<span class="dim small">loading…</span>'; return; }
   const ac = a.account;
   const sol = a.mode === "live" ? "live" : "paper";
-  $("#hd-stats").innerHTML = ac
+  // real money: how much of the cash is on Kalshi's crypto shard, the only cash a crypto order can use (Kalshi refuses the rest: "insufficient balance")
+  const cc = ac && ac.source === "live" && ac.cryptoCashUsd != null ? ac.cryptoCashUsd : null;
+  const elsewhere = cc != null ? Math.max(0, Math.floor(((ac.balanceUsd || 0) - cc) * 100) / 100) : 0;
+  setHtml($("#hd-shard"), cc == null ? "" : elsewhere >= 0.01
+    ? `<div class="shard-warn">⚠ Only <b>${usd(cc)}</b> of your ${usd(ac.balanceUsd)} cash is on Kalshi's <b>crypto shard</b>, the only cash crypto orders can use: orders bigger than that are refused ("insufficient balance"). The other ${usd(elsewhere)} is on another shard. The Kalshi app moves cash over by itself when you place an order there; the bot does too if "Move cash to Kalshi's crypto shard automatically" is on in Options. <button class="btn sm" data-shard-move="${elsewhere.toFixed(2)}">Move ${usd(elsewhere)} to the crypto shard</button></div>`
+    : `<div class="dim">All ${usd(cc)} of your cash is on Kalshi's crypto shard, where crypto orders can use it.</div>`);
+  setHtml($("#hd-stats"), ac
     ? `<div><span class="dim small">${NAMES[who]} · ${ac.source === "paper" ? "Virtual cash" : "Cash"}</span><b>${usd(ac.cashUsd)}</b></div><div><span class="dim small">Total</span><b>${usd(ac.equityUsd)}</b><span class="dim small">${ac.source === "paper" ? (ac.realizedUsd != null ? usd(ac.startUsd || 1000, 0) + " start " + (ac.realizedUsd >= 0 ? "+ " : "− ") + usd(Math.abs(ac.realizedUsd)) + " earned" : "virtual account") : ac.marked ? "cash + Kalshi's value of positions" : "cash + positions at cost"}</span></div><div><span class="dim small">At work</span><b>${usd(ac.deployedUsd)}</b><span class="dim small">${ac.equityUsd ? Math.round((ac.deployedUsd / ac.equityUsd) * 100) : 0}% of ${Math.round((a.spicy ? a.spicy.deployed : p.deployed) * 100)}% limit</span></div><div><span class="dim small">Open / pending</span><b>${(a.positions || []).filter((x) => x.phase === "open").length} / ${(a.positions || []).filter((x) => x.phase === "pending").length}</b><span class="dim small">running / awaiting payout</span></div>${ac.source === "live" ? `<div><span class="dim small">Updated</span><b>${Math.round(ac.ageMs / 1000)}s ago</b><span class="dim small ${ac.ageMs > 30000 ? "down" : ""}">${ac.ageMs > 30000 ? "stale: not trusting it" : "fresh"}</span></div>` : ""}`
-    : `<span class="dim small">${st.connected ? "Reading your account…" : "Connect a key to see your real account; paper uses a virtual account."}</span>`;
+    : `<span class="dim small">${st.connected ? "Reading your account…" : "Connect a key to see your real account; paper uses a virtual account."}</span>`
+  );
   void sol;
 
-  document.querySelectorAll("#hd-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.t === tab));
-  const body = tab === "plan" ? planPane(a) : logPane(a);
-  const key = who + "|" + tab + "|" + body;
-  if (key !== paneKey) {
-    paneKey = key;
-    const pane = $("#hd-pane");
-    const scroll = pane.scrollTop;
-    pane.innerHTML = body;
-    pane.scrollTop = scroll;
-  }
+  // Live is drawn by bots.js (told which trader, and whether it is on screen); Attempts is drawn here
+  window.dispatchEvent(new CustomEvent("traderfocus", { detail: { who, on: !$("#view-traders").hidden } }));
   renderPaper();
 }
 
 // ------------------------------------------------------------------ the trades section: paper trades, or (while trading real money) the real ones
 const paperBox = $("#hd-paperbox");
-try { paperBox.open = localStorage.getItem("hdPaperOpen") !== "0"; } catch {}
 // These panels are rebuilt by every poll, which would put each scroll box back at the top while it is being read. Remember where every scroll box was
 // (per trader and tab) and put it back right after each rebuild, before the browser paints.
 function keepScroll(el, keyOf) {
@@ -528,10 +493,9 @@ function keepScroll(el, keyOf) {
     el.querySelectorAll(".hd-scroll").forEach((x, i) => { if (tops[i] && Math.abs(x.scrollTop - tops[i]) > 1) x.scrollTop = tops[i]; });
   }).observe(el, { childList: true, subtree: true });
 }
-for (const id of ["#sc-live", "#tp-live"]) keepScroll($(id), () => cfgWho);
-for (const id of ["#hd-pane", "#hd-paper"]) keepScroll($(id), () => who + "|" + tab);
+for (const id of ["#sc-live", "#tp-live"]) keepScroll($(id), () => who);
+for (const id of ["#hd-pane", "#hd-paper"]) keepScroll($(id), () => who);
 
-paperBox.addEventListener("toggle", () => { try { localStorage.setItem("hdPaperOpen", paperBox.open ? "1" : "0"); } catch {} });
 let secKey = "";
 const soldLabel = (r) => (r.startsWith("take-profit") ? "TAKE-PROFIT" : r.startsWith("stop-loss") ? "STOP-LOSS" : "SOLD EARLY");
 
@@ -539,7 +503,7 @@ function renderPaper() {
   const el = $("#hd-paper");
   const a = S[who];
   if (!el || !st || !a) return;
-  const sec = secMode || (a.mode === "live" ? "live" : "paper");
+  const sec = secFor(who);
   const real = sec === "live";
   const envName = st.realMoney ? "REAL Kalshi" : "DEMO";
   const b = a.brief && a.brief[sec];
@@ -551,20 +515,25 @@ function renderPaper() {
   const sum = $("#hd-paper-sum");
   if (sum.innerHTML !== sumHtml) sum.innerHTML = sumHtml;
   const archived = a.paperReset ? a.paperReset.archived : 0;
+  const liveArchived = a.liveReset ? a.liveReset.archived : 0;
   const toggle = `<span class="seg" id="sec-toggle"><button data-sec="paper" class="${!real ? "on" : ""}">Paper</button><button data-sec="live" class="${real ? "on" : ""}">Real money</button></span>`;
   const head = real
-    ? `<div class="real-banner small"><b>REAL MONEY.</b> Every row below is an actual order on your ${st.realMoney ? "REAL" : "demo"} Kalshi account. Profit is what Kalshi paid out (or the sale brought in) minus what the contracts cost, after fees; a loss is the whole cost: contracts × price + fee. ${toggle}</div>`
+    ? `<div class="real-banner small"><b>REAL MONEY.</b> Every row below is an actual order on your ${st.realMoney ? "REAL" : "demo"} Kalshi account. Profit is what Kalshi paid out (or the sale brought in) minus what the contracts cost, after fees; a loss is the whole cost: contracts × price + fee. ${toggle}</div><div class="small" style="margin:4px 0"><button class="btn sm live" data-live-reset="${who}">Reset ${NAMES[who]} real-money P&amp;L</button> ${liveArchived ? `<span class="dim">${liveArchived} earlier real trades set aside since the last reset (still in the log, no longer counted)</span>` : `<span class="dim">starts the real profit and loss count from zero; your Kalshi balance and positions do not change</span>`}</div>`
     : `<div class="dim small">pretend money against the real order book. Each loss is the whole cost of the trade: contracts × price + Kalshi's fee. ${toggle}</div><div class="small" style="margin:4px 0"><button class="btn sm" data-reset="${who}">Reset ${NAMES[who]} paper P&amp;L</button> ${archived ? `<span class="dim">${archived} earlier paper trades set aside since the last reset (still in the log, no longer counted)</span>` : `<span class="dim">starts the paper account again; earlier trades are kept in the log</span>`}</div>`;
   const all = (a.entries || []).filter((e) => e.mode === sec);
   const undecided = posGrid(a, sec);
+  // the orders it sent in this mode, filled or not: a real order that does not fill (no cash, price moved) is never a trade, so it would show nowhere else
+  const mine = (a.orders || []).filter((o) => o.mode === sec);
+  const tried = mine.filter((o) => !(o.filled > 0)).length;
+  const ordersBox = mine.length ? `<div class="small" style="margin-top:6px"><div class="grp-h"><b>LATEST ORDERS</b> <span class="dim">${mine.length} sent${tried ? ` · ${tried} not filled or not sent (see why)` : ""}</span></div>${ordersHtml(mine, 30)}</div>` : "";
   if (!all.length && !undecided) {
-    const html = head + `<div class="small" style="margin-top:6px">No ${real ? "real-money" : "paper"} trades yet for ${NAMES[who]} on ${envName}. Press <b>${NAMES[who]} (${real ? "REAL MONEY" : "FAKE MONEY"})</b> in PUT THE HOUSE DOWN (<a href="#" data-go-tab="markets">15-MIN MARKETS</a> tab).</div>`;
+    const html = head + `<div class="small" style="margin-top:6px">No ${real ? "real-money" : "paper"} trades yet for ${NAMES[who]} on ${envName}.${mine.length ? " Its orders did not fill: why is in the list below." : ` Press <b>${NAMES[who]} (${real ? "REAL MONEY" : "FAKE MONEY"})</b> above.`}</div>` + ordersBox;
     if (html !== secKey) { secKey = html; el.innerHTML = html; }
     return;
   }
   const t = b ? b.all : { trades: 0, pnlUsd: 0, wins: 0, losses: 0, open: 0, pending: 0, winRate: null };
   const today = b ? b.today.pnlUsd : 0;
-  const rowOf = (e) => `<tr><td class="mono">${etTime.format(new Date(e.at))}</td><td><b>${esc(e.asset)}</b></td><td class="${e.side === "YES" ? "up" : "down"}">${e.side} ×${e.contracts} @ ${Math.round(e.avgPrice * 100)}¢</td><td class="num">${usd(e.costUsd)}<div class="dim small">+${usd(e.feeUsd)} fee</div></td><td>${paperBadge(e)}${e.sold ? `<div class="dim small">${soldLabel(e.sold.reason)} at ${Math.round(e.sold.price * 100)}¢</div>` : e.result ? `<div class="dim small">ended ${e.result.toUpperCase()}</div>` : ""}</td><td class="num"><b class="${e.pnlUsd > 0 ? "up" : e.pnlUsd < 0 ? "down" : "dim"}">${e.pnlUsd == null ? "" : (e.pnlUsd > 0 ? "+" : "") + usd(e.pnlUsd)}</b></td><td>${copyBtn({ mode: e.mode, ticker: e.ticker, side: e.side, contracts: e.contracts, at: e.at, closeMs: e.closeMs })}</td></tr>`;
+  const rowOf = (e) => `<tr><td class="mono">${etTime.format(new Date(e.at))}</td><td><b>${esc(e.asset)}</b></td><td class="${e.side === "YES" ? "up" : "down"}">${e.side} ×${e.contracts} @ ${Math.round(e.avgPrice * 100)}¢</td><td class="num">${usd(e.costUsd)}<div class="dim small">+${usd(e.feeUsd)} fee</div></td><td>${paperBadge(e)}${e.sold ? `<div class="dim small">${soldLabel(e.sold.reason)} at ${Math.round(e.sold.price * 100)}¢</div>` : e.result ? `<div class="dim small">ended ${e.result.toUpperCase()}</div>` : ""}</td><td class="num"><b class="${e.pnlUsd > 0 ? "up" : e.pnlUsd < 0 ? "down" : "dim"}">${e.pnlUsd == null ? "" : (e.pnlUsd > 0 ? "+" : "") + usd(e.pnlUsd)}</b></td><td>${copyBtn({ who, mode: e.mode, ticker: e.ticker, side: e.side, contracts: e.contracts, at: e.at, closeMs: e.closeMs })}</td></tr>`;
   const WIN = 900000;
   // the market's own close, also for a trade sold early (its closeMs is the sale time, which would put it in a window of its own)
   const winOf = (e) => (Number.isFinite(e.windowCloseMs) ? e.windowCloseMs : (Math.floor(e.at / WIN) + 1) * WIN);
@@ -581,7 +550,7 @@ function renderPaper() {
     return out;
   })();
   const more = a.entryTotal > (a.entries || []).length ? ` Showing the newest ${(a.entries || []).length} of ${a.entryTotal}.` : "";
-  const html = head + `<div style="display:flex;flex-wrap:wrap;gap:6px 28px;align-items:baseline;margin:6px 0"><span class="big ${t.pnlUsd >= 0 ? "up" : "down"}">${t.pnlUsd > 0 ? "+" : ""}${usd(t.pnlUsd)}</span><span class="small">${real ? "made with real money" : "if these paper trades had been real"}, after fees · <b>${t.trades}</b> trades · <b class="up">${t.wins} won</b> · <b class="down">${t.losses} lost</b> · ${t.open} open · ${t.pending} pending${t.winRate != null ? " · " + Math.round(t.winRate * 100) + "% win rate" : ""} · today <b class="${today >= 0 ? "up" : "down"}">${today > 0 ? "+" : ""}${usd(today)}</b></span></div>${undecided}<div class="grp-h"><b>EVERY TRADE</b> <span class="dim small">newest first; scroll for older ones.${more}</span></div>${rows ? `<div class="hd-scroll"><table class="small"><thead><tr><th>Time (ET)</th><th>Market</th><th>Trade</th><th class="num">Cost</th><th>Result</th><th class="num">Profit / loss</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="dim small">none yet</div>'}<div class="small dim" style="margin-top:6px">The <a href="#" id="to-ledger">LEDGER tab</a> has the running-profit chart and the CSV download.</div>`;
+  const html = head + `<div style="display:flex;flex-wrap:wrap;gap:6px 28px;align-items:baseline;margin:6px 0"><span class="big ${t.pnlUsd >= 0 ? "up" : "down"}">${t.pnlUsd > 0 ? "+" : ""}${usd(t.pnlUsd)}</span><span class="small">${real ? "made with real money" : "if these paper trades had been real"}, after fees · <b>${t.trades}</b> trades · <b class="up">${t.wins} won</b> · <b class="down">${t.losses} lost</b> · ${t.open} open · ${t.pending} pending${t.winRate != null ? " · " + Math.round(t.winRate * 100) + "% win rate" : ""} · today <b class="${today >= 0 ? "up" : "down"}">${today > 0 ? "+" : ""}${usd(today)}</b></span></div>${undecided}<div class="grp-h"><b>EVERY TRADE</b> <span class="dim small">newest first; scroll for older ones.${more}</span></div>${rows ? `<div class="hd-scroll"><table class="small"><thead><tr><th>Time (ET)</th><th>Market</th><th>Trade</th><th class="num">Cost</th><th>Result</th><th class="num">Profit / loss</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="dim small">none yet</div>'}${ordersBox}<div class="small dim" style="margin-top:6px">Every trade by market and by day, and the CSV download: <a href="#" id="to-ledger">P&amp;L and balances</a> at the top of this tab.</div>`;
   if (html === secKey) return;
   const old = el.querySelector(".hd-scroll");
   const top = old ? old.scrollTop : 0;
@@ -590,41 +559,37 @@ function renderPaper() {
   const nu = el.querySelector(".hd-scroll");
   if (nu) nu.scrollTop = top;
   const link = $("#to-ledger");
-  if (link) link.onclick = (e) => { e.preventDefault(); document.querySelector('#tabs button[data-tab="ledger"]').click(); };
+  if (link) link.onclick = (e) => { e.preventDefault(); document.getElementById("tr-ledger")?.scrollIntoView({ behavior: "smooth" }); };
 }
 paperBox.addEventListener("click", (e) => {
   const b = e.target.closest("button[data-sec]");
   if (!b) return;
-  secMode = b.dataset.sec;
+  secPick[who] = { sec: b.dataset.sec, mode: S[who] ? S[who].mode : "off" };
   secKey = "";
   renderPaper();
 });
 
 // ------------------------------------------------------------------ actions
-// messages show on both tabs (PUT THE HOUSE DOWN and TRADERS), whichever the action came from
+// messages show in both places on the TRADERS tab (the shared settings and the picked trader), whichever the action came from
 const say = (m) => { for (const id of ["#c-msg", "#t-msg"]) $(id).textContent = m || ""; };
 async function setModes(names, mode, extra = {}) {
   try {
     await postJson("/api/algo/mode", { which: names, mode, ...extra });
     say("");
+    // the header shows the change straight away too, not at its next refresh
+    window.dispatchEvent(new Event("tradechange"));
     await pollAll();
   } catch (e) { say(e.message); }
 }
-// real money: one confirm for everything chosen, then the typed phrase(s)
+// real money: one OK/Cancel confirm for everything chosen (nothing to type)
 async function startReal(names) {
-  if (!st || !st.connected) return say("Connect your Kalshi API key first.");
+  if (!st || !st.connected) return say("Connect your Kalshi key first: the 🔑 button at the top of the page.");
   const acct = S.paper && S.paper.account;
   const list = names.map((n) => NAMES[n]).join(" + ");
-  const ok = confirm(`PUT THE HOUSE DOWN: ${list}\n\nThis starts REAL buying with ${st.realMoney ? "your REAL Kalshi account" : "your Kalshi DEMO account"}${acct ? ` (${usd(acct.equityUsd, 0)} total)` : ""}.\nIt BUYS, sizes each buy from your cash, and never deploys more than ${Math.round(st.riskPreset.deployed * 100)}% of the account. If stop-losses are on, it will also SELL (only contracts it bought) when a stop is hit, and those stops stay active while your key is connected, even after you press Stop all. It never cancels orders. Contracts bought near 99¢ win only a cent or two but lose almost the whole price if wrong.\n\nContinue?`);
+  const ok = confirm(`REAL MONEY: ${list}\n\nThis starts REAL buying with ${st.realMoney ? "your REAL Kalshi account" : "your Kalshi DEMO account"}${acct ? ` (${usd(acct.equityUsd, 0)} total)` : ""}.\nIt BUYS exactly as it does on paper (the same buys and the same sizes; a buy is cut only when your cash cannot pay for it), and never deploys more than ${Math.round(st.riskPreset.deployed * 100)}% of the account. If stop-losses are on, it will also SELL (only contracts it bought) when a stop is hit, and those stops stay active while your key is connected, even after you press Stop all. It never cancels orders. Contracts bought near 99¢ win only a cent or two but lose almost the whole price if wrong.\n\nContinue?`);
   if (!ok) return;
-  const typed = (prompt("Type PUT THE HOUSE DOWN to confirm real-money buying.") || "").trim();
-  if (typed !== "PUT THE HOUSE DOWN") return say("Not confirmed: the phrase must be exactly PUT THE HOUSE DOWN.");
-  let confirmReal = "";
-  if (st.realMoney) {
-    confirmReal = (prompt("This is the REAL Kalshi API. Type REAL MONEY to confirm.") || "").trim();
-    if (confirmReal !== "REAL MONEY") return say("Not confirmed: the phrase must be exactly REAL MONEY.");
-  }
-  setModes(names, "live", { confirm: "PUT THE HOUSE DOWN", confirmReal });
+  // the OK above is the confirmation: no phrase to type (the page sends the server's confirmation words itself)
+  setModes(names, "live", { confirm: "PUT THE HOUSE DOWN", confirmReal: st.realMoney ? "REAL MONEY" : "" });
 }
 const toggle = (name, mode) => {
   const cur = S[name] ? S[name].mode : "off";
@@ -636,38 +601,24 @@ $("#m-paper").addEventListener("click", () => toggle("paper", "paper"));
 $("#m-sniper").addEventListener("click", () => toggle("sniper", "paper"));
 $("#m-s2").addEventListener("click", () => toggle("sniper2", "paper"));
 $("#m-sp").addEventListener("click", () => toggle("spicy", "paper"));
-$("#m-mk").addEventListener("click", () => toggle("market", "paper"));
 $("#m-am").addEventListener("click", () => toggle("amalgam", "paper"));
+$("#m-gb").addEventListener("click", () => toggle("gambler", "paper"));
 $("#m-paper-real").addEventListener("click", () => toggle("paper", "live"));
 $("#m-sniper-real").addEventListener("click", () => toggle("sniper", "live"));
 $("#m-s2-real").addEventListener("click", () => toggle("sniper2", "live"));
 $("#m-sp-real").addEventListener("click", () => toggle("spicy", "live"));
-$("#m-mk-real").addEventListener("click", () => toggle("market", "live"));
 $("#m-am-real").addEventListener("click", () => toggle("amalgam", "live"));
+$("#m-gb-real").addEventListener("click", () => toggle("gambler", "live"));
 $("#m-stop").addEventListener("click", async () => {
   try { await postJson("/api/algo/mode", { which: ORDER, mode: "off" }); await api("/api/trade/stop", {}).catch(() => {}); say(""); pollAll(); } catch (e) { say(e.message); }
-});
-const dlg = $("#hd-choose");
-$("#m-house").addEventListener("click", () => {
-  const live = ORDER.filter((k) => S[k] && S[k].mode === "live");
-  if (live.length) return setModes(live, "off");
-  if (!st || !st.connected) return say("Connect your Kalshi API key first.");
-  if (typeof dlg.showModal === "function") dlg.showModal();
-  else startReal(["paper", "sniper"]);
-});
-dlg.addEventListener("close", () => {
-  if (dlg.returnValue !== "go") return;
-  const names = [...dlg.querySelectorAll("input[name=who]:checked")].map((i) => i.value);
-  if (!names.length) return say("Pick at least one trader.");
-  startReal(names);
 });
 $("#sc-save").addEventListener("click", async () => {
   const cents = $("#sc-cents").value.trim();
   try {
-    const sa = S[cfgWho];
-    if (sa && sa.tp && sa.tp.rules && sa.tp.rules.stopLearning) await postJson("/api/algo/config", { which: cfgWho, stopAuto: $("#sc-auto").checked });
-    await postJson("/api/algo/config", { which: cfgWho, stopCents: cents === "" ? null : Number(cents), stopHoldSec: Number($("#sc-hold").value || 0), stopTrend: $("#sc-trend").checked, stopTrendMoves: Number($("#sc-tmoves").value || 1.5), ...(cfgWho === "sniper" || cfgWho === "spicy" ? { thesisStop: $("#sc-th").checked, thesisSd: Number($("#sc-sd").value) } : {}) });
-    say("Stop-loss settings saved for " + NAMES[cfgWho] + ".");
+    const sa = S[who];
+    if (sa && sa.tp && sa.tp.rules && sa.tp.rules.stopLearning) await postJson("/api/algo/config", { which: who, stopAuto: $("#sc-auto").checked });
+    await postJson("/api/algo/config", { which: who, stopCents: cents === "" ? null : Number(cents), stopHoldSec: Number($("#sc-hold").value || 0), stopTrend: $("#sc-trend").checked, stopTrendMoves: Number($("#sc-tmoves").value || 1.5), ...(who === "sniper" || who === "spicy" ? { thesisStop: $("#sc-th").checked, thesisSd: Number($("#sc-sd").value) } : {}) });
+    say("Stop-loss settings saved for " + NAMES[who] + ".");
     await pollAll();
   } catch (e) { say(e.message); }
 });
@@ -680,39 +631,26 @@ $("#am-save").addEventListener("click", async () => {
 });
 $("#tp-save").addEventListener("click", async () => {
   try {
-    await postJson("/api/algo/config", { which: cfgWho, tpOn: $("#tp-on").checked, tpAuto: $("#tp-auto").checked, tpCents: Number($("#tp-cents").value) });
-    say("Take-profit settings saved for " + NAMES[cfgWho] + ".");
+    await postJson("/api/algo/config", { which: who, tpOn: $("#tp-on").checked, tpAuto: $("#tp-auto").checked, tpCents: Number($("#tp-cents").value) });
+    say("Take-profit settings saved for " + NAMES[who] + ".");
     await pollAll();
   } catch (e) { say(e.message); }
 });
-$("#c-stop-paper").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: "paper", stopLoss: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
-$("#c-stop-sniper").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: "sniper", stopLoss: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
-$("#c-stop-sniper2").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: "sniper2", stopLoss: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
-$("#c-stop-spicy").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: "spicy", stopLoss: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
-$("#c-stop-market").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: "market", stopLoss: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
-$("#c-stop-amalgam").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: "amalgam", stopLoss: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
 // the switch in the stop-loss panel: the same setting, for the trader picked above it
-$("#sc-on").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: cfgWho, stopLoss: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
+$("#sc-on").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: who, stopLoss: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
 // the chart check of the trader picked above the panel: applies at once, also to a stop that is waiting right now
-$("#sc-chart").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: cfgWho, stopChart: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
+$("#sc-chart").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: who, stopChart: e.target.checked }); pollAll(); } catch (err) { say(err.message); } });
 // the trend stop of the trader picked above the panel: applies at once, also to positions already open
-$("#sc-trend").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: cfgWho, stopTrend: e.target.checked, stopTrendMoves: Number($("#sc-tmoves").value || 1.5) }); pollAll(); } catch (err) { say(err.message); } });
-// whose stop-loss and take-profit the PUT THE HOUSE DOWN panels show
-$("#cfg-who").addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-w]");
-  if (!b) return;
-  cfgWho = b.dataset.w;
-  sessionStorage.setItem("hdCfgWho", cfgWho);
-  render();
-});
-// links between the PUT THE HOUSE DOWN panel and the TRADERS tab
+$("#sc-trend").addEventListener("change", async (e) => { try { await postJson("/api/algo/config", { which: who, stopTrend: e.target.checked, stopTrendMoves: Number($("#sc-tmoves").value || 1.5) }); pollAll(); } catch (err) { say(err.message); } });
+// links to other tabs
 document.addEventListener("click", (e) => {
   const l = e.target.closest("[data-go-tab]");
   if (!l) return;
   e.preventDefault();
   document.querySelector(`#tabs button[data-tab="${l.dataset.goTab}"]`)?.click();
 });
-$("#c-req").addEventListener("change", async (e) => { try { st = await api("/api/trade/config", { requireEdge: e.target.checked }); render(); } catch (err) { say(err.message); } });
+$("#c-autoshard").addEventListener("change", async (e) => { try { st = await api("/api/trade/config", { autoShard: e.target.checked }); render(); } catch (err) { say(err.message); } });
+$("#c-partial").addEventListener("change", async (e) => { try { st = await api("/api/trade/config", { partial: e.target.value === "partial" }); render(); } catch (err) { say(err.message); } });
 $("#c-risk").addEventListener("change", async (e) => { try { st = await api("/api/trade/config", { risk: e.target.value }); render(); } catch (err) { say(err.message); } });
 $("#c-bal-set").addEventListener("click", async () => {
   const usdv = Number($("#c-bal").value);
@@ -730,13 +668,33 @@ $("#hd-who").addEventListener("click", (e) => {
   render();
   pollAll();
 });
-$("#hd-tabs").addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-t]");
+// move cash to Kalshi's crypto shard: a transfer inside your own Kalshi account, only after you confirm
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-shard-move]");
   if (!b) return;
-  tab = b.dataset.t;
-  sessionStorage.setItem("hdTab", tab);
-  paneKey = "";
-  render();
+  e.preventDefault();
+  const amt = Number(b.dataset.shardMove);
+  if (!(amt >= 0.01)) return;
+  if (!confirm(`Move ${usd(amt)} of your Kalshi cash to the crypto shard?\n\nKalshi keeps your cash in separate "shards", one per group of markets, and a crypto order can only use the cash on the crypto shard. This moves cash between shards inside your own Kalshi account: nothing leaves the account, and it is not a trade.\n\nContinue?`)) return;
+  b.disabled = true;
+  try {
+    const r = await postJson("/api/trade/shard-move", { amountUsd: amt, confirm: "MOVE" });
+    say(`Moved ${usd(r.moved.movedUsd)} to the crypto shard (from shard ${r.moved.fromShard}). Kalshi shows it within a few seconds.`);
+    setTimeout(pollAll, 2500);
+  } catch (err) {
+    say(err.message);
+    b.disabled = false;
+  }
+});
+// the real-money reset: only the bot's own count of real profit and loss starts over
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-live-reset]");
+  if (!b) return;
+  e.preventDefault();
+  const which = b.dataset.liveReset;
+  if (!NAMES[which]) return;
+  if (!confirm(`Reset the REAL-MONEY P&L for ${NAMES[which].toUpperCase()}?\n\nIts real-money profit and loss start again from zero from now on. Nothing changes on Kalshi: your balance, your positions and your open orders stay exactly as they are, and no trade is deleted (earlier real trades stay in the order log, they just stop counting in this P&L).\n\nContinue?`)) return;
+  try { await postJson("/api/live/reset", { which }); pollAll(); } catch (err) { say(err.message); }
 });
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-reset]");
@@ -748,21 +706,46 @@ document.addEventListener("click", async (e) => {
   try { await postJson("/api/paper/reset", { which }); pollAll(); } catch (err) { say(err.message); }
 });
 
+window.addEventListener("keychange", () => pollAll());
 // ------------------------------------------------------------------ polling
-async function pollAll() {
-  try { st = await api("/api/trade/state"); } catch (e) { say(e.message); }
-  await Promise.all(ORDER.map(async (k) => {
-    try {
-      const r = await fetch("/api/algo/state?which=" + k + (k === who ? "&full=1" : ""), { cache: "no-store" });
-      if (!r.ok) throw new Error(r.status === 404 ? "The running server is older than this version. Stop it (Ctrl+C) and run npm start again." : "HTTP " + r.status);
-      S[k] = await r.json();
-    } catch (e) { say(e.message); }
-  }));
-  try {
-    const r = await fetch("/api/paper/state", { cache: "no-store" });
-    paperInfo = r.ok ? await r.json() : null;
-  } catch { paperInfo = null; }
-  render();
+// The picked trader (with its full trade list and orders), the shared settings and the paper account are fetched together every 1.5 s. The other
+// four come from the header's poll of every trader ("traderstates"), so the page does not ask for the same states twice.
+let polling = null;
+let again = false;
+async function pollOnce() {
+  const k = who;
+  const [t, a, p] = await Promise.all([
+    api("/api/trade/state").catch((e) => { say(e.message); return null; }),
+    fetch("/api/algo/state?which=" + k + "&full=1", { cache: "no-store" })
+      .then((r) => { if (!r.ok) throw new Error(r.status === 404 ? "The running server is older than this version. Stop it (Ctrl+C) and run npm start again." : "HTTP " + r.status); return r.json(); })
+      .catch((e) => { say(e.message); return null; }),
+    fetch("/api/paper/state", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+  ]);
+  if (t) st = t;
+  if (a) S[k] = a;
+  paperInfo = p;
+  if (st) render();
 }
+// one refresh at a time; a call while one runs (a click) gets a fresh one right after it
+function pollAll() {
+  if (polling) { again = true; return polling; }
+  polling = pollOnce().finally(() => {
+    polling = null;
+    if (again) { again = false; pollAll(); }
+  });
+  return polling;
+}
+window.addEventListener("traderstates", (e) => {
+  let changed = false;
+  for (const k of ORDER) {
+    const j = e.detail[k];
+    if (!j) continue;
+    // the picked trader keeps its own full state (trade list and orders): a mode change seen here only asks for a fresh one
+    if (k === who) { if (S[k] && S[k].mode !== j.mode) pollAll(); continue; }
+    S[k] = j;
+    changed = true;
+  }
+  if (changed && st) render();
+});
 pollAll();
-setInterval(pollAll, 3000);
+setInterval(pollAll, 1500);

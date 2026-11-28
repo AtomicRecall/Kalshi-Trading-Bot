@@ -3,123 +3,65 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kalshi BTC Analyzer</title>
+<title>Kalshi Trading Bot</title>
 <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body class="is-loading">
+<div id="loading" role="alert" aria-busy="true"><div class="ld-box"><div class="ld-spin"></div><b>Kalshi Trading Bot</b><div class="ld-msg dim small">Loading traders…</div></div></div>
 <header class="top">
-  <div class="brand"><span class="envswitch" id="envswitch" title="Switch between demo.kalshi.co and kalshi.com"><button data-e="demo">DEMO</button><button data-e="prod" class="on">REAL</button></span> <button id="ml-btn" class="btn ml" title="Only prediction + paper trading run, together; the aim is lessons, not profit">🧠 MACHINE LEARNING</button></div>
+  <div class="brand"><span class="envswitch" id="envswitch" title="Switch between demo.kalshi.co and kalshi.com"><button data-e="demo">DEMO</button><button data-e="prod" class="on">REAL</button></span> <button id="ml-btn" class="btn ml" title="Only prediction + paper trading run, together; the aim is lessons, not profit">🧠 MACHINE LEARNING</button> <button id="key-btn" class="btn keybtn">🔑 Connect Kalshi key</button></div>
   <div class="meta">
     <span id="conn" class="pill pill-connecting"><i></i><b>CONNECTING</b></span> <span id="armed" class="pill armed" hidden><i></i><b></b></span>
     <div class="small dim" id="last-update">last update —</div>
   </div>
-  <div class="fl" id="fl" title="Quick ledger: your positions and profit. Click for the full ledger."><span class="dim small">loading ledger…</span></div>
+  <div class="fl" id="fl" title="Open positions. Click for every trader's P&amp;L and balances."><span class="dim small">loading ledger…</span></div>
 </header>
+<dialog id="key-dlg" class="hd-dialog key-dlg">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px"><h3 style="margin:0">🔑 Kalshi API key</h3><button id="key-close" class="btn sm">Close</button></div>
+  <div id="key-body" style="margin-top:8px"></div>
+</dialog>
 
 <div id="realbar" class="realbar">REAL KALSHI (kalshi.com): real market data. If you connect a real API key and arm trading, it spends REAL money.</div>
-<nav id="tabs" class="toptabs"><button data-tab="markets" class="on">15-MIN MARKETS</button><button data-tab="traders">TRADERS</button><button data-tab="charts">CHARTS</button><button data-tab="journal">JOURNAL</button><button data-tab="ledger">LEDGER</button></nav>
+<nav id="tabs" class="toptabs"><button data-tab="traders" class="on">TRADERS</button><button data-tab="how">HOW?</button></nav>
 
 <div id="ml-banner" class="ml-banner off" hidden></div>
 <div id="banner" class="banner" hidden></div>
 
-<main id="view-markets">
-  <details class="card trade first" id="trade" open><summary id="trade-sum">PUT THE HOUSE DOWN</summary><div id="trade-body"></div></details>
-
-  <nav id="assets" class="assets"></nav>
-
-  <section class="card chart-card">
-    <div class="chart-head">
-      <div>
-        <div class="small dim" id="chart-title">BTC / 15 MIN · Kalshi chart feed (all analysis uses only this series)</div>
-        <div class="hover" id="hover">hover the chart for time and price</div>
-      </div>
-      <div class="ranges" id="ranges">
-        <button data-r="proj" class="on">LIVE + PROJECTED</button>
-        <button data-r="live">LIVE</button>
-        <button data-r="5m">5M</button>
-        <button data-r="15m">15M</button>
-        <button data-r="1h">1H</button>
-        <button data-r="6h">6H</button>
-        <button data-r="24h">24H</button>
-        <button data-r="all">ALL</button>
-        <button id="golive" class="golive" hidden>Go live ›</button>
-      </div>
-    </div>
-    <div id="chart"></div>
-    <div class="small" id="proj-note" style="margin-top:6px">projection loading…</div>
-    <div class="small dim" id="proj-score"></div>
-    <div class="chart-foot small dim">
-      <label><input type="checkbox" id="ov-ma"> Derived: 5-min moving average (not Kalshi data)</label>
-      <span id="ov-note"></span>
-      <span class="grow"></span>
-      <span id="chart-pts"></span>
-    </div>
-  </section>
-
-
-
+<main id="view-traders">
+  <h2 style="margin:14px 0 2px">Traders <span class="dim small">· every trader's balance and P&amp;L, the settings they share, then pick a trader: start or stop it, see what it is thinking live, its stop-loss and take-profit, its account, positions and results</span></h2>
+  <section class="card trade" id="traders-top"></section>
+  <section class="card trade" id="traders"><div id="traders-body"></div></section>
+</main>
+<main id="view-how" hidden>
+  <h2 style="margin:14px 0 2px">How? <span class="dim small">· how the bot reads a coin: what it has learned, its predictions for the next minutes, the patterns behind them, its diagnostics, and the journal of every trade</span></h2>
+  <div class="small how-bar">Coin <select id="how-asset"></select></div>
   <details class="card trade" id="learning"><summary id="learn-sum">🧠 WHAT IT HAS LEARNED</summary><div id="learn-body" class="small dim">loading…</div></details>
-
-  <section class="card" id="contract"></section>
-
   <h2>Prediction horizons <span class="dim small">model estimates for “UP = price in N minutes is above price now”</span></h2>
   <section class="horizons" id="horizons"></section>
-
   <h2>Pattern &amp; analog evidence</h2>
   <section class="card" id="evidence"></section>
-
   <details class="card diag" id="diag">
     <summary>Diagnostics</summary>
     <div id="diag-body" class="small">open to load…</div>
   </details>
-  <p class="small dim foot">Trading is off unless you arm it in the PUT THE HOUSE DOWN panel (real-money stop-losses sell only what the bot bought). Model probabilities are estimates, not guarantees; see Diagnostics for validation results.</p>
-</main>
-<main id="view-traders" hidden>
-  <h2 style="margin:14px 0 2px">Traders <span class="dim small">· each trader's account, positions and results, next orders and attempts. Start, stop and set them up in PUT THE HOUSE DOWN (15-MIN MARKETS tab).</span></h2>
-  <section class="card trade" id="traders"><div id="traders-body"></div></section>
-</main>
-<main id="view-ledger" hidden>
-  <div class="perps-head">
-    <div><h2 style="margin:14px 0 2px">Ledger <span class="dim small">· every trade the bot made, and whether it made money</span></h2>
-      <div class="small dim">Paper trades (pretend money against the real order book) and live trades, kept separately for DEMO and for REAL. Paper trades answer: <b>"if this had been real, would it have made money?"</b></div></div>
-    <div class="lg-controls">
-      <span class="envswitch" id="lg-who" title="Which trader's trades to show"><button data-w="paper" class="on">PAPER</button><button data-w="sniper">SNIPER</button><button data-w="sniper2">SNIPER 2</button><button data-w="spicy">SPICY SNIPER</button><button data-w="market">MARKET PLAYER</button><button data-w="amalgam">AMALGAMATION</button></span>
-      <span class="envswitch" id="lg-env" title="Which environment's ledger to read"><button data-e="demo">DEMO</button><button data-e="prod">REAL</button></span>
-      <span class="envswitch" id="lg-mode"><button data-m="all" class="on">ALL</button><button data-m="paper">PAPER</button><button data-m="live">LIVE</button></span>
-      <a id="lg-csv" class="btn sm" href="#" download>⬇ Download CSV</a>
-    </div>
-  </div>
-  <div class="small dim" id="lg-env-note" style="margin:4px 0 8px"></div>
-  <section class="card" id="lg-body"><div class="dim small">loading the ledger…</div></section>
-  <p class="small dim foot">Profit/loss is settled against Kalshi's official result for each 15-minute window, after Kalshi's fee. Paper fills are simulated against the real order book at the moment the bot would have ordered, so they are close to, but not exactly, what a real order would have got. Windows still running are "open"; closed ones awaiting Kalshi's result are "pending".</p>
-</main>
-<main id="view-journal" hidden>
-  <h2 style="margin:14px 0 2px">📓 Journal <span class="dim small">· PAPER TRADING: every trade, what it was for, what happened, and what it learned</span></h2>
+  <h2 style="margin:18px 0 2px">📓 Journal <span class="dim small">· PAPER TRADING: every trade of every trader, what it was for, what happened, and what it learned</span></h2>
   <section class="card" id="jn-body"><span class="dim small">loading…</span></section>
-</main>
-<main id="view-charts" hidden>
-  <section class="card cg-bar small">
-    <b>Open several graphs at once</b>
-    <select id="cg-add"></select>
-    <button class="btn sm" id="cg-all">Open all assets</button>
-    <button class="btn sm" id="cg-clear">Close all</button>
-    <label>Columns <select id="cg-cols"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
-    <label>Range <select id="cg-range"><option value="5m">5 min</option><option value="15m">15 min</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option></select></label>
-    <span class="dim" id="cg-count"></span>
-  </section>
-  <div id="cg-empty" class="dim small" hidden style="padding:14px 4px">No graphs open. Add one above: every graph is live, shows its 15-minute target line, every projection: the typical path (blue dashed), the middle-half band (dotted), the extreme-volatility edges (red long-dashed) and the earlier projection (grey) and the bot's call.</div>
-  <div id="cg-grid" class="cg-grid"></div>
+  <p class="small dim foot">Trading is off unless you start a trader in the TRADERS tab (real-money stop-losses sell only what the bot bought). Model probabilities are estimates, not guarantees; see Diagnostics for validation results.</p>
 </main>
 <script src="/vendor/lightweight-charts.js"></script>
+<script src="/feedback.js"></script>
 <script type="module" src="/app.js"></script>
 <script type="module" src="/trade.js"></script>
 <script type="module" src="/tabs.js"></script>
 <script type="module" src="/env.js"></script>
 <script type="module" src="/ledger.js"></script>
 <script type="module" src="/header.js"></script>
+<script type="module" src="/lifeline.js"></script>
 <script type="module" src="/learning.js"></script>
 <script type="module" src="/ml.js"></script>
-<script type="module" src="/charts.js"></script>
 <script type="module" src="/journal.js"></script>
+<script type="module" src="/bots.js"></script>
+<script type="module" src="/key.js"></script>
+<script type="module" src="/fold.js"></script>
 </body>
 </html>

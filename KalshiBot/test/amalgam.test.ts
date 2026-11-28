@@ -36,7 +36,7 @@ function world() {
 }
 const stub = (key: string, name: string, good: boolean) => ({ key, name, trader: { opinion: () => ({ good, why: good ? "it likes it" : "it does not like it" }) } as any });
 const amalgam = (w: ReturnType<typeof world>, votes: boolean[]) =>
-  new Trader({ ...w.base, logPath: join(w.dir, "am.jsonl"), sniperJournalPath: join(w.dir, "amj.json"), councilPath: join(w.dir, "am.json"), sniper: "amalgam", advisers: () => [stub("paper", "Paper", votes[0]), stub("sniper", "Sniper", votes[1]), stub("sniper2", "Sniper 2", votes[2]), stub("spicy", "Spicy Sniper", votes[3]), stub("market", "Market Player", votes[4])] });
+  new Trader({ ...w.base, logPath: join(w.dir, "am.jsonl"), sniperJournalPath: join(w.dir, "amj.json"), councilPath: join(w.dir, "am.json"), sniper: "amalgam", advisers: () => [stub("paper", "Paper", votes[0]), stub("sniper", "Sniper", votes[1]), stub("sniper2", "Sniper 2", votes[2]), stub("spicy", "Spicy Sniper", votes[3])] });
 
 test("the trusted share is the trust of the traders that said good trade over the trust of all of them", () => {
   assert.equal(shareOf([{ good: true, trust: 0.5 }, { good: false, trust: 0.5 }, { good: true, trust: 0.5 }, { good: false, trust: 0.5 }, { good: true, trust: 0.5 }]), 0.6);
@@ -54,20 +54,20 @@ test("the trusted share is the trust of the traders that said good trade over th
 test("Amalgamation buys its own call when most of the other traders call it a good trade, and writes down who said what", async () => {
   const w = world();
   try {
-    const tr = amalgam(w, [true, false, true, false, true]); // 3 of 5
+    const tr = amalgam(w, [true, false, true, false]); // 2 of 4: half the trust
     tr.setMode("paper");
     await tr.tick();
     const buy = tr.log.at(-1)!;
     assert.equal(buy.side, "YES");
     assert.ok(buy.filled > 0);
     assert.match(buy.note ?? "", /AMALGAMATION: 400s left, YES at 60¢\. Its own mind says YES at 72%/);
-    assert.match(buy.note ?? "", /Good trade: Paper \(50%\), Sniper 2 \(50%\), Market Player \(50%\)\. Not a good trade: Sniper \(50%\), Spicy Sniper \(50%\)\. That is 60% of the trust; it needs 50%: buying/);
+    assert.match(buy.note ?? "", /Good trade: Paper \(50%\), Sniper 2 \(50%\)\. Not a good trade: Sniper \(50%\), Spicy Sniper \(50%\)\. That is 50% of the trust; it needs 50%: buying/);
     assert.equal(tr.guards.size, 1); // held under the usual stop-loss
     const c = tr.council!.cases[0];
     assert.equal(c.bought, true);
-    assert.equal(c.share, 0.6);
+    assert.equal(c.share, 0.5);
     const e = tr.snj.entries[0];
-    assert.equal(e.checks.filter((k) => / trade$/.test(k.name)).length, 5);
+    assert.equal(e.checks.filter((k) => / trade$/.test(k.name)).length, 4);
     assert.equal(e.checks.find((k) => k.name.startsWith("Sniper (trusted"))!.ok, false);
     await tr.tick();
     assert.equal(tr.log.filter((x) => x.filled > 0).length, 1); // one buy a window
@@ -77,16 +77,16 @@ test("Amalgamation buys its own call when most of the other traders call it a go
 test("when too few of them agree it does not buy, but it remembers the call; the result then moves each trader's trust", async () => {
   const w = world();
   try {
-    const tr = amalgam(w, [true, false, false, false, true]); // 2 of 5
+    const tr = amalgam(w, [true, false, false, false]); // 1 of 4
     tr.setMode("paper");
     await tr.tick();
     assert.equal(tr.log.filter((x) => x.filled > 0).length, 0);
     const row = tr.plan.find((r) => r.asset === "BTC")!;
     assert.equal(row.state, "blocked");
-    assert.match(row.reason, /That is 40% of the trust; it needs 50%: not buying/);
+    assert.match(row.reason, /That is 25% of the trust; it needs 50%: not buying/);
     assert.equal(tr.council!.cases.length, 1);
     assert.equal(tr.council!.cases[0].bought, false);
-    // the window ends YES: skipping was a mistake; the two that said good trade were right, the three that said no were wrong
+    // the window ends YES: skipping was a mistake; the one that said good trade was right, the three that said no were wrong
     w.st.now = T0 + 500_000;
     w.st.result = "yes";
     await tr.tick();
@@ -95,10 +95,10 @@ test("when too few of them agree it does not buy, but it remembers the call; the
     assert.match(c.result!.lines[1], /Not buying was a mistake/);
     assert.equal(tr.council!.trust("paper").trust, 0.6); // (1 right + 2) / (1 + 4)
     assert.equal(tr.council!.trust("sniper").trust, 0.4); // (0 right + 2) / (1 + 4)
-    // the same answers now carry more weight: 2 trusted yeses against 3 distrusted noes is exactly half
-    const again = tr.council!.weigh([true, false, false, false, true].map((good, i) => ({ key: ["paper", "sniper", "sniper2", "spicy", "market"][i], name: "x", good, why: "" })));
-    assert.equal(Math.round(again.share * 1000) / 1000, 0.5);
-    assert.equal(again.pass, true);
+    // the same answers now weigh differently: Paper's trusted yes against three distrusted noes is a third, up from a quarter
+    const again = tr.council!.weigh([true, false, false, false].map((good, i) => ({ key: ["paper", "sniper", "sniper2", "spicy"][i], name: "x", good, why: "" })));
+    assert.equal(Math.round(again.share * 1000) / 1000, 0.333);
+    assert.equal(again.pass, false);
     // and it is all still there after a restart
     const back = new Council(join(w.dir, "am.json"), () => w.st.now);
     assert.equal(back.trust("paper").trust, 0.6);
@@ -109,7 +109,7 @@ test("when too few of them agree it does not buy, but it remembers the call; the
 test("a buy that loses costs the traders that approved it their trust, and the journal says what the council learned", async () => {
   const w = world();
   try {
-    const tr = amalgam(w, [true, true, true, false, false]);
+    const tr = amalgam(w, [true, true, true, false]);
     tr.setStopLoss(false); // held to the end, so the result is the window's
     tr.setMode("paper");
     await tr.tick();
@@ -120,8 +120,8 @@ test("a buy that loses costs the traders that approved it their trust, and the j
     const c = tr.council!.cases[0];
     assert.equal(c.result!.verdict, "bad-buy");
     assert.equal(tr.council!.trust("paper").trust, 0.4);
-    assert.equal(tr.council!.trust("market").trust, 0.6);
-    assert.match(c.result!.lines.at(-1)!, /Trust: Paper was wrong \(50% → 40%\); Sniper was wrong \(50% → 40%\); Sniper 2 was wrong \(50% → 40%\); Spicy Sniper was right \(50% → 60%\); Market Player was right \(50% → 60%\)\./);
+    assert.equal(tr.council!.trust("spicy").trust, 0.6);
+    assert.match(c.result!.lines.at(-1)!, /Trust: Paper was wrong \(50% → 40%\); Sniper was wrong \(50% → 40%\); Sniper 2 was wrong \(50% → 40%\); Spicy Sniper was right \(50% → 60%\)\./);
     const e = tr.snj.entries[0];
     assert.equal(e.result!.verdict, "bad");
     assert.match(e.result!.call!.at(-1)!, /The traders that called it a good trade \(Paper, Sniper, Sniper 2\) lose trust/);
@@ -165,7 +165,7 @@ test("after approving losers it asks for more agreement; after skipping winners 
 test("each trader answers 'is this a good trade?' by its own way of thinking", () => {
   const w = world();
   try {
-    const mk = (sniper?: "sniper" | "sniper2" | "spicy" | "market") => new Trader({ ...w.base, logPath: join(w.dir, `${sniper ?? "paper"}.jsonl`), ...(sniper ? { sniper, sniperJournalPath: join(w.dir, `${sniper}j.json`) } : {}) });
+    const mk = (sniper?: "sniper" | "sniper2" | "spicy") => new Trader({ ...w.base, logPath: join(w.dir, `${sniper ?? "paper"}.jsonl`), ...(sniper ? { sniper, sniperJournalPath: join(w.dir, `${sniper}j.json`) } : {}) });
     // Paper: 72% is worth more than 60¢ plus the fee for YES; NO at 28% is not
     assert.equal(mk().opinion("BTC", "YES").good, true);
     assert.match(mk().opinion("BTC", "YES").why, /more than the 60¢ price plus the fee/);
@@ -178,8 +178,6 @@ test("each trader answers 'is this a good trade?' by its own way of thinking", (
     assert.equal(sn.good, false);
     assert.match(sn.why, /model is 72\.0% sure and it wants/);
     assert.match(mk("sniper").opinion("BTC", "NO").why, /do not all stay on the NO side/);
-    // Market Player: the chart is flat, so there is no trend toward either side
-    assert.match(mk("market").opinion("BTC", "YES").why, /no trend toward YES/);
     // with the model at 99.6% Sniper and Spicy Sniper agree too
     w.a.engine.signal.p = 0.996;
     assert.equal(mk("sniper").opinion("BTC", "YES").good, true);
@@ -191,7 +189,7 @@ test("its own mind has to be sure enough before it asks anyone", async () => {
   const w = world();
   try {
     w.a.engine.signal.p = 0.55;
-    const tr = amalgam(w, [true, true, true, true, true]);
+    const tr = amalgam(w, [true, true, true, true]);
     tr.setMode("paper");
     await tr.tick();
     assert.equal(tr.log.filter((x) => x.filled > 0).length, 0);

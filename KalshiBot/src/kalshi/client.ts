@@ -169,11 +169,28 @@ export class KalshiClient {
 
   private async getJson(path: string, onDate?: (ms: number | null) => void): Promise<any> {
     const url = this.apiBase + path;
-    const res = await this.f(url, { signal: AbortSignal.timeout(this.timeoutMs), headers: { accept: "application/json" } });
-    if (!res.ok) throw new KalshiHttpError(res.status, url);
-    const d = Date.parse(res.headers?.get?.("date") ?? "");
-    onDate?.(Number.isFinite(d) ? d : null);
-    return res.json();
+    const ctl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // the whole request, reading the reply included, must finish in time (the abort signal alone did not always end a reply that stalled mid-way)
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        ctl.abort();
+        reject(new Error(`Kalshi did not answer within ${Math.round(this.timeoutMs / 1000)}s: ${path}`));
+      }, this.timeoutMs);
+    });
+    const work = (async () => {
+      const res = await this.f(url, { signal: ctl.signal, headers: { accept: "application/json" } });
+      if (!res.ok) throw new KalshiHttpError(res.status, url);
+      const d = Date.parse(res.headers?.get?.("date") ?? "");
+      onDate?.(Number.isFinite(d) ? d : null);
+      return res.json();
+    })();
+    try {
+      return await Promise.race([work, deadline]);
+    } finally {
+      clearTimeout(timer);
+      work.catch(() => {}); // a request given up on may still fail later: nobody is waiting for it
+    }
   }
 
   async liveData(eventTicker: string): Promise<LiveData> {

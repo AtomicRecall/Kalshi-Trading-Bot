@@ -54,8 +54,8 @@ test("the bot plays the prediction, not the market: it never switches to the oth
     const tr = new Trader({ getAsset: () => a, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, "t.jsonl"), now: () => T0 });
     tr.setMode("paper");
     await tr.tick();
-    assert.equal(tr.log.filter((e) => e.side === "NO").length, 0);
-    assert.equal(tr.log.length, 0); // YES at 85c is not ahead of an 80% prediction: no bet
+    assert.equal(tr.log.filter((e) => e.side === "NO").length, 0); // never the cheap-looking other side
+    assert.ok(tr.log.every((e) => e.side === "YES" && e.tier === "no-edge")); // YES at 85c is not ahead of 80%: at most a small no-edge buy of the predicted side
     const b = asset(0.8, book([], [[0.56, 500]]), "T2"); // YES at 44c: well ahead of the price
     const tr2 = new Trader({ getAsset: () => b, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, "t2.jsonl"), now: () => T0 });
     tr2.setMode("paper");

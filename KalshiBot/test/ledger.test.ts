@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger, settle, summarize } from "../src/ledger/ledger.ts";
@@ -96,6 +96,33 @@ test("results are cached on disk so settled windows are never looked up twice, a
     const again = new Ledger("prod", dir, "https://x.test", api.f); // a fresh start remembers settled results
     assert.equal(again.entries(NOW).find((x) => x.ticker === "A")!.status, "lost");
     assert.equal(again.env, "prod");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the trade log is read again only when it changes: a new trade, a result learned or a window closing still shows at once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ledger-"));
+  try {
+    const p = join(dir, "trades.jsonl");
+    writeFileSync(p, line({ ticker: "A" }) + "\n");
+    const api = fakeApi({ A: { close: NOW - 1000, result: "yes" }, B: { close: NOW + 60_000, result: "" } });
+    const led = new Ledger("prod", dir, "https://x.test", api.f);
+    const first = led.entries(NOW);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].status, "pending"); // result not looked up yet
+    first.pop(); // what a caller does with the list does not change the next answer
+    assert.equal(led.entries(NOW).length, 1);
+    // a new trade is appended
+    appendFileSync(p, line({ ticker: "B", at: NOW - 1000 }) + "\n");
+    assert.deepEqual(led.entries(NOW).map((e) => e.ticker).sort(), ["A", "B"]);
+    // results learned
+    await led.refresh(NOW);
+    const after = led.entries(NOW);
+    assert.equal(after.find((e) => e.ticker === "A")!.status, "won");
+    assert.equal(after.find((e) => e.ticker === "B")!.status, "open");
+    // B's window closes: open -> pending, without the log changing
+    assert.equal(led.entries(NOW + 120_000).find((e) => e.ticker === "B")!.status, "pending");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

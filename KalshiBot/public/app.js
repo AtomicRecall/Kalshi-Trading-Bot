@@ -1,12 +1,11 @@
-// Dashboard: renders server snapshots and mirrors the Kalshi BTC chart with incremental updates.
-import { planUpdate, toChartPoints } from "./chartstate.js";
-const LW = window.LightweightCharts;
+// HOW? tab: how the bot thinks about one coin: the connection to Kalshi's data (also shown in the header), its prediction horizons, the pattern and
+// analog evidence behind them, and the diagnostics. Live charts are in each trader's Live section (Chart view) on the TRADERS tab.
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
 let ASSET = (location.hash.slice(1) || "").toUpperCase();
 let DEC = 2; // price decimals, adapted to the asset (BTC 2, XRP 4, DOGE 6)
 const decFor = (p) => (p >= 100 ? 2 : p >= 10 ? 3 : p >= 1 ? 4 : p >= 0.1 ? 5 : 6);
-const TITLE = () => `Kalshi ${ASSET} Analyzer`;
 const usd = (x, d = DEC) => (x == null || !isFinite(x) ? "—" : "$" + x.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }));
 const pct = (p, d = 1) => (p == null || !isFinite(p) ? "N/A" : (p * 100).toFixed(d) + "%");
 const pp = (x) => (x == null || !isFinite(x) ? "N/A" : (x >= 0 ? "+" : "") + x.toFixed(1) + " pp");
@@ -27,176 +26,6 @@ let snap = null;
 let snapAt = 0;
 let sseOk = false;
 
-// ---------------------------------------------------------------- chart
-const cssv = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const chartEl = $("#chart");
-const chart = LW.createChart(chartEl, {
-  autoSize: true,
-  layout: { background: { type: "solid", color: cssv("--bg") }, textColor: cssv("--dim"), fontSize: 11 },
-  grid: { vertLines: { color: "rgba(135,147,160,0.14)", style: LW.LineStyle.Dotted }, horzLines: { color: "rgba(135,147,160,0.14)", style: LW.LineStyle.Dotted } },
-  rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.12, bottom: 0.12 } },
-  timeScale: {
-    borderVisible: false,
-    timeVisible: true,
-    secondsVisible: true,
-    rightOffset: 2,
-    tickMarkFormatter: (t, type) => (visibleSpanSec > 1800 ? etShort.format(new Date(t * 1000)) : etTime.format(new Date(t * 1000))),
-  },
-  crosshair: { mode: LW.CrosshairMode.Normal, vertLine: { color: "rgba(135,147,160,.6)", style: LW.LineStyle.Dashed, labelBackgroundColor: "#2a323c" }, horzLine: { color: "rgba(135,147,160,.6)", style: LW.LineStyle.Dashed, labelBackgroundColor: "#2a323c" } },
-  localization: { timeFormatter: (t) => etTime.format(new Date(t * 1000)) + " ET", priceFormatter: (p) => usd(p) },
-  handleScroll: true,
-  handleScale: true,
-});
-const line = chart.addLineSeries({
-  color: "#F7931A", lineWidth: 2, lineType: LW.LineType.Curved, priceLineVisible: false, lastValueVisible: true, crosshairMarkerRadius: 4,
-  // Like Kalshi's chart, keep the TARGET level inside the visible price range.
-  autoscaleInfoProvider: (orig) => {
-    const r = orig();
-    if (r && targetPrice != null) {
-      r.priceRange.minValue = Math.min(r.priceRange.minValue, targetPrice);
-      r.priceRange.maxValue = Math.max(r.priceRange.maxValue, targetPrice);
-    }
-    return r;
-  },
-});
-const maLine = chart.addLineSeries({ color: "#5aa2ff", lineWidth: 1, lineStyle: LW.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, visible: false, crosshairMarkerVisible: false });
-let targetLine = null;
-let targetPrice = null;
-let curLine = null;
-let curLineColor = null;
-
-function applyChartTheme() {
-  chart.applyOptions({ layout: { background: { type: "solid", color: cssv("--bg") }, textColor: cssv("--dim") } });
-}
-matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => setTimeout(applyChartTheme, 50));
-
-const RANGES = { proj: 600, live: 90, "5m": 300, "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, all: 0 };
-let range = "proj";
-let following = true;
-let visibleSpanSec = 90;
-let pts = []; // [sec, value] currently loaded in the chart
-let lastSec = 0;
-let internalRangeChange = false;
-let loadSeq = 0;
-
-function setView() {
-  const span = RANGES[range];
-  internalRangeChange = true;
-  try {
-    if (range === "proj") chart.timeScale().setVisibleRange({ from: lastSec - Math.max(90, (projHorizon || 300) * 0.6), to: lastSec + (projHorizon || 300) + 12 });
-    else if (!span) chart.timeScale().fitContent();
-    else chart.timeScale().setVisibleRange({ from: lastSec - span, to: lastSec + Math.max(3, span * 0.04) });
-  } catch {}
-  internalRangeChange = false;
-  visibleSpanSec = range === "proj" ? (projHorizon || 300) * 1.6 : span || Math.max(1, lastSec - (pts[0]?.[0] ?? lastSec));
-}
-
-async function loadRange(r, keepFollowing = true) {
-  const seq = ++loadSeq;
-  range = r;
-  document.querySelectorAll("#ranges button[data-r]").forEach((b) => b.classList.toggle("on", b.dataset.r === r));
-  const lastMs = snap?.status?.lastObsT ?? Date.now();
-  const span = RANGES[r];
-  const needMs = r === "all" ? lastMs : Math.max(3600, span) * 1000;
-  const from = r === "all" ? 0 : lastMs - needMs;
-  const res = await fetch(`/api/series?asset=${ASSET}&from=${Math.floor(from)}&max=${span > 3600 || r === "all" ? 4000 : 4000}`, { cache: "no-store" }).then((x) => x.json());
-  if (seq !== loadSeq) return;
-  const cp = toChartPoints(res.points);
-  pts = cp.map((p) => [p.time, p.value]);
-  line.setData(cp);
-  lastSec = pts.length ? pts[pts.length - 1][0] : 0;
-  $("#chart-pts").textContent = `${res.raw.toLocaleString()} stored observations in range${res.raw > res.points.length ? ` · drawn as ${res.points.length.toLocaleString()} (bucketed, last value per bucket)` : ""}`;
-  if (keepFollowing) following = true;
-  $("#golive").hidden = following;
-  setView();
-  updateMA(true);
-}
-
-function updateMA(full = false) {
-  const on = $("#ov-ma").checked;
-  const ok = RANGES[range] > 0 && RANGES[range] <= 3600;
-  maLine.applyOptions({ visible: on && ok });
-  $("#ov-note").textContent = on && !ok ? "(overlay available for ranges up to 1H)" : "";
-  if (!on || !ok) return;
-  const out = [];
-  let sum = 0;
-  const q = [];
-  for (const [t, v] of pts) {
-    q.push([t, v]);
-    sum += v;
-    while (q.length && q[0][0] < t - 300) sum -= q.shift()[1];
-    if (q.length > 30) out.push({ time: t, value: sum / q.length });
-  }
-  maLine.setData(out);
-}
-
-function onObs(batch) {
-  const plan = planUpdate(lastSec, batch);
-  if (plan.kind === 'reload') return loadRange(range, following);
-  for (const p of plan.points) {
-    if (p.time === lastSec && pts.length) pts[pts.length - 1] = [p.time, p.value];
-    else pts.push([p.time, p.value]);
-    line.update(p); // incremental: never resets zoom or history
-    lastSec = p.time;
-  }
-  if (following) setView();
-  if ($('#ov-ma').checked) updateMA();
-}
-
-chart.timeScale().subscribeVisibleTimeRangeChange((r) => {
-  if (r) visibleSpanSec = r.to - r.from;
-  if (internalRangeChange) return;
-  const el = chartEl;
-  // User scrolled/zoomed: stop auto-following until "Go live" or a range button is pressed.
-  if (el.matches(":hover") || userTouch) {
-    following = false;
-    $("#golive").hidden = false;
-  }
-});
-let userTouch = false;
-["pointerdown", "wheel", "touchstart"].forEach((ev) => chartEl.addEventListener(ev, () => { userTouch = true; setTimeout(() => (userTouch = false), 1200); }, { passive: true }));
-
-chart.subscribeCrosshairMove((p) => {
-  const hv = $("#hover");
-  const d = p.time && p.seriesData.get(line);
-  if (d) hv.innerHTML = `${usd(d.value)} <span class="dim small mono">${etTime.format(new Date(p.time * 1000))} ET</span>`;
-  else hv.innerHTML = lastSec ? `${usd(pts[pts.length - 1]?.[1])} <span class="dim small mono">${etTime.format(new Date(lastSec * 1000))} ET</span>` : "";
-});
-
-$("#ranges").addEventListener("click", (e) => {
-  const b = e.target.closest("button");
-  if (!b) return;
-  if (b.id === "golive") {
-    following = true;
-    b.hidden = true;
-    setView();
-    return;
-  }
-  loadRange(b.dataset.r, true);
-});
-$("#ov-ma").addEventListener("change", () => updateMA(true));
-
-// ---------------------------------------------------------------- overlays for selected patterns (derived, clearly separate)
-function showPatternOverlay(p) {
-  const markers = (p.support || []).map((s) => ({ time: Math.floor(s.t / 1000), position: "aboveBar", color: "#5aa2ff", shape: "circle", text: s.label })).sort((a, b) => a.time - b.time);
-  line.setMarkers(markers);
-  following = false;
-  $("#golive").hidden = false;
-  internalRangeChange = true;
-  try {
-    const pad = Math.max(10, (p.to - p.from) / 1000 * 0.15);
-    chart.timeScale().setVisibleRange({ from: p.from / 1000 - pad, to: Math.max(p.to / 1000, lastSec) + pad });
-  } catch {}
-  internalRangeChange = false;
-  $("#ov-note").textContent = `showing “${p.name}” support points (derived, not Kalshi data) — `;
-  const a = document.createElement("a");
-  a.href = "#";
-  a.textContent = "clear";
-  a.onclick = (e) => { e.preventDefault(); line.setMarkers([]); $("#ov-note").textContent = ""; };
-  $("#ov-note").appendChild(a);
-  $("#chart").scrollIntoView({ behavior: "smooth", block: "center" });
-}
-
 // ---------------------------------------------------------------- rendering
 const last = {};
 function setHtml(el, html, key) {
@@ -206,10 +35,7 @@ function setHtml(el, html, key) {
   el.innerHTML = html;
 }
 
-function applyPrecision() {
-  const priceFormat = { type: "price", precision: DEC, minMove: Math.pow(10, -DEC) };
-  for (const sr of [line, maLine, med2, hi2, lo2, prev2]) sr.applyOptions({ priceFormat });
-}
+function applyPrecision() {} // the chart that needed it was removed
 
 function renderTop(s) {
   const st = s.status;
@@ -258,7 +84,6 @@ function renderSignal(s) {
   const g = s.signal;
   const el = $("#signal");
   if (!g) {
-    document.title = TITLE();
     return setHtml(el, `<div class="sh dim">NO ANSWER</div><div class="small dim">waiting for an open contract and data</div>`, "signal");
   }
   const cls = g.lean === "UP" ? "buyup" : g.lean === "DOWN" ? "buydown" : "lean";
@@ -275,140 +100,13 @@ function renderSignal(s) {
     : e && e.illiquid
       ? `<div class="edge warn">⚠ EDGE BUT NOT BUYABLE · DON'T BUY</div><div class="small liq bad">${esc(liqTxt)}</div>`
       : `<div class="noedge small">no clear edge${liq && liq.status !== "ok" ? " · " + esc(liqTxt) : ""}</div>`;
-  document.title = e && e.clear ? `★ EDGE ${e.side} · ${TITLE()}` : TITLE();
+  // the page title shows the latest buy and who made it (header.js), not the edge
   const html = `<div class="sh">${esc(g.headline)}</div><div class="small">${esc(sub)}</div>${edgeHtml}
     <details><summary>why · model output, not advice</summary><ul>${g.detail.map((d) => `<li>${esc(d)}</li>`).join("")}<li>edge: ${esc(g.edgeNote)}</li></ul></details>`;
   if (el) el.className = `signal ${cls}${e && e.clear ? " hasedge" : ""}`;
   setHtml(el, html, "signal");
 }
 
-// ---------------------------------------------------------------- projection drawn on the SAME chart/line as the real series
-const projStyle = { priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
-const prev2 = chart.addLineSeries({ ...projStyle, color: "rgba(135,147,160,.75)", lineWidth: 1, lineStyle: LW.LineStyle.Dashed });
-const hi2 = chart.addLineSeries({ ...projStyle, color: "rgba(90,162,255,.6)", lineWidth: 1, lineStyle: LW.LineStyle.Dotted });
-const lo2 = chart.addLineSeries({ ...projStyle, color: "rgba(90,162,255,.6)", lineWidth: 1, lineStyle: LW.LineStyle.Dotted });
-const xhi2 = chart.addLineSeries({ ...projStyle, color: "rgba(240,97,109,.85)", lineWidth: 1, lineStyle: LW.LineStyle.LargeDashed });
-const xlo2 = chart.addLineSeries({ ...projStyle, color: "rgba(240,97,109,.85)", lineWidth: 1, lineStyle: LW.LineStyle.LargeDashed });
-const med2 = chart.addLineSeries({ ...projStyle, color: "#5aa2ff", lineWidth: 2, lineStyle: LW.LineStyle.Dashed, lastValueVisible: true });
-let projHorizon = 0;
-
-function renderProjection(s) {
-  const pr = s.projection;
-  const note = $("#proj-note");
-  const sc = s.scorecard;
-  setHtml(
-    $("#proj-score"),
-    sc && sc.n
-      ? `Track record of finished projections (n=${sc.n}): direction right ${sc.directionHit == null ? "—" : (sc.directionHit * 100).toFixed(0) + "%"} · closer than “price stays flat” ${(sc.beatFlat * 100).toFixed(0)}% of the time (avg miss ${usd(sc.mae)} vs ${usd(sc.maeFlat)} for flat). Kept in memory; resets on server restart.`
-      : "Track record builds as projections finish (kept in memory).",
-    "projscore"
-  );
-  if (!pr || pr.insufficient) {
-    med2.setData([]); hi2.setData([]); lo2.setData([]); xhi2.setData([]); xlo2.setData([]); prev2.setData([]);
-    projHorizon = 0;
-    setHtml(note, `<span class="dim">No projection: ${esc(pr?.note ?? "models still starting up")}. That is a valid outcome: the bot only draws a path when enough similar history exists.</span>`, "projnote");
-    return;
-  }
-  const base = Math.round(pr.issuedAt / 1000);
-  med2.setData(pr.pts.map((p) => ({ time: base + p.s, value: p.med })));
-  hi2.setData(pr.pts.map((p) => ({ time: base + p.s, value: p.hi })));
-  lo2.setData(pr.pts.map((p) => ({ time: base + p.s, value: p.lo })));
-  xhi2.setData(pr.pts.map((p) => ({ time: base + p.s, value: p.xhi })));
-  xlo2.setData(pr.pts.map((p) => ({ time: base + p.s, value: p.xlo })));
-  const pv = s.prevProjection;
-  prev2.setData(pv && !pv.insufficient ? pv.pts.map((p) => ({ time: Math.round(pv.issuedAt / 1000) + p.s, value: p.med })) : []);
-  const changed = projHorizon !== pr.horizon;
-  projHorizon = pr.horizon;
-  if (following && (range === "proj" || changed)) setView();
-  const end = pr.pts[pr.pts.length - 1];
-  const chg = ((end.med - pr.price0) / pr.price0) * 100;
-  setHtml(
-    note,
-    `Blue dashed = live projection from the newest real point for the next ${dur(pr.horizon)}: typical path ends near <b>${usd(end.med)}</b> (${chg >= 0 ? "+" : ""}${chg.toFixed(3)}%), middle-half range ${usd(end.lo)}–${usd(end.hi)}. It is recomputed every ~2 s from the latest data. Dotted = 25–75% band. Red long-dashed = extreme volatility on both sides (the 5th and 95th percentile of the look-alike paths, never narrower than a normal tail and wider when the last minute is wilder than usual: now ${pr.stress ? pr.stress.toFixed(2) + "×" : "1×"}; the price ending outside them is rare). Grey dashed = the projection frozen 1–2 min ago, to compare with what really happened. Built from ${esc(pr.note)}.`,
-    "projnote"
-  );
-}
-
-function renderTargetLines(s) {
-  const strike = s.contract?.market?.strike;
-  const price = s.status.lastPrice;
-  if (strike != null && strike !== targetPrice) {
-    if (targetLine) line.removePriceLine(targetLine);
-    targetLine = line.createPriceLine({ price: strike, color: "#8793a0", lineWidth: 1, lineStyle: LW.LineStyle.Dashed, axisLabelVisible: true, title: "TARGET" });
-    targetPrice = strike;
-  }
-  if (strike != null && price != null) {
-    const d = (price - strike) / strike;
-    const color = d >= 0 ? "#0ac285" : "#f0616d";
-    const title = `${d >= 0 ? "+" : ""}${(d * 100).toFixed(3)}%`;
-    if (!curLine) {
-      curLine = line.createPriceLine({ price, color, lineWidth: 1, lineStyle: LW.LineStyle.LargeDashed, axisLabelVisible: false, title });
-      curLineColor = color;
-    } else curLine.applyOptions({ price, color, title });
-  }
-}
-
-function sideCell(label, v) {
-  return `<div class="kv"><div>${label}</div><div class="mono">${v}</div></div>`;
-}
-
-function liqBlock(c) {
-  if (!c.liquidity) return '<div class="dim small">no order book</div>';
-  const row = (side) => {
-    const l = c.liquidity[side];
-    const lad = (c.ladders && c.ladders[side]) || [];
-    const st = l.status === "ok" ? '<span class="up">OK</span>' : l.status === "thin" ? '<span style="color:var(--amber)">THIN</span>' : l.status === "none" ? '<span class="down">NONE</span>' : '<span class="dim">?</span>';
-    return `${sideCell("Buy " + side, st)}<div class="small dim" style="margin:-2px 0 4px">${lad.length ? lad.slice(0, 3).map((x) => `${+x.size.toFixed(1)} @ ${x.price.toFixed(2)}`).join(" · ") : "no offers"}</div>`;
-  };
-  return row("YES") + row("NO") + `<div class="small dim">size tested: ${c.liquidity.YES.fill.requested} contracts · book ${c.bookAgeMs != null ? Math.round(c.bookAgeMs / 1000) + "s old" : "n/a"}</div>`;
-}
-
-function renderContract(s) {
-  const c = s.contract;
-  if (!c) return setHtml($("#contract"), `<div class="dim">Waiting for market data…</div>`, "contract");
-  const m = c.market;
-  if (!m) return setHtml($("#contract"), `<h3 style="margin:0">Kalshi contract</h3><div class="dim">${esc(c.note)}</div>`, "contract");
-  const imp = c.implied;
-  const mod = c.model;
-  const edge = (x) => (x == null ? "N/A" : `<span class="${x > 0 ? "up" : "down"}">${x > 0 ? "+" : ""}${(x * 100).toFixed(1)}¢</span>`);
-  const html = `
-  <div class="ph"><h3 style="margin:0">Kalshi contract <span class="dim small mono">${esc(m.ticker)}</span></h3><span class="badge">${esc(m.status)}</span></div>
-  <div class="small dim" style="margin:4px 0 8px">${esc(m.rulesPrimary)}</div>
-  <div class="contract-grid">
-    <div>
-      <div class="t small dim">QUOTES (YES/NO)</div>
-      ${sideCell("YES bid / ask", `${m.yesBid != null ? m.yesBid.toFixed(2) : "—"} / ${m.yesAsk != null ? m.yesAsk.toFixed(2) : "—"}`)}
-      ${sideCell("NO bid / ask", `${m.noBid != null ? m.noBid.toFixed(2) : "—"} / ${m.noAsk != null ? m.noAsk.toFixed(2) : "—"}`)}
-      ${sideCell("Last trade", m.last != null ? m.last.toFixed(2) : "—")}
-      ${sideCell("Spread (YES)", imp.spread != null ? imp.spread.toFixed(2) : "—")}
-      ${sideCell("Volume / OI", `${m.volume ?? "—"} / ${m.openInterest ?? "—"}`)}
-    </div>
-    <div>
-      <div class="t small dim">MARKET-IMPLIED</div>
-      ${sideCell("P(YES)", `<b>${pct(imp.p)}</b>`)}
-      ${sideCell("P(NO)", pct(imp.p == null ? null : 1 - imp.p))}
-      <div class="small dim">Method: ${esc(imp.note)}. A quote is a price, not an unbiased probability: thin books and wide spreads distort it.</div>
-    </div>
-    <div>
-      <div class="t small dim">MODEL FOR THIS CONTRACT</div>
-      ${mod ? `${sideCell("P(YES)", `<b>${pct(mod.pYes)}</b>`)}${sideCell("P(NO)", pct(1 - mod.pYes))}${sideCell("Model − market", `<span class="${c.diffPp > 0 ? "up" : "down"}">${pp(c.diffPp)}</span>`)}${sideCell("Edge if buy YES at ask", edge(c.edgeYesAsk))}${sideCell("Edge if buy NO at ask", edge(c.edgeNoAsk))}` : `<div class="dim">unavailable</div>`}
-    </div>
-    <div>
-      <div class="t small dim">LIQUIDITY (can you actually buy?)</div>
-      ${liqBlock(c)}
-    </div>
-    <div>
-      <div class="t small dim">SITUATION</div>
-      ${sideCell("Target (feed / Kalshi official)", `${c.strikeGraph != null ? usd(c.strikeGraph) : "—"} / ${usd(c.strikeOfficial)}`)}
-      ${sideCell(ASSET + " vs target (feed)", `${usd(c.distanceToStrike)} (${c.distanceToStrikePct >= 0 ? "+" : ""}${num(c.distanceToStrikePct, 3)}%)`)}
-      ${sideCell("Time to close", mod ? dur(mod.secondsToClose) : "—")}
-      ${sideCell("Settlement avg known", mod ? `${mod.knownSeconds}/60 s` : "—")}
-      ${sideCell("Model sd of final avg", mod ? usd(mod.sdFinal) : "—")}
-    </div>
-  </div>
-  <div class="small dim" style="margin-top:8px">${esc(c.note)} Model: ${esc(mod?.method ?? "")}. Edges are shown against the executable ask, not the mid.</div>`;
-  setHtml($("#contract"), html, "contract");
-}
 
 function marketBlock(h) {
   const mk = h.market;
@@ -502,7 +200,7 @@ function renderEvidence(s) {
   const arows = an.insufficient ? "" : an.matches.slice(0, 12).map((m) => `<tr><td class="mono">${etDay.format(new Date(m.t))}</td><td class="num">${m.distance.toFixed(3)}</td><td class="num">${(m.weight * 100).toFixed(0)}%</td><td class="${m.up ? "up" : "down"}">${m.up ? "UP" : "DOWN"}</td><td class="num">${(m.fwdReturnPct >= 0 ? "+" : "") + m.fwdReturnPct.toFixed(3)}%</td></tr>`).join("");
   const html = `<div class="tabs" id="ev-tabs">${tabs}</div>
   <div class="two">
-    <div><div class="small dim" style="margin-bottom:6px">Detected in the last ${h.horizon / 60} minutes · click a row to mark its support points on the chart (derived overlay)</div>
+    <div><div class="small dim" style="margin-bottom:6px">Detected in the last ${h.horizon / 60} minutes · each row is a shape found in the price, how well it fits, and what usually followed it</div>
       <table><thead><tr><th>Pattern</th><th>Direction</th><th class="num">Match</th><th>Status</th><th>Interval (ET)</th><th class="num">Pts</th><th>Historical outcome</th></tr></thead><tbody>${rows || `<tr><td colspan="7" class="dim">no patterns detected</td></tr>`}</tbody></table>
       <div class="small dim" style="margin-top:6px">Match score measures geometric/statistical fit, not probability. Historical outcomes come from the same detector applied to stored history (samples overlap; “independent” divides by horizon/stride).</div>
     </div>
@@ -519,8 +217,6 @@ function renderEvidence(s) {
 $("#evidence").addEventListener("click", (e) => {
   const b = e.target.closest("#ev-tabs button");
   if (b) { evHorizon = Number(b.dataset.h); last.evidence = null; return snap && renderEvidence(snap); }
-  const tr = e.target.closest("tr[data-p]");
-  if (tr) showPatternOverlay(evPatterns[Number(tr.dataset.p)]);
 });
 
 // ---------------------------------------------------------------- diagnostics
@@ -572,28 +268,23 @@ async function loadDiag() {
 $("#diag").addEventListener("toggle", loadDiag);
 setInterval(loadDiag, 5000);
 
+
 // ---------------------------------------------------------------- data plumbing
 function render() {
   if (!snap) return;
   renderTop(snap);
   renderSignal(snap);
   renderHSignals(snap);
-  renderProjection(snap);
-  renderTargetLines(snap);
-  renderContract(snap);
   renderHorizons(snap);
   renderEvidence(snap);
 }
 
-let wasDown = false;
 let es = null;
 function connect() {
   es = new EventSource(`/api/stream?asset=${ASSET}`);
   const mine = es;
   es.onopen = () => {
     sseOk = true;
-    if (wasDown) loadRange(range, following); // fill anything missed while disconnected
-    wasDown = false;
   };
   es.addEventListener("snapshot", (e) => {
     if (mine !== es) return;
@@ -602,91 +293,35 @@ function connect() {
     sseOk = true;
     render();
   });
-  es.addEventListener("obs", (e) => mine === es && onObs(JSON.parse(e.data)));
   es.onerror = () => {
     sseOk = false;
-    wasDown = true;
     render();
   };
 }
 
-function resetAssetState() {
-  snap = null;
-  snapAt = 0;
-  pts = [];
-  lastSec = 0;
-  following = true;
-  projHorizon = 0;
-  line.setData([]);
-  line.setMarkers([]);
-  maLine.setData([]);
-  for (const sr of [prev2, hi2, lo2, med2]) sr.setData([]);
-  if (targetLine) line.removePriceLine(targetLine);
-  targetLine = null;
-  targetPrice = null;
-  if (curLine) line.removePriceLine(curLine);
-  curLine = null;
-  for (const k of Object.keys(last)) delete last[k];
-  DEC = 2;
-  applyPrecision();
-}
-
-function labelAsset() {
-  $("#chart-title").textContent = `${ASSET} / 15 MIN · Kalshi chart feed (all analysis uses only this series)`;
-  document.title = TITLE();
-}
-
-let assetNames = {};
+/** Which coin the How? tab explains. */
 async function switchAsset(sym) {
   if (es) es.close();
   ASSET = sym;
-  history.replaceState(null, "", "#" + sym);
-  resetAssetState();
-  labelAsset();
-  renderStrip();
+  history.replaceState(null, "", location.search + "#" + sym);
+  snap = null;
+  snapAt = 0;
+  for (const k of Object.keys(last)) delete last[k];
+  DEC = 2;
+  const sel = $("#how-asset");
+  if (sel) sel.value = sym;
   connect();
-  for (let k = 0; k < 50 && !snap; k++) await new Promise((r) => setTimeout(r, 200));
-  await loadRange(range, true);
+  loadDiag();
 }
-
-// ---------------------------------------------------------------- asset strip (all 15-minute markets at a glance)
-let overviewData = [];
-function renderStrip() {
-  const html = overviewData
-    .map((o) => {
-      const arrow = o.lean === "UP" ? "▲" : o.lean === "DOWN" ? "▼" : "·";
-      const cls = o.lean === "UP" ? "u" : o.lean === "DOWN" ? "d" : "";
-      const pctTxt = o.lean && o.p != null ? Math.round(Math.max(o.p, 1 - o.p) * 100) + "%" : "";
-      const warn = o.edge && o.edge.illiquid ? `<i class="star warn">!</i>` : "";
-      const edge = o.edge && o.edge.clear ? `<i class="star">${o.edge.strong ? "★★" : "★"}</i>` : "";
-      const dim = !o.ready || !o.hasMarket ? " off" : "";
-      const mini = (o.hs || []).map((h) => `<em class="${h.lean === "UP" ? "u" : h.lean === "DOWN" ? "d" : ""}">${h.lean === "UP" ? "▲" : h.lean === "DOWN" ? "▼" : "·"}</em>`).join("");
-      const sub = !o.ready ? "loading" : !o.hasMarket ? "no market" : !o.trained ? "learning" : `${arrow} ${pctTxt}`;
-      return `<button data-s="${esc(o.symbol)}" class="chip ${cls}${o.symbol === ASSET ? " on" : ""}${o.edge && o.edge.clear ? " hasedge" : ""}${dim}"><b>${esc(o.symbol)}</b><span>${sub}</span><span class="mini">${mini}</span>${edge}${warn}</button>`;
-    })
-    .join("");
-  setHtml($("#assets"), html, "strip");
-}
-async function pollOverview() {
-  try {
-    overviewData = await fetch("/api/overview", { cache: "no-store" }).then((r) => r.json());
-    renderStrip();
-  } catch {}
-}
-$("#assets").addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-s]");
-  if (b && b.dataset.s !== ASSET) switchAsset(b.dataset.s);
-});
+$("#how-asset")?.addEventListener("change", (e) => switchAsset(e.target.value));
 
 setInterval(() => snap && renderTop(snap), 1000);
-setInterval(pollOverview, 2000);
 (async () => {
   const info = await fetch("/api/assets").then((r) => r.json());
-  for (const x of info.assets) assetNames[x.symbol] = x.name;
-  if (!assetNames[ASSET]) ASSET = info.default;
-  labelAsset();
-  await pollOverview();
-  connect();
-  for (let i = 0; i < 50 && !snap; i++) await new Promise((r) => setTimeout(r, 200));
-  await loadRange("proj", true);
+  const names = {};
+  for (const x of info.assets) names[x.symbol] = x.name;
+  if (!names[ASSET]) ASSET = info.default;
+  const sel = $("#how-asset");
+  if (sel) sel.innerHTML = info.assets.map((x) => `<option value="${esc(x.symbol)}">${esc(x.symbol)} · ${esc(x.name)}</option>`).join("");
+  switchAsset(ASSET);
 })();

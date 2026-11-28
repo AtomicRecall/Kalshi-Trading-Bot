@@ -25,8 +25,8 @@ export interface SniperParams {
 export const DEFAULT_SNIPER: SniperParams = { minP: 0.95, minFav: 1.0, stopMult: 1 };
 /** Sniper 2 starts at 60% (the journal moves it between 50% and 70%) and keeps a 25¢ stop-loss (20-30¢). */
 export const DEFAULT_SNIPER2: SniperParams = { minP: 0.6, minFav: 0, stopMult: 1 };
-/** Market Player uses none of these (it does not ask the model, and its stop and target are learned by its take-profit); they are here so the journal's shape stays the same. */
-export const DEFAULT_MARKET: SniperParams = { minP: 0, minFav: 0, stopMult: 1 };
+/** Amalgamation uses none of these (whom it trusts and how much agreement it needs are learned by its council); they are kept so its journal has the same shape. */
+export const DEFAULT_AMALGAM: SniperParams = { minP: 0, minFav: 0, stopMult: 1 };
 
 export interface SniperEntry {
   id: string;
@@ -44,11 +44,8 @@ export interface SniperEntry {
   stopBid: number | null;
   /** The trend stop was in force instead (the coin's one-minute moves against the position that sell it): there was no price stop. */
   stopTrend?: number;
-  /** Where its take-profit sells (Spicy Sniper, Market Player), when it had one. */
+  /** Where its take-profit sells (Spicy Sniper), when it had one. */
   tpBid?: number | null;
-  /** Market Player: how it will sell (in words, for the card), and the trend it bought. */
-  exitPlan?: string;
-  trend?: { move60: number; move15: number; rise: number; riseSecs: number; spread: number };
   why: string;
   checks: SniperCheck[];
   favSigma: number | null;
@@ -67,8 +64,7 @@ export interface SniperEntry {
     netUsd: number;
     /** What it ended for minus what it cost, in cents per contract ("+11¢"). */
     netCents: number;
-    /** "time-exit": Market Player sold what was left before the close. */
-    how: "settled" | "stop" | "take-profit" | "time-exit";
+    how: "settled" | "stop" | "take-profit";
     holdNetUsd?: number;
     happened: string;
     next: string;
@@ -97,7 +93,7 @@ const r2 = (x: number) => Math.round(x * 100) / 100;
 export class SniperJournal {
   params: SniperParams;
   readonly defaults: SniperParams;
-  readonly kind: "sniper" | "sniper2" | "market" | "amalgam";
+  readonly kind: "sniper" | "sniper2" | "amalgam";
   entries: SniperEntry[] = [];
   restored: "none" | "main" | "backup" = "none";
   savedAt = 0;
@@ -108,11 +104,11 @@ export class SniperJournal {
   private file: string | null;
   private now: () => number;
 
-  constructor(path: string | null, now: () => number = Date.now, kind: "sniper" | "sniper2" | "market" | "amalgam" = "sniper") {
+  constructor(path: string | null, now: () => number = Date.now, kind: "sniper" | "sniper2" | "amalgam" = "sniper") {
     this.file = path;
     this.now = now;
     this.kind = kind;
-    this.defaults = kind === "sniper2" ? DEFAULT_SNIPER2 : kind === "market" || kind === "amalgam" ? DEFAULT_MARKET : DEFAULT_SNIPER;
+    this.defaults = kind === "sniper2" ? DEFAULT_SNIPER2 : kind === "amalgam" ? DEFAULT_AMALGAM : DEFAULT_SNIPER;
     this.params = { ...this.defaults };
     if (!path) return;
     const r = readJsonSafe<Saved>(path);
@@ -179,9 +175,9 @@ export class SniperJournal {
       const o = outcomeOf(e.ticker);
       if (!o && now < e.closeMs + 600_000) continue; // a stopped trade waits for the ending too: that is what the stop is judged against
       if (o) e.outcome = o;
-      e.result = this.kind === "market" ? this.reviewMarket(e) : this.review(e);
+      e.result = this.review(e);
       e.result.stop = this.reviewStop(e, e.result.netUsd, e.result.holdNetUsd);
-      e.result.call = this.kind === "market" ? this.callLinesMarket(e) : this.kind === "amalgam" ? this.callLinesAmalgam(e) : this.callLines(e);
+      e.result.call = this.kind === "amalgam" ? this.callLinesAmalgam(e) : this.callLines(e);
       delete e.samples;
       e.status = "reviewed";
       n++;
@@ -297,55 +293,6 @@ export class SniperJournal {
     return { endedForUsd: ended, netUsd: net, netCents: Math.round((net / e.contracts) * 100), how, holdNetUsd: holdNet, happened, next, verdict: good ? "good" : "bad", changes };
   }
 
-  /**
-   * Market Player's write-up: the trend it bought, how it sold (take-profit, stop-loss, or what was left before the close) and what holding to the
-   * end would have done. It changes no settings here: its target and its stop width are learned by its take-profit from replays.
-   */
-  private reviewMarket(e: SniperEntry): NonNullable<SniperEntry["result"]> {
-    const holdNet = e.outcome ? tradeProfit({ contracts: e.contracts, buyPrice: e.entry, endPrice: settlementPrice(e.side, e.outcome), buyFee: e.feeUsd }).netUsd : undefined;
-    const per = (net: number) => `${gain(net / e.contracts)} per contract`;
-    const t = e.trend;
-    const bought = `Bought ${e.contracts} ${e.side} at ${cents(e.entry)} (cost $${e.costUsd.toFixed(2)}) on a trend${t ? `: the coin had ${e.side === "YES" ? "risen" : "fallen"} ${Math.abs(t.move60).toFixed(2)} one-minute moves in 60 s and the contract had risen ${Math.round(t.rise * 100)}¢ in ${t.riseSecs}s` : ""}.`;
-    if (!e.sale) {
-      // it could not be sold (no bid to sell into, or a real sale that did not fill), so it rode to the settlement after all
-      const res = tradeProfit({ contracts: e.contracts, buyPrice: e.entry, endPrice: e.outcome ? settlementPrice(e.side, e.outcome) : 0, buyFee: e.feeUsd });
-      const happened = e.outcome
-        ? `${bought} It could not be sold before the close, so it rode to the end: the window ended ${e.outcome.toUpperCase()} and the contract ended for $${res.endedForUsd.toFixed(2)}: ${gain(res.netUsd)} after fees (${per(res.netUsd)}).`
-        : `${bought} It was not sold and the result was never reported, so it is not scored.`;
-      return { endedForUsd: res.endedForUsd, netUsd: res.netUsd, netCents: Math.round((res.netUsd / e.contracts) * 100), how: "settled", holdNetUsd: holdNet, happened, next: "It is not meant to hold to the end: this only happens when there is no bid to sell into, or a real sale does not fill.", verdict: res.endPrice === 1 ? "good" : "bad", changes: [] };
-    }
-    const tp = e.sale.reason.startsWith("take-profit");
-    const stop = e.sale.reason.startsWith("stop-loss");
-    const pr = tradeProfit({ contracts: e.contracts, buyPrice: e.entry, endPrice: e.sale.price, buyFee: e.feeUsd, sellFee: e.sale.sellFee });
-    const net = pr.netUsd;
-    const vsHold = holdNet === undefined ? "" : ` The window ended ${e.outcome!.toUpperCase()}: held to the end it would have made ${gain(holdNet)}${holdNet > net ? `, ${gain(holdNet - net)} more than selling` : `, so selling saved ${gain(net - holdNet)}`}.`;
-    const sold = tp ? `Its take-profit sold it at ${cents(e.sale.price)}` : stop ? `Its stop-loss sold it at ${cents(e.sale.price)}` : `It had not reached its target, so it sold what was left at ${cents(e.sale.price)} before the close`;
-    const happened = `${bought} ${sold}: ended for $${pr.endedForUsd.toFixed(2)}, ${gain(net)} after fees (${per(net)}).${vsHold}`;
-    const next = tp
-      ? "The trend carried it to its target. Its take-profit learns from every trade whether a nearer or a further target would have paid more."
-      : stop
-        ? "The trend it bought turned around. Its stop-loss learns from every trade whether a tighter or a wider stop would have lost less."
-        : net > 0
-          ? "The trend continued, but not as far as its target in the time left: a nearer target would have locked this in sooner."
-          : "The trend stalled: it reached neither its target nor its stop in the time left.";
-    return { endedForUsd: pr.endedForUsd, netUsd: net, netCents: Math.round((net / e.contracts) * 100), how: tp ? "take-profit" : stop ? "stop" : "time-exit", holdNetUsd: holdNet, happened, next, verdict: net > 0 ? "good" : "bad", changes: [] };
-  }
-
-  /** Market Player's "what to think about next time": the trend it saw, what the market then did, and what it does about it. */
-  private callLinesMarket(e: SniperEntry): string[] {
-    const r = e.result!;
-    const t = e.trend;
-    const out: string[] = [];
-    out.push(`Trend it saw: ${t ? `the coin ${e.side === "YES" ? "rose" : "fell"} ${Math.abs(t.move60).toFixed(2)} one-minute moves in 60 s (${Math.abs(t.move15).toFixed(2)} in the last 15 s) and ${e.side} had risen ${Math.round(t.rise * 100)}¢ in ${t.riseSecs}s` : "not recorded"}; bought ${Math.round(e.secsLeft)}s before the close at ${cents(e.entry)}.`);
-    if (e.sale) {
-      const moved = Math.round((e.sale.price - e.entry) * 100);
-      out.push(`What the market did: ${e.side} went from ${cents(e.entry)} to ${cents(e.sale.price)} (${moved >= 0 ? "+" : ""}${moved}¢) by the time it sold: the trend ${moved > 0 ? "continued" : moved < 0 ? "reversed" : "stalled"}.`);
-    }
-    if (e.outcome) out.push(`It does not bet on the result, but for the record the window ended ${e.outcome.toUpperCase()}${r.holdNetUsd !== undefined && e.sale ? `: held to the end this trade would have made ${gain(r.holdNetUsd)} instead of ${gain(r.netUsd)}` : ""}.`);
-    out.push(`What to do next time: ${r.next}`);
-    return out;
-  }
-
   /** Amalgamation's "what to think about next time": its own call, what each trader answered, whether the call was right, and what it does about it. */
   private callLinesAmalgam(e: SniperEntry): string[] {
     const r = e.result!;
@@ -378,14 +325,6 @@ export class SniperJournal {
         lines.push("Edit: none. The trend stop does not use a distance below the price paid, so there is no stop width to change; how strong a move sells it is your setting.");
       }
       return { how: sold ? "stopped" : "not-hit", distCents: null, bestCents: null, bestNetUsd: null, happened, next: "The trend stop has no distance to learn: how strong a move against the position sells it is your setting.", lines };
-    }
-    if (this.kind === "market") {
-      // Market Player's stop is replayed and learned by its take-profit (with its own exits), which also writes the stop lines of the lesson
-      const stopSold = !!e.sale && e.sale.reason.startsWith("stop-loss");
-      const dist = e.stopBid === null ? null : Math.round((e.entry - e.stopBid) * 100);
-      const head = e.stopBid === null ? "No stop-loss was set on this buy." : `The stop-loss was ${dist}¢ below the price paid (sell at ${cents(e.stopBid)}).`;
-      const happened = stopSold ? `${head} It sold at ${cents(e.sale!.price)}: ${gain(net)} after fees.` : `${head} ${e.sale ? "It was sold another way before the bid fell that far" : "The bid never fell that far"}: ${gain(net)} after fees.`;
-      return { how: e.stopBid === null ? "off" : stopSold ? "stopped" : "not-hit", distCents: dist, bestCents: null, bestNetUsd: null, happened, next: "Its stop width is learned from replays of every trade (see its stop-loss panel).", lines: [] };
     }
     // a sale by the take-profit (Spicy Sniper) came before the stop could matter: the stop was not hit, and other stop distances are not tried
     const tpSold = !!e.sale && e.sale.reason.startsWith("take-profit");

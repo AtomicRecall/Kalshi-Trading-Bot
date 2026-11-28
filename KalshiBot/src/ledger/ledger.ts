@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { KalshiClient } from "../kalshi/client.ts";
 import { orderFee } from "../kalshi/fees.ts";
@@ -130,8 +130,15 @@ export function settle(side: "YES" | "NO", contracts: number, avg: number, fee: 
  * The sale that closed a buy. A sale is recorded against the FIRST buy of its guard (buyAt), but top-ups of the same market join that guard and are sold with
  * it, so a buy belongs to the sale of its market that came after it and whose guard started at or before it.
  */
-function saleOf(sells: LogLine[], l: LogLine): LogLine | undefined {
-  return sells.find((s) => s.ticker === l.ticker && s.mode === l.mode && s.buyAt !== undefined && l.at >= s.buyAt && l.at <= s.at);
+function saleOf(sells: LogLine[] | Map<string, LogLine[]>, l: LogLine): LogLine | undefined {
+  const list = Array.isArray(sells) ? sells : sells.get(l.mode + ":" + l.ticker) ?? [];
+  return list.find((s) => s.ticker === l.ticker && s.mode === l.mode && s.buyAt !== undefined && l.at >= s.buyAt && l.at <= s.at);
+}
+/** The sales by mode and contract, so finding a buy's sale does not scan every sale. */
+function sellIndex(lines: LogLine[]): Map<string, LogLine[]> {
+  const m = new Map<string, LogLine[]>();
+  for (const l of lines) if (l.kind === "sell") (m.get(l.mode + ":" + l.ticker) ?? m.set(l.mode + ":" + l.ticker, []).get(l.mode + ":" + l.ticker)!).push(l);
+  return m;
 }
 
 export class Ledger {
@@ -142,10 +149,18 @@ export class Ledger {
   private file: string;
   private lastRefresh = 0;
   private inflight = false;
+  /** The trade log as last read, and the file size and time it had then: it is only read and parsed again when the file changed. */
+  private logCache: { key: string; lines: LogLine[]; sells: Map<string, LogLine[]> } | null = null;
+  /** The last entries() result and what it depended on (a trader asks for it several times a second). */
+  private entriesCache: { key: string; out: LedgerEntry[] } | null = null;
+  /** Goes up whenever a market's result or close time is learned. */
+  private cacheVer = 0;
 
   private logName: string;
   /** Paper trades made before this time were set aside by a reset and no longer count. */
   paperSince: () => number = () => 0;
+  /** Real-money trades made before this time were set aside by a real-money P&L reset and no longer count (nothing changes on Kalshi). */
+  liveSince: () => number = () => 0;
 
   constructor(env: string, dir: string, apiBase: string, fetchImpl?: typeof fetch, logName = "trades.jsonl", cacheName = "ledger-results.json") {
     this.env = env;
@@ -161,9 +176,24 @@ export class Ledger {
     }
   }
 
+  /** The trade log, parsed. Reading and parsing a long log took up to a second and blocked the server (every click waited), so it is only
+   *  done again when the file's size or time changed. */
   private readLog(): LogLine[] {
+    return this.log().lines;
+  }
+  private log(): { key: string; lines: LogLine[]; sells: Map<string, LogLine[]> } {
     const p = join(this.dir, this.logName);
-    if (!existsSync(p)) return [];
+    let key = "none";
+    try {
+      const st = statSync(p);
+      key = st.size + ":" + st.mtimeMs;
+    } catch {}
+    if (this.logCache && this.logCache.key === key) return this.logCache;
+    this.logCache = { key, lines: key === "none" ? [] : this.parseLog(p), sells: new Map() };
+    this.logCache.sells = sellIndex(this.logCache.lines);
+    return this.logCache;
+  }
+  private parseLog(p: string): LogLine[] {
     const out: LogLine[] = [];
     for (const line of readFileSync(p, "utf8").split("\n")) {
       if (!line.trim()) continue;
@@ -181,8 +211,9 @@ export class Ledger {
     this.lastRefresh = now;
     try {
       const need: string[] = [];
-      const sellLines = this.readLog().filter((l) => l.kind === "sell");
-      for (const l of this.readLog()) {
+      const lg = this.log();
+      const sellLines = lg.sells;
+      for (const l of lg.lines) {
         if (l.kind === "sell" || saleOf(sellLines, l)) continue; // a swing sold early has no settlement to wait for
         if (l.filled <= 0 || l.avgPrice === null) continue;
         const c = this.cache.get(l.ticker);
@@ -197,9 +228,11 @@ export class Ledger {
           const m = await this.client.market(t);
           const r: Resolved = { closeMs: Date.parse(m.closeTime) || null, result: m.result === "yes" || m.result === "no" ? m.result : null, checkedAt: now };
           this.cache.set(t, r);
+          this.cacheVer++;
           changed = true;
         } catch {
           this.cache.set(t, { closeMs: this.cache.get(t)?.closeMs ?? null, result: null, checkedAt: now });
+          this.cacheVer++;
         }
       }
       if (changed) {
@@ -214,14 +247,22 @@ export class Ledger {
   }
 
   entries(now = Date.now()): LedgerEntry[] {
-    const out: LedgerEntry[] = [];
     const since = this.paperSince();
-    const lines = this.readLog();
-    const sells = lines.filter((l) => l.kind === "sell");
+    const liveSince = this.liveSince();
+    const lg = this.log();
+    // the result only changes with the log, what is known about each market, the resets, and which known markets have closed by `now`
+    let closed = 0;
+    for (const c of this.cache.values()) if (c.closeMs && c.closeMs <= now) closed++;
+    const key = [lg.key, this.cacheVer, since, liveSince, closed].join("|");
+    if (this.entriesCache && this.entriesCache.key === key) return this.entriesCache.out.slice();
+    const out: LedgerEntry[] = [];
+    const lines = lg.lines;
+    const sells = lg.sells;
     for (const l of lines) {
       if (l.kind === "sell") continue;
       if (l.filled <= 0 || l.avgPrice === null) continue;
       if (l.mode === "paper" && l.at < since) continue;
+      if (l.mode === "live" && l.at < liveSince) continue;
       const c = this.cache.get(l.ticker);
       const fee = l.feeUsd !== null && l.mode === "live" ? l.feeUsd * l.filled : orderFee(l.filled, l.avgPrice);
       const cost = l.filled * l.avgPrice;
@@ -252,7 +293,9 @@ export class Ledger {
       out.push({ id: `${l.mode}:${l.ticker}:${l.at}`, at: l.at, mode: l.mode, asset: l.asset, ticker: l.ticker, side: l.side, tier: l.tier, contracts: l.filled, requested: l.requested, avgPrice: l.avgPrice, limitPrice: l.limitPrice, feeUsd: fee, costUsd: cost, status, closeMs: c?.closeMs ?? null, result: c?.result ?? null, endPrice, endedForUsd: endedFor, grossUsd: gross, pnlUsd: pnl, roi: pnl === null ? null : pnl / (cost + fee), note: l.note });
     }
     for (const e of out) e.windowCloseMs = this.cache.get(e.ticker)?.closeMs ?? (Math.floor(e.at / 900_000) + 1) * 900_000;
-    return out.sort((a, b) => b.at - a.at);
+    out.sort((a, b) => b.at - a.at);
+    this.entriesCache = { key, out };
+    return out.slice();
   }
 
   /** Everything the ledger page needs for one view. */
@@ -286,6 +329,12 @@ export class Ledger {
   paperArchived(): number {
     const since = this.paperSince();
     return since ? this.readLog().filter((l) => l.mode === "paper" && l.filled > 0 && l.avgPrice !== null && l.at < since).length : 0;
+  }
+
+  /** Real-money trades set aside by the last real-money reset (still in the log, no longer counted). */
+  liveArchived(): number {
+    const since = this.liveSince();
+    return since ? this.readLog().filter((l) => l.mode === "live" && l.kind !== "sell" && l.filled > 0 && l.avgPrice !== null && l.at < since).length : 0;
   }
 
   /** Money the paper or live bot has made so far and money still riding on undecided windows (cost + fee), for the account figures. */

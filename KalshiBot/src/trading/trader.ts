@@ -5,13 +5,12 @@ import { randomUUID } from "node:crypto";
 import type { Engine } from "../server/engine.ts";
 import type { Collector } from "../data/collector.ts";
 import { askLadder, assessEdge, fillCost, type Side } from "../kalshi/liquidity.ts";
-import { allocate, buildBuy, evaluateCandidate, DEFAULT_TRADE_CONFIG, RISK_PRESETS, SUPER_CONF, type BuyPlan, type Candidate, type Risk, type RiskPreset, type TradeConfig } from "./strategy.ts";
-import { TradeClient, TradeError, type AccountSnapshot } from "./tradeClient.ts";
+import { allocate, buildBuy, evaluateCandidate, confidenceStake, SMALL_ACCOUNT_USD, DEFAULT_TRADE_CONFIG, RISK_PRESETS, SUPER_CONF, type BuyPlan, type Candidate, type Risk, type RiskPreset, type TradeConfig, roundQty, qtyStep } from "./strategy.ts";
+import { TradeClient, TradeError, type AccountSnapshot, CRYPTO_SHARD } from "./tradeClient.ts";
 import { orderFee } from "../kalshi/fees.ts";
 import { settlementPrice, tradeProfit } from "../ledger/profit.ts";
 import { SniperJournal, type SniperCheck } from "./sniperjournal.ts";
-import { TakeProfit, PAPER_TP, SPICY_TP, MARKET_TP } from "./takeprofit.ts";
-import { MP, QuoteHistory, chartMove, trendSignal, mayRebuy } from "./marketplayer.ts";
+import { TakeProfit, PAPER_TP, SPICY_TP } from "./takeprofit.ts";
 import { AM, Council } from "./amalgamation.ts";
 import { WarnGate, LATE_SECS, HIGH_PRICE, judge } from "./warngate.ts";
 import { signAt, minuteMove, SHARP_SD, BROAD_MIN } from "../analysis/snapshots.ts";
@@ -37,7 +36,7 @@ export interface LogEntry {
   status: "filled" | "partial" | "nofill" | "error" | "blocked";
   note: string;
   /** Set on a protected buy (the "Both" algorithm): sold if the bid falls to this before the window is about to settle. */
-  stop?: { stopBid: number; closeMs: number; thesis?: { strike: number }; tp?: boolean; noStop?: boolean; exitSecs?: number };
+  stop?: { stopBid: number; closeMs: number; thesis?: { strike: number }; tp?: boolean; noStop?: boolean };
 }
 
 /** A sale that closes a trade early (a stop-loss), paper or real (the order log is the record: there is no settlement for it). */
@@ -81,6 +80,8 @@ export interface TradeCtx {
 
 export interface TraderDeps {
   learner?: Learner;
+  /** Lessons to follow without teaching them (Default Gambler follows Default's): checked before a bet, never written to. */
+  lessons?: Learner;
   /** Open/close time and target of a window, if known. */
   windowInfo?: (ticker: string) => WindowInfo | undefined;
   /** Ask for a window's details to be looked up (account positions we did not open ourselves). */
@@ -99,6 +100,8 @@ export interface TraderDeps {
   /** What a paper account starts with: $1,000, or your connected account's balance when you chose that. */
   paperStartUsd?: () => number;
   paperAccount?: () => { realizedUsd: number; atWorkUsd: number; open: number; pending: number };
+  /** The same for real money (its trades since the last real-money P&L reset): real trading sizes from it exactly as paper does. */
+  liveAccount?: () => { realizedUsd: number; atWorkUsd: number; open: number; pending: number };
   getAsset: (symbol: string) => AssetView | undefined;
   listAssets: () => string[];
   env: string;
@@ -115,8 +118,8 @@ export interface TraderDeps {
   dipGuard?: boolean;
   /** The "Sniper" algorithm: only the last 5 minutes, only contracts priced 88-99¢, only when the projected graph is aligned with the prediction. Paper, or real money when you start it that way (buy-only, same rules).
    *  "spicy" is Spicy Sniper: Sniper's brain, but 95% sure is enough for it and it bets 2.5x as much (SPICY_CONF, spicyLimits).
-   *  "market" is Market Player: no prediction; it buys the market's trend and sells at a profit, a stop, or a minute before the close (marketplayer.ts). */
-  sniper?: "sniper" | "sniper2" | "spicy" | "market" | "amalgam";
+   *  "amalgam" is Amalgamation: its own call, bought when enough of the other traders call it a good trade (amalgamation.ts). */
+  sniper?: "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler";
   /** Amalgamation ("amalgam"): the other traders it asks for their opinion before a buy, and where it keeps what it has learned about them. */
   advisers?: () => { key: string; name: string; trader: Trader }[];
   councilPath?: string | null;
@@ -142,9 +145,17 @@ export interface AccountView {
   startUsd?: number;
   /** true = the total uses Kalshi's own value of the positions; false = positions counted at what they cost. */
   marked?: boolean;
+  /** Real money: the cash on Kalshi's crypto shard, the only cash a crypto order can use (null when Kalshi does not say). */
+  cryptoCashUsd?: number | null;
+  /** Real money: the cash on each exchange shard. */
+  shardCashUsd?: Record<number, number>;
 }
 
 export interface PlanRow {
+  /** Where in its trader's decision tree (trees.ts) this market stopped: the step that said no, or "buy" when it got through them all. */
+  step?: string;
+  /** Amalgamation: what each trader it asked answered about this market, and how much that answer counted. */
+  votes?: { name: string; good: boolean; why: string; trust: number }[];
   asset: string;
   ticker: string;
   /** will-buy: queued to be ordered; ordering: being sent now; at-target / blocked / no-call / waiting: nothing to buy, with the reason. */
@@ -162,8 +173,35 @@ export interface PlanRow {
 
 export const PAPER_EQUITY_USD = 1000;
 
+/**
+ * One decision of a trader about one market: what it decided (buy, or the step that stopped it and why), first seen at `at` and unchanged until
+ * `until`. A new entry is written only when the decision changes (another step, state or side, or a reason that differs in more than its numbers),
+ * so a market that keeps waiting for the same thing is one entry, not one a second.
+ */
+export interface Decision {
+  id: number;
+  at: number;
+  until: number;
+  mode: TradeMode;
+  asset: string;
+  ticker: string;
+  step: string | null;
+  state: PlanRow["state"];
+  side: Side | null;
+  reason: string;
+  secondsToClose: number | null;
+  winProb: number | null;
+  contracts: number | null;
+  limitPrice: number | null;
+  votes: PlanRow["votes"] | null;
+}
+/** The most decisions kept per trader (in memory; the newest are kept). */
+export const DECISIONS_MAX = 4000;
+
 /** Spicy Sniper trusts itself to be right 95% of the time: where Sniper's brain asks the model for more (up to 99.5%), 95% is enough for it. */
 export const SPICY_CONF = 0.95;
+/** Default Gambler: bets from 60% sure, never at 99¢ or more, not in the last 30 seconds (the order needs time to go out), and allows the price 3¢ of room to move before its order lands. */
+export const GAMBLER = { minP: 0.6, maxPrice: 0.98, minSecs: 30, slip: 0.03 };
 /** Spicy Sniper's limits at a risk level: 2.5x Sniper's stake in one market (at most half its account), and 25 points more of its account at work at once (at most 95%). */
 export function spicyLimits(rp: RiskPreset) {
   const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
@@ -181,9 +219,6 @@ export interface SniperMeta {
   tightest: number | null;
   /** Also sell if the price crosses the line (Sniper); Sniper 2 uses its price stop only. */
   thesis?: boolean;
-  /** Market Player: how it will sell (in words, for its journal) and the trend it bought. */
-  exitPlan?: string;
-  trend?: { move60: number; move15: number; rise: number; riseSecs: number; spread: number };
 }
 
 /** Where the stop-loss sits for a buy at this price: 35% of the price below it, but never closer than 6¢ or further than 30¢ (a one-cent wobble must not stop it out, and a stop 60¢ away protects nothing). */
@@ -209,8 +244,6 @@ export interface Guard {
   tp?: boolean;
   /** Only a take-profit, no stop-loss (the stop-loss option is off). */
   noStop?: boolean;
-  /** Market Player: whatever is left is sold at the bid this many seconds before the close (it never rides into the settlement on purpose). */
-  exitSecs?: number;
   /** Real sales: an order is in flight / when to try again after an error / what has been sold so far. */
   selling?: boolean;
   retryAt?: number;
@@ -223,6 +256,22 @@ export interface Guard {
  * moves (the unit of the chart snapshots): +0.15 or more is a clear turn back (in the real stop-outs studied, 9 of 12 stopped during a turn that
  * strong would have won if held; a smaller turn was no better than average), -0.03 or less means it is still moving against the position.
  */
+/** The feed's move over the last `secs` seconds in the coin's one-minute moves (positive = up), or null when the feed does not cover that stretch. */
+export function chartMove(pts: { t: number; v: number }[], lastT: number, secs: number, unit: number | null): number | null {
+  if (!unit || !(unit > 0) || pts.length < 3) return null;
+  const from = lastT - secs * 1000;
+  const first = pts.find((p) => p.t >= from);
+  const last = pts[pts.length - 1];
+  // the stretch has to be covered from its start to now: a gap at either end would measure a different stretch
+  if (!first || first.t - from > 3000 || lastT - last.t > 3000) return null;
+  return (last.v - first.v) / unit;
+}
+
+/** Copy with real money: the least time left in the market's window to still copy it, and the oldest order book it buys from without fetching a new one. */
+export const COPY_MIN_SECS = 10;
+export const COPY_BOOK_MAX_AGE_MS = 3000;
+/** A buy (paper or real) is priced and filled from an order book at most this old; an older one is fetched again first. */
+export const FRESH_BOOK_MS = 3000;
 export const CHART_BACK = 0.15;
 export const CHART_AGAINST = -0.03;
 /** The longest the chart check holds off one stop, and how far under the stop the bid may go before it sells anyway. */
@@ -252,9 +301,10 @@ export function stopFor(entry: number): number {
   const w = Math.min(0.3, Math.max(0.06, 0.35 * entry));
   return Math.max(0.01, Math.round((entry - w) * 100) / 100);
 }
-const ACCOUNT_MAX_AGE_MS = 20_000;
 const ACCOUNT_REFRESH_MS = 5_000;
 const ACCOUNT_IDLE_REFRESH_MS = 15_000;
+/** A price in cents, with tenths when they matter (Kalshi prices can move by a fraction of a cent): 93¢, 93.4¢. */
+const centsFine = (x: number) => { const c = x * 100; return (Math.abs(c - Math.round(c)) < 0.05 ? String(Math.round(c)) : c.toFixed(1)) + "¢"; };
 const dayKey = (t: number) => new Date(t).toDateString();
 
 /**
@@ -273,9 +323,9 @@ export class Trader {
    * with no expected profit, so more outcomes (and lessons) are produced.
    */
   get cfg(): TradeConfig {
+    // "only buy when profit is expected" is retired and always off; the same settings for paper and real money
     if (this.deps.learning?.()) return { ...this.base, requireEdge: false, risk: "cautious" };
-    // untick "only buy with expected profit" to test committing to the prediction without an edge: paper only, real money always requires one
-    return { ...this.base, requireEdge: this.mode === "live" ? true : this.base.requireEdge };
+    return { ...this.base, requireEdge: false };
   }
 
   set cfg(v: TradeConfig) {
@@ -292,12 +342,16 @@ export class Trader {
   log: LogEntry[] = [];
   lastDecision: Record<string, string> = {};
   plan: PlanRow[] = [];
+  /** Every change of decision about every market, oldest first (see Decision). */
+  decisions: Decision[] = [];
+  private decisionSeq = 0;
+  private lastDecisionKey = new Map<string, { key: string; d: Decision }>();
+  /** A decision seen once but not yet twice in a row (see noteDecisions). */
+  private pendingDecision = new Map<string, { key: string; since: number }>();
   private ledger = new Map<string, { side: Side; contracts: number; spentUsd: number }>(); // `${mode}:${ticker}`
   private cooldown = new Map<string, number>();
   /** Each coin's one-minute move (the chart check's unit), refreshed every minute. */
   private units = new Map<string, { at: number; unit: number | null }>();
-  /** Market Player: every market's prices over the last minutes (what "the contract has been rising" is measured from). */
-  private hist = new QuoteHistory();
   sells: SellEntry[] = [];
   /** Protected buys waiting for their stop or their settlement (stop-loss algorithm). */
   guards = new Map<string, Guard>();
@@ -307,7 +361,7 @@ export class Trader {
   snj: SniperJournal;
   /** Late, high-price buys right after a sharp or market-wide move: bought only while that setup has been paying (see warngate.ts). */
   gate: WarnGate;
-  /** The take-profit and what it has learned: Paper's (first-5-minute buys), Spicy Sniper's (every buy, never above 99¢) and Market Player's (every buy; it also learns its stop width); null on the other traders. */
+  /** The take-profit and what it has learned: Paper's (first-5-minute buys), Spicy Sniper's (every buy, never above 99¢); null on the other traders. */
   tp: TakeProfit | null;
   /** Amalgamation only: the other traders' answers, how much each is trusted and how much agreement it needs (see amalgamation.ts). */
   council: Council | null;
@@ -317,20 +371,22 @@ export class Trader {
 
   constructor(deps: TraderDeps) {
     this.deps = deps;
-    const tpRules = deps.sniper === "spicy" ? SPICY_TP : deps.sniper === "market" ? MARKET_TP : !deps.sniper ? PAPER_TP : null;
+    const tpRules = deps.sniper === "spicy" ? SPICY_TP : !deps.sniper ? PAPER_TP : null;
     this.tp = deps.takeProfit && tpRules ? new TakeProfit(deps.takeProfitPath ?? null, () => this.now(), tpRules) : null;
-    this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : deps.sniper === "market" ? "market" : deps.sniper === "amalgam" ? "amalgam" : "sniper");
+    this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : deps.sniper === "amalgam" ? "amalgam" : "sniper");
     this.council = deps.sniper === "amalgam" ? new Council(deps.councilPath ?? null, () => this.now()) : null;
     if (deps.sniper === "spicy") this.snj.capP = SPICY_CONF;
     this.gate = new WarnGate(deps.warnGatePath ?? null, () => this.now());
     this.loadLog();
+    // Default Gambler bets like the Kalshi app and holds its bets to the end: its stop-loss starts off (it can be switched on in its tab)
+    if (deps.sniper === "gambler") this.base = { ...this.base, stopLoss: false };
     this.loadSettings();
   }
 
   private loadSettings() {
     const p = this.deps.settingsPath;
     if (!p) return;
-    const r = readJsonSafe<{ risk?: string; requireEdge?: boolean; assets?: string[]; stopLoss?: boolean; stopCents?: number | null; thesisStop?: boolean; thesisSd?: number; stopHoldSec?: number; stopChart?: boolean; stopTrend?: boolean; stopTrendMoves?: number }>(p);
+    const r = readJsonSafe<{ risk?: string; requireEdge?: boolean; partial?: boolean; autoShard?: boolean; assets?: string[]; stopLoss?: boolean; stopCents?: number | null; thesisStop?: boolean; thesisSd?: number; stopHoldSec?: number; stopChart?: boolean; stopTrend?: boolean; stopTrendMoves?: number }>(p);
     if (!r) return;
     const v = r.value;
     if (typeof v.stopLoss === "boolean") this.base = { ...this.base, stopLoss: v.stopLoss };
@@ -342,7 +398,8 @@ export class Trader {
     if (typeof v.thesisSd === "number" && v.thesisSd >= 0.05 && v.thesisSd <= 5) this.base = { ...this.base, thesisSd: v.thesisSd };
     if (typeof v.stopHoldSec === "number" && v.stopHoldSec >= 0 && v.stopHoldSec <= 60) this.base = { ...this.base, stopHoldSec: v.stopHoldSec };
     if (v.risk && v.risk in RISK_PRESETS) this.base = { ...this.base, risk: v.risk as Risk };
-    if (typeof v.requireEdge === "boolean") this.base = { ...this.base, requireEdge: v.requireEdge };
+    if (typeof v.partial === "boolean") this.base = { ...this.base, partial: v.partial };
+    if (typeof v.autoShard === "boolean") this.base = { ...this.base, autoShard: v.autoShard };
     if (Array.isArray(v.assets)) this.base = { ...this.base, assets: v.assets.filter((x) => typeof x === "string") };
   }
 
@@ -350,7 +407,7 @@ export class Trader {
     const p = this.deps.settingsPath;
     if (!p) return;
     try {
-      writeAtomic(p, JSON.stringify({ risk: this.base.risk, requireEdge: this.base.requireEdge, assets: this.base.assets, stopLoss: this.base.stopLoss, stopCents: this.base.stopCents, thesisStop: this.base.thesisStop, thesisSd: this.base.thesisSd, stopHoldSec: this.base.stopHoldSec, stopChart: this.base.stopChart, stopTrend: this.base.stopTrend, stopTrendMoves: this.base.stopTrendMoves }));
+      writeAtomic(p, JSON.stringify({ risk: this.base.risk, partial: this.base.partial, autoShard: this.base.autoShard, assets: this.base.assets, stopLoss: this.base.stopLoss, stopCents: this.base.stopCents, thesisStop: this.base.thesisStop, thesisSd: this.base.thesisSd, stopHoldSec: this.base.stopHoldSec, stopChart: this.base.stopChart, stopTrend: this.base.stopTrend, stopTrendMoves: this.base.stopTrendMoves }));
     } catch {}
   }
 
@@ -396,7 +453,7 @@ export class Trader {
   private stopAt(entry: number, auto: number) {
     const c = this.base.stopCents;
     if (c === null || c === undefined) {
-      // the automatic width of a trader whose take-profit also learns its stop (Paper, Market Player) follows what the replays learned: a multiple of its basic width
+      // the automatic width of a trader whose take-profit also learns its stop (Paper) follows what the replays learned: a multiple of its basic width
       const tp = this.tp && this.tp.rules.stopLearning ? this.tp : null;
       const m = tp && tp.params.stopAuto ? tp.params.stopMult : 1;
       return !tp || m === 1 ? auto : Math.max(0.01, Math.round((entry - tp.baseStopWidth(entry) * m) * 100) / 100);
@@ -404,8 +461,18 @@ export class Trader {
     return Math.max(0.01, Math.round((entry - c / 100) * 100) / 100);
   }
 
-  setRequireEdge(b: boolean) {
-    this.base = { ...this.base, requireEdge: b };
+  /** Retired: "only buy when profit is expected" is always off now. Kept as a no-op for older callers. */
+  setRequireEdge(_b: boolean) {}
+
+  /** Real money: move cash to Kalshi's crypto shard by itself when an order is refused for lack of cash there (true), or never (false). */
+  setAutoShard(b: boolean) {
+    this.base = { ...this.base, autoShard: !!b };
+    this.saveSettings();
+  }
+
+  /** Whole contracts only (false) or partial contracts too, down to 0.01 (true). Applies to paper and real money alike. */
+  setPartial(b: boolean) {
+    this.base = { ...this.base, partial: !!b };
     this.saveSettings();
   }
 
@@ -431,7 +498,7 @@ export class Trader {
     // stop-loss protected buys still open from before a restart are guarded again
     {
       const t = this.now();
-      for (const s of this.sells) if (s.reason.startsWith("stop-loss") || s.reason.startsWith("take-profit") || s.reason.startsWith("time exit")) this.stoppedTickers.add(s.ticker);
+      for (const s of this.sells) if (s.reason.startsWith("stop-loss") || s.reason.startsWith("take-profit")) this.stoppedTickers.add(s.ticker);
       // top-ups of one market share one guard (average price, all contracts), as they did before the restart
       const dist = new Map<string, number>();
       for (const e of this.log) {
@@ -444,13 +511,16 @@ export class Trader {
         const entry = g ? (g.entry * g.contracts + e.avgPrice * e.filled) / contracts : e.avgPrice;
         if (!e.stop.noStop) dist.set(e.ticker, e.avgPrice - e.stop.stopBid);
         const d = dist.get(e.ticker);
-        this.guards.set(e.ticker, { mode: e.mode, ticker: e.ticker, asset: e.asset, side: e.side, contracts, entry, stopBid: d !== undefined ? Math.max(0.01, Math.round((entry - d) * 100) / 100) : e.stop.stopBid, closeMs: e.stop.closeMs, buyAt: g?.buyAt ?? e.at, thesis: e.stop.thesis ?? g?.thesis, tp: e.stop.tp || g?.tp, ...(e.stop.noStop && (!g || g.noStop) ? { noStop: true } : {}), ...((e.stop.exitSecs ?? g?.exitSecs) !== undefined ? { exitSecs: e.stop.exitSecs ?? g?.exitSecs } : {}) });
+        this.guards.set(e.ticker, { mode: e.mode, ticker: e.ticker, asset: e.asset, side: e.side, contracts, entry, stopBid: d !== undefined ? Math.max(0.01, Math.round((entry - d) * 100) / 100) : e.stop.stopBid, closeMs: e.stop.closeMs, buyAt: g?.buyAt ?? e.at, thesis: e.stop.thesis ?? g?.thesis, tp: e.stop.tp || g?.tp, ...(e.stop.noStop && (!g || g.noStop) ? { noStop: true } : {}) });
       }
     }
   }
 
   private applyToLedger(e: LogEntry) {
     if (e.filled <= 0 || e.avgPrice === null) return;
+    // a real copy of another trader's paper trade goes out through this trader's key, but it is not this trader's own buy: it does not count
+    // toward what this trader already holds in that market
+    if ((e.note ?? "").startsWith("COPY of a paper trade")) return;
     const k = `${e.mode}:${e.ticker}`;
     const h = this.ledger.get(k) ?? { side: e.side, contracts: 0, spentUsd: 0 };
     h.contracts += e.filled;
@@ -524,24 +594,24 @@ export class Trader {
    */
   private trySniper(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
     const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
-    const no = (reason: string, state: PlanRow["state"] = "no-call") => rows.push({ asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose });
+    const no = (step: string, reason: string, state: PlanRow["state"] = "no-call") => rows.push({ step, asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose });
     const secs = sig.secondsToClose;
     const prm = this.snj.params;
     const spicy = this.deps.sniper === "spicy";
-    if (secs > 300 || secs < 15) return no(secs > 300 ? `not in the last 5 minutes yet (${Math.round(secs)}s left)` : "too close to the close");
+    if (secs > 300 || secs < 15) return no("time", secs > 300 ? `not in the last 5 minutes yet (${Math.round(secs)}s left)` : "too close to the close");
     const ms = this.marketState(m.ticker, x.planMode);
-    if (ms.exposure > 0) return no("already holding this window", "at-target");
+    if (ms.exposure > 0) return no("holding", "already holding this window", "at-target");
     const c = rt.engine.contract;
     const strike = c?.strikeGraph ?? m.strike;
     const sd = sig.sd;
-    if (strike === null || strike === undefined || !sd || !(sd > 0)) return no("no projected graph to check against");
+    if (strike === null || strike === undefined || !sd || !(sd > 0)) return no("graph", "no projected graph to check against");
     // 1) which side do ALL the projection lines fit?
     const fits = (["YES", "NO"] as const).map((sd2) => ({ side: sd2 as Side, mg: this.lineMargins(rt, sig, strike, secs, sd2 as Side) })).filter((f) => f.mg && f.mg.med > 0 && f.mg.band > 0 && f.mg.extreme > 0 && (f.mg.ghost === null || f.mg.ghost > 0) && (f.mg.now === null || f.mg.now > 0));
-    if (!rt.engine.projection || rt.engine.projection.insufficient) return no("no projected graph to check against");
+    if (!rt.engine.projection || rt.engine.projection.insufficient) return no("graph", "no projected graph to check against");
     const predSide: Side = pUse >= 0.5 ? "YES" : "NO";
-    if (!fits.length) return no("not obvious: the projection lines (typical, band, extreme) and the price do not all stay on one side of the line");
+    if (!fits.length) return no("lines", "not obvious: the projection lines (typical, band, extreme) and the price do not all stay on one side of the line");
     const fit = fits.find((f) => f.side === predSide);
-    if (!fit || !fit.mg) return no(`the projection lines fit ${fits[0].side} but the prediction says ${predSide}: they disagree, no buy`);
+    if (!fit || !fit.mg) return no("agree", `the projection lines fit ${fits[0].side} but the prediction says ${predSide}: they disagree, no buy`);
     const side = predSide;
     const mg = fit.mg;
     const tightest = Math.min(mg.med, mg.band, mg.extreme, mg.now ?? Infinity, mg.ghost ?? Infinity);
@@ -549,29 +619,29 @@ export class Trader {
     // 2) the price it costs
     const q = this.quotes(book);
     const ask = side === "YES" ? q.askYes : q.askNo;
-    if (ask === null) return no(`no ${side} price on offer`);
-    if (ask >= 1 || ask < 0.8) return no(`${side} costs ${Math.round(ask * 100)}¢, outside the 80-99¢ range`);
+    if (ask === null) return no("price", `no ${side} price on offer`);
+    if (ask >= 1 || ask < 0.8) return no("price", `${side} costs ${Math.round(ask * 100)}¢, outside the 80-99¢ range`);
     // 3) time-scaled confidence
     const need = this.sniperNeed(secs, prm);
     const tier = ask >= 0.94 ? { name: "hovering 94-99¢", mult: 1.0 } : ask >= 0.87 ? { name: "87-93¢ (must be 100% obvious)", mult: 1.4 } : { name: "80-86¢ (extremely obvious, near the end)", mult: 2.0 };
     const reqObv = tier.mult * need.timeFactor * need.mult;
-    if (ask < 0.87 && secs > 150) return no(`${side} costs only ${Math.round(ask * 100)}¢: waiting until the last 2.5 minutes before sniping below 87¢ (${Math.round(secs - 150)}s more)`);
-    if (obv < reqObv) return no(`${side} at ${Math.round(ask * 100)}¢ is ${obv.toFixed(2)} SD clear of the line, and with ${Math.round(secs)}s left it needs ${reqObv.toFixed(2)} for the ${tier.name} range: not obvious enough yet`);
+    if (ask < 0.87 && secs > 150) return no("price", `${side} costs only ${Math.round(ask * 100)}¢: waiting until the last 2.5 minutes before sniping below 87¢ (${Math.round(secs - 150)}s more)`);
+    if (obv < reqObv) return no("obvious", `${side} at ${Math.round(ask * 100)}¢ is ${obv.toFixed(2)} SD clear of the line, and with ${Math.round(secs)}s left it needs ${reqObv.toFixed(2)} for the ${tier.name} range: not obvious enough yet`);
     const pSide = side === "YES" ? pUse : 1 - pUse;
     // Spicy Sniper trusts itself to be right 95% of the time: it never asks the model for more than that
     const needP = spicy ? Math.min(need.minP, SPICY_CONF) : need.minP;
     const easier = spicy && need.minP - needP > 0.0005 ? ` (Sniper would need ${(need.minP * 100).toFixed(1)}%)` : "";
-    if (pSide < needP) return no(`only ${(pSide * 100).toFixed(1)}% sure: with ${Math.round(secs)}s left it needs ${(needP * 100).toFixed(1)}%${easier}`);
+    if (pSide < needP) return no("sure", `only ${(pSide * 100).toFixed(1)}% sure: with ${Math.round(secs)}s left it needs ${(needP * 100).toFixed(1)}%${easier}`);
     const rp = RISK_PRESETS[this.cfg.risk];
     // Sniper puts 1.5x the risk level's per-market share into one market (at most 20%); Spicy Sniper 2.5x that, with more of its account at work at once
     const lim = spicy ? spicyLimits(rp) : { perMarket: Math.min(0.2, rp.perMarket * 1.5), deployed: rp.deployed };
     const room = Math.max(0, lim.deployed * acct.equityUsd - acct.deployedUsd);
     const spend = Math.min(acct.cashUsd, room, acct.equityUsd * lim.perMarket);
-    const n = Math.floor(spend / (ask + 0.01));
-    if (n < 1) return no("not enough cash or room for a contract", "blocked");
+    const n = roundQty(spend / (ask + 0.01), this.cfg.partial);
+    if (n < qtyStep(this.cfg.partial)) return no("cash", "not enough cash or room for a contract", "blocked");
     const fee = orderFee(n, ask) / n;
-    if (1 - ask - fee <= 0) return no(`${side} at ${Math.round(ask * 100)}¢ plus the ${(fee * 100).toFixed(1)}¢ fee leaves no profit even if it wins`);
-    if (this.cfg.requireEdge && pSide - ask - fee <= 0) return no(`${side} at ${Math.round(ask * 100)}¢ plus the fee is above the ${(pSide * 100).toFixed(1)}% chance: no expected profit (only buy when profit is expected is on)`);
+    if (1 - ask - fee <= 0) return no("profit", `${side} at ${Math.round(ask * 100)}¢ plus the ${(fee * 100).toFixed(1)}¢ fee leaves no profit even if it wins`);
+    if (this.cfg.requireEdge && pSide - ask - fee <= 0) return no("profit", `${side} at ${Math.round(ask * 100)}¢ plus the fee is above the ${(pSide * 100).toFixed(1)}% chance: no expected profit (only buy when profit is expected is on)`);
     // 4) the stop-loss (paper): a price stop plus the thesis stop
     const width = Math.min(0.3, Math.max(0.08, 0.18 * prm.stopMult));
     const stopBid = this.stopAt(ask, Math.max(0.01, Math.round((ask - width) * 100) / 100));
@@ -601,34 +671,34 @@ export class Trader {
    */
   private trySniper2(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
     const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
-    const no = (reason: string, state: PlanRow["state"] = "no-call") => rows.push({ asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose });
+    const no = (step: string, reason: string, state: PlanRow["state"] = "no-call") => rows.push({ step, asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose });
     const secs = sig.secondsToClose;
     const prm = this.snj.params;
-    if (secs >= 120 || secs < 10) return no(secs >= 120 ? `not under 2 minutes yet (${Math.round(secs)}s left)` : "too close to the close");
+    if (secs >= 120 || secs < 10) return no("time", secs >= 120 ? `not under 2 minutes yet (${Math.round(secs)}s left)` : "too close to the close");
     const ms = this.marketState(m.ticker, x.planMode);
-    if (ms.exposure > 0) return no("already holding this window", "at-target");
+    if (ms.exposure > 0) return no("holding", "already holding this window", "at-target");
     const q = this.quotes(book);
     const side: Side | null = q.askYes !== null && q.askYes >= 0.85 ? "YES" : q.askNo !== null && q.askNo >= 0.85 ? "NO" : null;
-    if (!side) return no(`waiting for a contract to reach 85¢ (YES ${q.askYes === null ? "—" : Math.round(q.askYes * 100) + "¢"}, NO ${q.askNo === null ? "—" : Math.round(q.askNo * 100) + "¢"})`);
+    if (!side) return no("reach", `waiting for a contract to reach 85¢ (YES ${q.askYes === null ? "—" : Math.round(q.askYes * 100) + "¢"}, NO ${q.askNo === null ? "—" : Math.round(q.askNo * 100) + "¢"})`);
     const ask = (side === "YES" ? q.askYes : q.askNo) as number;
-    if (ask >= 1) return no(`${side} is at ${Math.round(ask * 100)}¢: nothing left to win`);
+    if (ask >= 1) return no("reach", `${side} is at ${Math.round(ask * 100)}¢: nothing left to win`);
     const c = rt.engine.contract;
     const strike = c?.strikeGraph ?? m.strike;
     const sd = sig.sd;
     const px = sig.price0;
-    if (strike === null || strike === undefined || px === null || px === undefined || !sd || !(sd > 0)) return no("no price or target to measure from");
+    if (strike === null || strike === undefined || px === null || px === undefined || !sd || !(sd > 0)) return no("line", "no price or target to measure from");
     const dist = ((side === "YES" ? 1 : -1) * (px - strike)) / sd;
     const pSide = side === "YES" ? pUse : 1 - pUse;
-    if (dist <= 0) return no(`${side} is ${Math.round(ask * 100)}¢ but the price is on the wrong side of the line (${dist.toFixed(2)} SD): not buying`);
-    if (pSide < prm.minP) return no(`${side} at ${Math.round(ask * 100)}¢, ${dist.toFixed(2)} SD from the line, but only ${(pSide * 100).toFixed(0)}% sure (needs ${Math.round(prm.minP * 100)}%)`);
+    if (dist <= 0) return no("line", `${side} is ${Math.round(ask * 100)}¢ but the price is on the wrong side of the line (${dist.toFixed(2)} SD): not buying`);
+    if (pSide < prm.minP) return no("sure", `${side} at ${Math.round(ask * 100)}¢, ${dist.toFixed(2)} SD from the line, but only ${(pSide * 100).toFixed(0)}% sure (needs ${Math.round(prm.minP * 100)}%)`);
     const rp = RISK_PRESETS[this.cfg.risk];
     const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
     const spend = Math.min(acct.cashUsd, room, acct.equityUsd * Math.min(0.2, rp.perMarket * 1.5));
-    const n = Math.floor(spend / (ask + 0.01));
-    if (n < 1) return no("not enough cash or room for a contract", "blocked");
+    const n = roundQty(spend / (ask + 0.01), this.cfg.partial);
+    if (n < qtyStep(this.cfg.partial)) return no("cash", "not enough cash or room for a contract", "blocked");
     const fee = orderFee(n, ask) / n;
-    if (1 - ask - fee <= 0) return no(`${side} at ${Math.round(ask * 100)}¢ plus the fee leaves no profit even if it wins`);
-    if (this.cfg.requireEdge && pSide - ask - fee <= 0) return no(`${side} at ${Math.round(ask * 100)}¢ plus the fee is above the ${(pSide * 100).toFixed(1)}% chance: no expected profit (only buy when profit is expected is on)`);
+    if (1 - ask - fee <= 0) return no("profit", `${side} at ${Math.round(ask * 100)}¢ plus the fee leaves no profit even if it wins`);
+    if (this.cfg.requireEdge && pSide - ask - fee <= 0) return no("profit", `${side} at ${Math.round(ask * 100)}¢ plus the fee is above the ${(pSide * 100).toFixed(1)}% chance: no expected profit (only buy when profit is expected is on)`);
     const width = Math.min(0.3, Math.max(0.2, 0.25 * prm.stopMult));
     const stopBid = this.stopAt(ask, Math.max(0.01, Math.round((ask - width) * 100) / 100));
     const closeMs = Date.parse(m.closeTime);
@@ -654,62 +724,50 @@ export class Trader {
   }
 
   /**
-   * MARKET PLAYER (see marketplayer.ts): it does not predict how the window settles. In the last 5 minutes it buys a side whose contract has been
-   * rising when the coin makes a strong move the same way, and sells at its take-profit, its stop-loss, or a minute before the close. It does not use
-   * the model, "only buy when profit is expected" or the dip guard (which waits out exactly the sudden moves it buys).
+   * The order book a buy is priced and filled from, no older than FRESH_BOOK_MS: an older one is fetched again first. Paper and real money use the same
+   * fresh book, so a paper buy is never filled at a price that was already gone (which a real order could not get either).
    */
-  private tryMarket(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
-    const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
-    const secs = sig.secondsToClose;
-    const no = (reason: string, state: PlanRow["state"] = "no-call", side?: Side) => rows.push({ asset: symbol, ticker: m.ticker, state, reason, secondsToClose: secs, ...(side ? { side } : {}) });
-    const now = this.now();
-    const cents = (v: number) => `${Math.round(v * 100)}¢`;
-    // holding it already: it is waiting for its target, its stop, or the minute before the close
-    const g = this.guards.get(m.ticker);
-    if (g) return no(`holding ${g.contracts} ${g.side} bought at ${cents(g.entry)}: it sells at its take-profit, its stop-loss, or ${MP.exitSecs}s before the close`, "at-target", g.side);
-    if (x.planMode === "live") {
-      const ms = this.marketState(m.ticker, "live");
-      if (ms.conflict) return no(ms.conflict, "blocked");
-      if (this.snapshot?.positions.some((p) => p.ticker === m.ticker)) return no("the account already holds this market", "at-target");
-    }
-    // bought and sold here already in this window? After a take-profit it may come back; after a stop or a sale before the close it does not
-    const mine = (e: { ticker: string; mode: string }) => e.ticker === m.ticker && e.mode === x.planMode;
-    const lastSale = this.sells.filter(mine).at(-1) ?? null;
-    const buys = this.log.filter((e) => mine(e) && e.filled > 0).length;
-    if (buys > 0 && !lastSale) return no("already bought this market in this window", "at-target");
-    const re = mayRebuy(buys, lastSale, now);
-    if (!re.ok) return no(re.why, "at-target");
-    // the coin's chart: its move over the last 60 s and the last 15 s, in its own one-minute moves
-    const sr = rt.collector.series as { lastT: number | null; slice: (a: number, b?: number) => { t: number; v: number }[] } | undefined;
-    const lastT = sr?.lastT ?? null;
-    let move60: number | null = null;
-    let move15: number | null = null;
-    if (sr && lastT !== null && now - lastT <= 15_000) {
-      const unit = this.unitOf(symbol, sr, lastT);
-      move60 = chartMove(sr.slice(lastT - MP.burstSecs * 1000, lastT), lastT, MP.burstSecs, unit);
-      move15 = chartMove(sr.slice(lastT - MP.stillSecs * 1000, lastT), lastT, MP.stillSecs, unit);
-    }
-    const v = trendSignal({ secs, move60, move15, quote: { t: book.fetchedAt, ...this.quotes(book) }, bookAgeMs: now - book.fetchedAt, before: this.hist.around(m.ticker, book.fetchedAt, MP.riseSecs, MP.riseMinSecs, MP.riseMaxSecs) });
-    // everything says buy but the prices are a few seconds old: fetch the newest order book and decide on the next tick
-    if (!v.buy && v.refresh) void (rt.collector as { refreshBook?: () => Promise<unknown> }).refreshBook?.();
-    if (!v.buy) return no(v.reason, v.state, v.side);
-    const { side, ask } = v;
-    // how much: the risk level's share of its account in one market, under its cap on money at work
-    const rp = RISK_PRESETS[this.cfg.risk];
-    const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
-    const spend = Math.min(acct.cashUsd, room, acct.equityUsd * rp.perMarket);
-    const n = Math.floor(spend / (ask + 0.01));
-    if (n < 1) return no("not enough cash or room for a contract", "blocked", side);
-    // how it gets out: its take-profit, its stop-loss, and whatever is left a minute before the close
-    const target = this.tp ? this.tp.targetFor(ask, secs) : null;
-    const stopBid = this.stopAt(ask, Math.max(0.01, Math.round((ask - MP.stopBase) * 100) / 100));
-    if (target !== null && target - ask - orderFee(n, ask) / n - orderFee(n, target) / n <= 0) return no(`${side} at ${cents(ask)}: selling at its target of ${cents(target)} would leave no profit after both fees`, "no-call", side);
-    const exitPlan = `${target !== null ? `Take-profit at ${cents(target)}. ` : "No take-profit (switched off). "}${this.cfg.stopLoss ? `${this.stopWords(stopBid, true)}. ` : "No stop-loss (switched off). "}Whatever is left is sold ${MP.exitSecs}s before the close.`;
-    const reason = `${v.reason} Stake $${spend.toFixed(2)}, ${Math.round((spend / acct.equityUsd) * 100)}% of its account. ${exitPlan}`;
-    const strike = rt.engine.contract?.strikeGraph ?? m.strike ?? 0;
-    this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide: side === "YES" ? pUse : 1 - pUse, pUse, secs, sig, note0, closeMs: Date.parse(m.closeTime), reason, checks: v.checks, stopBid, strike, tightest: null, fav: null, noThesis: true, trendBuy: true, exitPlan, trend: { move60: v.move60, move15: v.move15, rise: v.rise, riseSecs: v.riseSecs, spread: v.spread } });
+  private async freshBook(asset: string, ticker: string, book: NonNullable<ReturnType<Collector["bookFor"]>>) {
+    const col = this.deps.getAsset(asset)?.collector as (Collector & { refreshBook?: () => Promise<unknown> }) | undefined;
+    if (!col || this.now() - book.fetchedAt <= FRESH_BOOK_MS) return book;
+    await col.refreshBook?.().catch(() => false);
+    const b = col.bookFor(ticker);
+    return b && b.fetchedAt >= book.fetchedAt ? b : book;
   }
 
+  /** Write down every market whose decision changed since the last plan; a decision that stays the same only moves its `until` on. */
+  private noteDecisions(rows: PlanRow[]) {
+    const now = this.now();
+    for (const r of rows) {
+      const k = r.asset;
+      // what makes a decision different: its step, state, side and the words of its reason (not its numbers: seconds left, prices, percentages)
+      const key = [this.mode, r.ticker, r.step ?? "", r.state === "ordering" || r.state === "cooling" ? "will-buy" : r.state, r.side ?? "", r.reason.replace(/[\d.,:¢$%]+/g, "#")].join("|");
+      const prev = this.lastDecisionKey.get(k);
+      if (prev && prev.key === key) {
+        // the same decision: only its numbers moved, so it keeps its start and shows the newest figures
+        prev.d.until = now;
+        prev.d.secondsToClose = r.secondsToClose ?? null;
+        prev.d.reason = r.reason;
+        prev.d.winProb = r.winProb ?? null;
+        if (r.votes) prev.d.votes = r.votes;
+        this.pendingDecision.delete(k);
+        continue;
+      }
+      // a new decision is written once it holds for two plans in a row (a buy at once), so a check that flickers for a single second is not a row
+      const p = this.pendingDecision.get(k);
+      if (r.step !== "buy" && (!p || p.key !== key)) {
+        this.pendingDecision.set(k, { key, since: now });
+        if (prev) prev.d.until = now;
+        continue;
+      }
+      this.pendingDecision.delete(k);
+      // it started when it was first seen
+      const d: Decision = { id: ++this.decisionSeq, at: p && p.key === key ? p.since : now, until: now, mode: this.mode, asset: r.asset, ticker: r.ticker, step: r.step ?? null, state: r.state, side: r.side ?? null, reason: r.reason, secondsToClose: r.secondsToClose ?? null, winProb: r.winProb ?? null, contracts: r.contracts ?? null, limitPrice: r.limitPrice ?? null, votes: r.votes ?? null };
+      this.decisions.push(d);
+      this.lastDecisionKey.set(k, { key, d });
+    }
+    if (this.decisions.length > DECISIONS_MAX + 200) this.decisions.splice(0, this.decisions.length - DECISIONS_MAX);
+  }
 
   /** The coin's chart move over the last `secs` seconds in its one-minute moves (positive = up), or null when the feed is stale or too short. */
   private coinMove(symbol: string, rt: AssetView, secs: number): number | null {
@@ -727,7 +785,6 @@ export class Trader {
    *  - Sniper / Spicy Sniper: every projection line and the price stay on that side of the line, clear enough for the time left, and the model is as
    *    sure as it asks for at that time (Spicy Sniper never asks for more than 95%).
    *  - Sniper 2: the price is on that side of the line and the model's chance reaches its learned threshold.
-   *  - Market Player: the coin's trend is with that side (half its buying burst over the last 60 s, and not turning back in the last 15 s).
    */
   opinion(symbol: string, side: Side): { good: boolean; why: string } {
     const bad = (why: string) => ({ good: false, why });
@@ -772,18 +829,78 @@ export class Trader {
       if (dist <= 0) return bad(`the price is on the wrong side of the line for ${side} (${dist.toFixed(2)} SD)`);
       return pSide >= minP ? ok(`the price is ${dist.toFixed(2)} SD on the ${side} side of the line and the model is ${pc(pSide)} sure (it wants ${pc(minP)})`) : bad(`the price is on the ${side} side but the model is only ${pc(pSide)} sure (it wants ${pc(minP)})`);
     }
-    if (k === "market") {
-      const sgn = side === "YES" ? 1 : -1;
-      const m60 = this.coinMove(symbol, rt, MP.burstSecs);
-      const m15 = this.coinMove(symbol, rt, MP.stillSecs);
-      if (m60 === null || m15 === null) return bad("the coin's chart is too short or stale to read a trend");
-      const want = MP.burst / 2;
-      const a = sgn * m60;
-      const b = sgn * m15;
-      if (a < want) return bad(`no trend toward ${side}: the coin moved ${a >= 0 ? "+" : ""}${a.toFixed(2)} one-minute moves its way in 60 s (it wants ${want})`);
-      return b >= 0 ? ok(`the trend is with ${side}: the coin moved +${a.toFixed(2)} one-minute moves its way in 60 s and is not turning back`) : bad(`the coin moved +${a.toFixed(2)} toward ${side} in 60 s but is turning back in the last 15 s (${b.toFixed(2)})`);
-    }
     return bad("it does not give opinions");
+  }
+
+  /**
+   * DEFAULT GAMBLER: bets on the prediction the way you bet in the Kalshi app. Once per coin per window, as soon as the prediction is at least 60% sure
+   * of a side, it puts money on that side: the stake grows with how sure it is (the same curve as Default), and it buys at whatever sellers ask, walking
+   * up the offers until the stake is spent (partial contracts when that option is on). The only price rule: never at 99¢ or more, where even a right call
+   * pays nothing after the fee. It follows Default's lessons (read only). No profit-edge ceiling, no waiting for dips, no warning-sign gate, no top-ups.
+   */
+  private tryGambler(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
+    const { sig, m, book, symbol, acct, note0, pUse } = x;
+    const no = (step: string, reason: string, state: PlanRow["state"] = "no-call", side?: Side) => rows.push({ step, asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose, ...(side ? { side } : {}) });
+    const pc = (v: number) => `${Math.round(v * 100)}%`;
+    const secs = sig.secondsToClose;
+    if (secs < GAMBLER.minSecs) return no("time", `under ${GAMBLER.minSecs}s left: too late to bet on this window`);
+    const ms = this.marketState(m.ticker, x.planMode);
+    if (ms.exposure > 0) return no("holding", "already bet on this window: one bet per coin per window", "at-target");
+    if (x.planMode === "live" && ms.conflict) return no("holding", ms.conflict, "blocked");
+    // 1) the prediction: which way, and how sure
+    const side: Side = pUse >= 0.5 ? "YES" : "NO";
+    const pSide = side === "YES" ? pUse : 1 - pUse;
+    const dir = side === "YES" ? "UP" : "DOWN";
+    if (pSide < GAMBLER.minP) return no("sure", `the prediction is ${pc(pSide)} ${dir}: it bets from ${pc(GAMBLER.minP)}`, "no-call", side);
+    // 2) the price: whatever sellers ask, but never 99¢ or more
+    const all = askLadder(book, side);
+    if (!all.length) return no("price", `the prediction is ${pc(pSide)} ${dir}, but nobody is selling ${side} right now`, "no-call", side);
+    if (all[0].price > GAMBLER.maxPrice + 1e-9) return no("price", `the prediction is ${pc(pSide)} ${dir}, but ${side} costs ${Math.round(all[0].price * 100)}¢: at 99¢ even a right call pays nothing after the fee`, "no-call", side);
+    const lad = all.filter((l) => l.price <= GAMBLER.maxPrice + 1e-9);
+    // 3) Default's lessons, the same ones Default follows: a setup that has kept losing is skipped, and a playbook rule can skip the bet or shrink it.
+    //    Read only: the Gambler's bets never change how those lessons are scored.
+    const L = this.deps.lessons;
+    const price0 = lad[0].price;
+    const closeMs = Date.parse(m.closeTime);
+    const tier: "edge" | "no-edge" = pSide - price0 - orderFee(1, price0) > 0 ? "edge" : "no-edge";
+    const lessonIn = { asset: symbol, tier, price: price0, secs, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0 };
+    const lesson = L?.check(lessonIn);
+    if (lesson?.veto) return no("lessons", `the prediction is ${pc(pSide)} ${dir}, but Default's lesson blocks it: ${lesson.reasons[0]}`, "blocked", side);
+    const cons = L?.peek({ ...lessonIn, side, patterns: note0.patterns.map((p) => p.name) });
+    if (cons?.skip) return no("lessons", `the prediction is ${pc(pSide)} ${dir}, but Default's lesson ${cons.skip.id} applies: ${cons.skip.text} (learned because ${cons.skip.because})`, "blocked", side);
+    const cut = cons && cons.factor < 1 ? cons.factor : 1;
+    // 4) the stake: a share of its account that grows with how sure it is (the same curve as Default), within the cash and the room left
+    const rp = RISK_PRESETS[this.cfg.risk];
+    const frac = Math.min(0.2, rp.perMarket * (acct.equityUsd < SMALL_ACCOUNT_USD ? 1.5 : 1)) * confidenceStake(pSide) * cut;
+    const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
+    const stake = Math.min(acct.cashUsd, room, frac * acct.equityUsd);
+    // 5) buy what the stake pays for, walking up the offers (fee included), like the app's "put $X on it"
+    const pt = this.cfg.partial;
+    const step = qtyStep(pt);
+    const offered = lad.reduce((a, l) => a + l.size, 0);
+    const top = roundQty(Math.min(this.cfg.maxContractsPerOrder, offered, stake / lad[0].price), pt);
+    let pick: { n: number; avg: number; worst: number } | null = null;
+    for (let k = 0, last = -1; k <= 400; k++) {
+      const n = pt ? roundQty(top * (1 - k / 400), true) : top - k;
+      if (n < step) break;
+      if (n === last) continue;
+      last = n;
+      const f = fillCost(lad, n);
+      if (!f.fully || f.avgPrice === null || f.worstPrice === null) continue;
+      if (n * f.avgPrice + orderFee(n, f.avgPrice) > stake + 1e-9) continue;
+      pick = { n, avg: f.avgPrice, worst: f.worstPrice };
+      break;
+    }
+    if (!pick) return no("cash", `the prediction is ${pc(pSide)} ${dir}, but its stake (${stake.toFixed(2)} dollars) is too small for ${pt ? "0.01 of a" : "one"} contract at ${Math.round(lad[0].price * 100)}¢`, "blocked", side);
+    // like a market order in the app: a little room (3¢) for the price to move before the order lands, never 99¢ or more
+    const limit = Math.min(GAMBLER.maxPrice, Math.round((pick.worst + GAMBLER.slip) * 1000) / 1000);
+    const reason = `DEFAULT GAMBLER: the prediction is ${pc(pSide)} ${dir}, so it bets on ${side}: ${pick.n} at about ${Math.round(pick.avg * 100)}¢ (limit ${Math.round(limit * 100)}¢) (about ${(pick.n * pick.avg).toFixed(2)} dollars, ${Math.round((frac * 100) * 10) / 10}% of its account at this confidence), ${Math.round(secs)}s before the close. It wins ${Math.round((1 - pick.avg) * 100)}¢ a contract if right and loses what it paid if wrong.${cut < 1 && cons ? ` Stake cut to ${Math.round(cut * 100)}% by Default's lessons: ${cons.rules.map((r) => `${r.id}: ${r.text}`).join("; ")}.` : ""}`;
+    const plan = { action: "buy" as const, side, contracts: pick.n, limitPrice: limit, expectedAvg: pick.avg, costUsd: pick.n * pick.avg } as Extract<BuyPlan, { action: "buy" }>;
+    const c = { ok: true, side, tier: "no-edge", hasEdge: false, price: pick.avg, pEff: pSide, kelly: 0.001, targetUsd: stake, wantUsd: stake, winProb: pSide, reason } as Extract<Candidate, { ok: true }>;
+    const row: PlanRow = { step: "buy", asset: symbol, ticker: m.ticker, state: "will-buy", side, contracts: pick.n, limitPrice: limit, expectedAvg: pick.avg, costUsd: plan.costUsd, tier: "no-edge", winProb: pSide, secondsToClose: secs, reason };
+    rows.push(row);
+    const ctx: TradeCtx = { closeMs, winRaw: pSide, winCal: pSide, secs, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0, price0: sig.price0 ?? 0, sd: sig.sd ?? 0, strikeGap: sig.strikeGap ?? null, patterns: note0.patterns, why: [reason], context: note0.context };
+    queue.push({ row, ticker: m.ticker, symbol, c, book, plan, ctx });
   }
 
   /**
@@ -794,16 +911,16 @@ export class Trader {
    */
   private tryAmalgam(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], x: { rt: AssetView; sig: NonNullable<Engine["signal"]>; m: NonNullable<NonNullable<AssetView["engine"]["contract"]>["market"]>; book: NonNullable<ReturnType<Collector["bookFor"]>>; symbol: string; acct: AccountView; note0: { patterns: PatternNote[]; context: string[] }; pUse: number; planMode: "paper" | "live" }) {
     const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
-    const no = (reason: string, state: PlanRow["state"] = "no-call", side?: Side) => rows.push({ asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose, ...(side ? { side } : {}) });
+    const no = (step: string, reason: string, state: PlanRow["state"] = "no-call", side?: Side) => rows.push({ step, asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose, ...(side ? { side } : {}) });
     const council = this.council;
-    if (!council) return no("no council");
+    if (!council) return no("time", "no council");
     const secs = sig.secondsToClose;
     const pc = (v: number) => `${Math.round(v * 100)}%`;
     const cents = (v: number) => `${Math.round(v * 100)}¢`;
-    if (secs > AM.maxSecs || secs < AM.minSecs) return no(secs > AM.maxSecs ? `the window has just opened: it decides from ${Math.round(AM.maxSecs / 60)} minutes before the close (${Math.round(secs)}s left)` : "under a minute left: too late to ask around");
+    if (secs > AM.maxSecs || secs < AM.minSecs) return no("time", secs > AM.maxSecs ? `the window has just opened: it decides from ${Math.round(AM.maxSecs / 60)} minutes before the close (${Math.round(secs)}s left)` : "under a minute left: too late to ask around");
     const ms = this.marketState(m.ticker, x.planMode);
-    if (ms.exposure > 0) return no("already holding this window", "at-target");
-    if (x.planMode === "live" && ms.conflict) return no(ms.conflict, "blocked");
+    if (ms.exposure > 0) return no("holding", "already holding this window", "at-target");
+    if (x.planMode === "live" && ms.conflict) return no("holding", ms.conflict, "blocked");
     // 1) its own mind: the model's chance, nudged by the coin's trend over the last minute
     const up = this.coinMove(symbol, rt, AM.trendSecs);
     const nudge = up === null ? 0 : AM.trendNudge * Math.max(-AM.trendCap, Math.min(AM.trendCap, up));
@@ -811,14 +928,14 @@ export class Trader {
     const side: Side = pUp >= 0.5 ? "YES" : "NO";
     const pOwn = side === "YES" ? pUp : 1 - pUp;
     const mind = `Its own mind says ${side} at ${pc(pOwn)} (model ${pc(side === "YES" ? pUse : 1 - pUse)}${up === null ? ", no trend read" : `, the coin moved ${Math.abs(up).toFixed(2)} one-minute moves ${up >= 0 ? "up" : "down"} in ${AM.trendSecs} s`})`;
-    if (pOwn < AM.minP) return no(`${mind}: it needs ${pc(AM.minP)} before it asks the other traders`);
+    if (pOwn < AM.minP) return no("mind", `${mind}: it needs ${pc(AM.minP)} before it asks the other traders`);
     const q = this.quotes(book);
     const ask = side === "YES" ? q.askYes : q.askNo;
-    if (ask === null) return no(`${mind}, but there is no ${side} price on offer`, "no-call", side);
-    if (ask < AM.askMin || ask > AM.askMax) return no(`${mind}, but ${side} costs ${cents(ask)}: it pays between ${cents(AM.askMin)} and ${cents(AM.askMax)}`, "no-call", side);
+    if (ask === null) return no("price", `${mind}, but there is no ${side} price on offer`, "no-call", side);
+    if (ask < AM.askMin || ask > AM.askMax) return no("price", `${mind}, but ${side} costs ${cents(ask)}: it pays between ${cents(AM.askMin)} and ${cents(AM.askMax)}`, "no-call", side);
     // 2) ask every other trader whether this is a good trade, and weigh the answers by how much each is trusted
     const answers = (this.deps.advisers?.() ?? []).map((a) => ({ key: a.key, name: a.name, ...a.trader.opinion(symbol, side) }));
-    if (!answers.length) return no("there are no other traders to ask", "blocked", side);
+    if (!answers.length) return no("council", "there are no other traders to ask", "blocked", side);
     const w = council.weigh(answers);
     const closeMs = Date.parse(m.closeTime);
     const snap = { asset: symbol, ticker: m.ticker, side, ask, secsLeft: secs, closeMs, pOwn, votes: w.votes, share: w.share, need: w.need };
@@ -826,19 +943,23 @@ export class Trader {
     const tally = `Good trade: ${list(true)}. Not a good trade: ${list(false)}. That is ${pc(w.share)} of the trust; it needs ${pc(w.need)}`;
     if (!w.pass) {
       if (this.mode !== "off") council.note(snap);
-      return no(`${mind}. ${tally}: not buying`, "blocked", side);
+      no("council", `${mind}. ${tally}: not buying`, "blocked", side);
+      rows[rows.length - 1].votes = w.votes.map(({ name, good, why, trust }) => ({ name, good, why, trust }));
+      return;
     }
     // 3) how much: the risk level's share of its account in one market, under its cap on money at work
     const rp = RISK_PRESETS[this.cfg.risk];
     const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
     const spend = Math.min(acct.cashUsd, room, acct.equityUsd * rp.perMarket);
-    const n = Math.floor(spend / (ask + 0.01));
-    if (n < 1) return no("not enough cash or room for a contract", "blocked", side);
+    const n = roundQty(spend / (ask + 0.01), this.cfg.partial);
+    if (n < qtyStep(this.cfg.partial)) return no("cash", "not enough cash or room for a contract", "blocked", side);
     const fee = orderFee(n, ask) / n;
-    if (1 - ask - fee <= 0) return no(`${side} at ${cents(ask)} plus the fee leaves no profit even if it wins`, "no-call", side);
+    if (1 - ask - fee <= 0) return no("profit", `${side} at ${cents(ask)} plus the fee leaves no profit even if it wins`, "no-call", side);
     if (this.cfg.requireEdge && pOwn - ask - fee <= 0) {
       if (this.mode !== "off") council.note(snap);
-      return no(`${mind}. ${tally}, but ${side} at ${cents(ask)} plus the fee is above its own ${pc(pOwn)} chance: no expected profit (only buy when profit is expected is on)`, "blocked", side);
+      no("profit", `${mind}. ${tally}, but ${side} at ${cents(ask)} plus the fee is above its own ${pc(pOwn)} chance: no expected profit (only buy when profit is expected is on)`, "blocked", side);
+      rows[rows.length - 1].votes = w.votes.map(({ name, good, why, trust }) => ({ name, good, why, trust }));
+      return;
     }
     if (this.mode !== "off") council.note({ ...snap, final: true });
     const stopBid = this.stopAt(ask, stopFor(ask));
@@ -848,20 +969,21 @@ export class Trader {
       { name: `enough of the council agrees: ${pc(w.share)} of the trust`, ok: true, detail: `needs ${pc(w.need)}` },
     ];
     const reason = `AMALGAMATION: ${Math.round(secs)}s left, ${side} at ${cents(ask)}. ${mind}. ${tally}: buying. Stake $${spend.toFixed(2)}, ${Math.round((spend / acct.equityUsd) * 100)}% of its account. ${this.cfg.stopLoss ? `${this.stopWords(stopBid, true)}` : "No stop-loss (switched off)"}; otherwise held to the end.`;
+    const votes = w.votes.map(({ name, good, why, trust }) => ({ name, good, why, trust }));
     this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide: pOwn, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike: rt.engine.contract?.strikeGraph ?? m.strike ?? 0, tightest: null, fav: sig.favSigma ?? null, noThesis: true });
+    rows[rows.length - 1].votes = votes;
   }
 
-  /** Queue a Sniper buy (shared by the Snipers, Market Player and Amalgamation). */
-  private queueSniper(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], o: { symbol: string; m: { ticker: string }; book: NonNullable<ReturnType<Collector["bookFor"]>>; ask: number; side: Side; n: number; spend: number; pSide: number; pUse: number; secs: number; sig: NonNullable<Engine["signal"]>; note0: { patterns: PatternNote[]; context: string[] }; closeMs: number; reason: string; checks: SniperCheck[]; stopBid: number; strike: number; tightest: number | null; fav: number | null; noThesis?: boolean; trendBuy?: boolean; exitPlan?: string; trend?: SniperMeta["trend"] }) {
+  /** Queue a Sniper buy (shared by the Snipers and Amalgamation). */
+  private queueSniper(rows: PlanRow[], queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[], o: { symbol: string; m: { ticker: string }; book: NonNullable<ReturnType<Collector["bookFor"]>>; ask: number; side: Side; n: number; spend: number; pSide: number; pUse: number; secs: number; sig: NonNullable<Engine["signal"]>; note0: { patterns: PatternNote[]; context: string[] }; closeMs: number; reason: string; checks: SniperCheck[]; stopBid: number; strike: number; tightest: number | null; fav: number | null; noThesis?: boolean }) {
     const { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike } = o;
     const plan = { action: "buy" as const, side, contracts: n, limitPrice: Math.min(0.99, Math.round((ask + 0.01) * 100) / 100), expectedAvg: ask, costUsd: n * ask } as Extract<BuyPlan, { action: "buy" }>;
-    // a trend buy (Market Player) claims no confidence and no price edge: it is logged as "no-edge" and shows no win chance
-    const tier = o.trendBuy ? ("no-edge" as const) : ("super" as const);
+    const tier = "super" as const;
     const cs = { ok: true, side, tier, hasEdge: false, price: ask, pEff: pUse, kelly: 0.001, targetUsd: spend, wantUsd: spend, winProb: pSide, reason } as Extract<Candidate, { ok: true }>;
-    const row: PlanRow = { asset: symbol, ticker: m.ticker, state: "will-buy", side, contracts: n, limitPrice: plan.limitPrice, expectedAvg: ask, costUsd: plan.costUsd, tier, ...(o.trendBuy ? {} : { winProb: pSide }), secondsToClose: secs, reason };
+    const row: PlanRow = { step: "buy", asset: symbol, ticker: m.ticker, state: "will-buy", side, contracts: n, limitPrice: plan.limitPrice, expectedAvg: ask, costUsd: plan.costUsd, tier, winProb: pSide, secondsToClose: secs, reason };
     rows.push(row);
     const ctx: TradeCtx = { closeMs, winRaw: pSide, winCal: pSide, secs, favSigma: o.fav, agree: sig.agree ?? 0, price0: sig.price0 ?? 0, sd: sig.sd ?? 0, strikeGap: sig.strikeGap ?? null, patterns: note0.patterns, why: [reason], context: note0.context };
-    queue.push({ row, ticker: m.ticker, symbol, c: cs, book, plan, ctx, sn: { stopBid, strike, checks, why: reason, favSigma: o.fav, pSide, tightest: o.tightest, thesis: !o.noThesis, ...(o.exitPlan ? { exitPlan: o.exitPlan } : {}), ...(o.trend ? { trend: o.trend } : {}) } });
+    queue.push({ row, ticker: m.ticker, symbol, c: cs, book, plan, ctx, sn: { stopBid, strike, checks, why: reason, favSigma: o.fav, pSide, tightest: o.tightest, thesis: !o.noThesis } });
   }
 
   /**
@@ -916,7 +1038,6 @@ export class Trader {
       if (g.mode === "live" && (!this.client || g.selling || (g.retryAt ?? 0) > now)) continue;
       let why: string | null = null;
       let isTp = false;
-      let isExit = false;
       let isTrend = false;
       const stopBid = this.stopAt(g.entry, g.stopBid);
       // the stop-loss switch applies at once: while it is off, open positions are not sold by a stop either (a take-profit still sells)
@@ -941,7 +1062,7 @@ export class Trader {
           if (wrong && Math.abs(px - g.thesis.strike) >= this.base.thesisSd * sd) why = `stop-loss (thesis broken): the price crossed to the wrong side of the line (${(Math.abs(px - g.thesis.strike) / sd).toFixed(1)} standard deviations), the bid is ${Math.round(bid * 100)}¢`;
         }
       }
-      // the take-profit (Paper: bought in the first 5 minutes; Spicy Sniper and Market Player: every buy): sell when the bid reaches the target, which follows what has been learned
+      // the take-profit (Paper: bought in the first 5 minutes; Spicy Sniper: every buy): sell when the bid reaches the target, which follows what has been learned
       if (!why && g.tp && this.tp && this.tp.params.on && left > 20_000) {
         const target = this.tp.targetFor(g.entry);
         if (target !== null && bid >= target) {
@@ -949,15 +1070,10 @@ export class Trader {
           isTp = true;
         }
       }
-      // Market Player never rides a position into the settlement on purpose: whatever is left is sold at the bid this long before the close
-      if (!why && g.exitSecs !== undefined && left <= g.exitSecs * 1000) {
-        why = `time exit: ${Math.round(left / 1000)}s before the close it sells what is left at ${Math.round(bid * 100)}¢ (bought at ${Math.round(g.entry * 100)}¢)`;
-        isExit = true;
-      }
       // the waiting stage: the stop is hit. It sells after the confirm time (a thin book can flash a low bid for a moment), and with the chart check on it
       // watches the chart meanwhile: while the chart clearly turns back toward the position's side it holds off the sale (at most 30 s, never once the bid
       // is 10¢ under the stop); while the chart keeps moving against it, it sells at once without waiting out the confirm time
-      if (why && !isTp && !isExit && !isTrend) {
+      if (why && !isTp && !isTrend) {
         g.belowSince ??= now;
         const ch = this.base.stopChart ? this.chartRead(g, rt) : null;
         g.chart = ch ?? undefined;
@@ -991,7 +1107,7 @@ export class Trader {
       const pr = tradeProfit({ contracts: g.contracts, buyPrice: g.entry, endPrice: bid, buyFee, sellFee });
       this.recordSell({ kind: "sell", at: now, mode: "paper", asset: g.asset, ticker, side: g.side, contracts: g.contracts, price: bid, buyAt: g.buyAt, feeUsd: sellFee, reason: why, pnlUsd: pr.netUsd });
       this.snj.sold(ticker, { at: now, price: bid, reason: why, sellFee });
-      this.tp?.exited(ticker, isTp ? "take-profit" : isExit ? "time-exit" : "stop-loss", bid, now, isTrend);
+      this.tp?.exited(ticker, isTp ? "take-profit" : "stop-loss", bid, now, isTrend);
       this.stoppedTickers.add(ticker);
       this.guards.delete(ticker);
     }
@@ -1040,9 +1156,9 @@ export class Trader {
     const base = { at: this.now(), mode: "live" as const, asset: g.asset, ticker: g.ticker, side: g.side, tier: "no-edge" as const, requested: left, limitPrice: floor };
     try {
       const net = await client.netYesPosition(g.ticker);
-      const held = Math.floor(g.side === "YES" ? net : -net);
-      const n = Math.min(left, held);
-      if (n < 1) {
+      const held = Math.floor((g.side === "YES" ? net : -net) * 100 + 1e-6) / 100; // partial contracts are held in hundredths
+      const n = Math.round(Math.min(left, held) * 100) / 100;
+      if (n < 0.01) {
         // nothing of it left on the account (sold elsewhere, or already settled): the guard is done
         this.guards.delete(g.ticker);
         return;
@@ -1059,7 +1175,7 @@ export class Trader {
         const pr = tradeProfit({ contracts: g.contracts, buyPrice: g.entry, endPrice: avg, buyFee, sellFee });
         this.recordSell({ kind: "sell", at: this.now(), mode: "live", asset: g.asset, ticker: g.ticker, side: g.side, contracts: g.contracts, price: avg, buyAt: g.buyAt, feeUsd: sellFee, reason: why, pnlUsd: pr.netUsd });
         this.snj.sold(g.ticker, { at: this.now(), price: avg, reason: why, sellFee });
-        this.tp?.exited(g.ticker, why.startsWith("take-profit") ? "take-profit" : why.startsWith("time exit") ? "time-exit" : "stop-loss", avg, this.now(), why.startsWith("stop-loss (trend)"));
+        this.tp?.exited(g.ticker, why.startsWith("take-profit") ? "take-profit" : "stop-loss", avg, this.now(), why.startsWith("stop-loss (trend)"));
         this.stoppedTickers.add(g.ticker);
         this.guards.delete(g.ticker);
       } else {
@@ -1082,7 +1198,7 @@ export class Trader {
     const same = g && g.mode === "live";
     const contracts = (same ? g.contracts : 0) + filled;
     const entry = same ? (g.entry * g.contracts + avg * filled) / contracts : avg;
-    this.guards.set(ticker, { mode: "live", ticker, asset, side, contracts, entry, stopBid: this.stopAt(entry, stop.noStop && same && !g.noStop ? Math.max(0.01, entry - (g.entry - g.stopBid)) : stop.stopBid), closeMs: stop.closeMs, buyAt: same ? g.buyAt : at, thesis: stop.thesis ?? (same ? g.thesis : undefined), tp: stop.tp || (same ? g.tp : undefined), ...(stop.noStop && (!same || g.noStop) ? { noStop: true } : {}), ...((stop.exitSecs ?? (same ? g.exitSecs : undefined)) !== undefined ? { exitSecs: stop.exitSecs ?? (same ? g.exitSecs : undefined) } : {}) });
+    this.guards.set(ticker, { mode: "live", ticker, asset, side, contracts, entry, stopBid: this.stopAt(entry, stop.noStop && same && !g.noStop ? Math.max(0.01, entry - (g.entry - g.stopBid)) : stop.stopBid), closeMs: stop.closeMs, buyAt: same ? g.buyAt : at, thesis: stop.thesis ?? (same ? g.thesis : undefined), tp: stop.tp || (same ? g.tp : undefined), ...(stop.noStop && (!same || g.noStop) ? { noStop: true } : {}) });
   }
 
   /**
@@ -1118,12 +1234,13 @@ export class Trader {
 
   /** The Snipers queue their buys directly: the same gate, applied to the queue. */
   private applyGate(queue: { row: PlanRow; ticker: string; symbol: string; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx }[], mode: TradeMode) {
-    if (!this.deps.sniper || !queue.length) return;
+    if (!this.deps.sniper || this.deps.sniper === "gambler" || !queue.length) return;
     const keep: typeof queue = [];
     for (const q of queue) {
       const v = q.row.side ? this.gateVerdict(q.symbol, q.ticker, q.row.side, q.plan.expectedAvg, q.ctx.secs, q.ctx.closeMs, mode) : { block: null, note: null };
       if (v.block) {
         q.row.state = "blocked";
+        q.row.step = "gate";
         q.row.reason = v.block;
         continue;
       }
@@ -1173,7 +1290,7 @@ export class Trader {
     const wait = g.belowSince === undefined ? null : { sinceSec: (now - g.belowSince) / 1000, heldSec: g.heldSince === undefined ? null : (now - g.heldSince) / 1000, maxSec: CHART_HOLD_MAX_SEC, confirmSec: this.base.stopHoldSec, verdict: g.chart?.verdict ?? null, move: g.chart?.move ?? null };
     const trendOn = this.base.stopTrend && this.base.stopLoss && !g.noStop;
     const tr = trendOn ? this.trendRead(g, this.deps.getAsset(g.asset)) : null;
-    return { stopBid: g.noStop || !this.base.stopLoss || trendOn ? null : this.stopAt(g.entry, g.stopBid), trend: trendOn ? { moves: this.base.stopTrendMoves, secs: TREND_STOP_SECS, move60: tr?.move60 ?? null, move15: tr?.move15 ?? null } : null, takeBid, bid: q ? (g.side === "YES" ? q.bidYes : q.bidNo) : null, entry: g.entry, chart: this.base.stopChart, wait, exitSecs: g.exitSecs ?? null };
+    return { stopBid: g.noStop || !this.base.stopLoss || trendOn ? null : this.stopAt(g.entry, g.stopBid), trend: trendOn ? { moves: this.base.stopTrendMoves, secs: TREND_STOP_SECS, move60: tr?.move60 ?? null, move15: tr?.move15 ?? null } : null, takeBid, bid: q ? (g.side === "YES" ? q.bidYes : q.bidNo) : null, entry: g.entry, chart: this.base.stopChart, wait };
   }
 
   spentToday(mode: "paper" | "live"): number {
@@ -1204,6 +1321,25 @@ export class Trader {
     this.lastDecision = {};
   }
 
+  /**
+   * Move cash to Kalshi's crypto shard, the only cash crypto orders can use. It comes from the shard holding the most cash; nothing leaves your account.
+   * Only ever called when you press the button (and confirm).
+   */
+  async moveToCryptoShard(amountUsd: number): Promise<{ movedUsd: number; fromShard: number; transferId: string | null }> {
+    if (!this.client) throw new Error("connect your Kalshi API key first");
+    await this.refreshAccount();
+    const shards = this.snapshot?.shardCashUsd;
+    if (!shards) throw new Error("Kalshi did not report the cash on each shard, so nothing was moved");
+    const from = Object.entries(shards).map(([i, v]) => ({ i: Number(i), v })).filter((x) => x.i !== CRYPTO_SHARD).sort((a, b) => b.v - a.v)[0];
+    if (!from || from.v < 0.01) throw new Error("there is no cash on another shard to move: all of it is already on the crypto shard");
+    const amt = Math.floor(Math.min(amountUsd, from.v) * 100) / 100;
+    if (!(amt >= 0.01)) throw new Error("the amount must be at least $0.01");
+    const r = await this.client.moveCash(amt, from.i, CRYPTO_SHARD, randomUUID());
+    // Kalshi processes the transfer shortly after: read the account again in a moment
+    setTimeout(() => void this.refreshAccount(), 1500);
+    return { movedUsd: amt, fromShard: from.i, transferId: r.transferId };
+  }
+
   /** Pull cash, positions and resting orders from the account. Never throws. */
   async refreshAccount(): Promise<void> {
     if (!this.client || this.refreshing) return;
@@ -1232,7 +1368,7 @@ export class Trader {
     return this.accountViewFor(this.mode === "paper" ? "paper" : this.mode === "live" ? "live" : this.client ? "live" : "paper");
   }
 
-  accountViewFor(which: "paper" | "live"): AccountView | null {
+  accountViewFor(which: "paper" | "live", sizing = false): AccountView | null {
     const now = this.now();
     if (which === "paper") {
       const pa = this.deps.paperAccount?.();
@@ -1249,18 +1385,27 @@ export class Trader {
       return { source: "paper", balanceUsd: PAPER_EQUITY_USD - deployed, cashUsd: PAPER_EQUITY_USD - deployed, equityUsd: PAPER_EQUITY_USD, deployedUsd: deployed, positions: 0, resting: 0, ageMs: 0 };
     }
     const s = this.snapshot;
+    // real money sizes exactly like paper: the same starting amount plus what its real trades have made or lost, whatever the account's balance
+    // (the real cash only caps an order the account cannot pay for; see execute)
+    const la = this.deps.liveAccount?.();
+    if (la && sizing) {
+      const start = this.deps.paperStartUsd?.() ?? PAPER_EQUITY_USD;
+      const equity = start + la.realizedUsd;
+      const cash = Math.max(0, equity - la.atWorkUsd);
+      return { source: "live", balanceUsd: s?.balanceUsd ?? null, cashUsd: cash, equityUsd: equity, deployedUsd: la.atWorkUsd, positions: la.open + la.pending, resting: s ? s.resting.length : 0, ageMs: s ? now - s.fetchedAt : 0, realizedUsd: la.realizedUsd, marked: false, startUsd: start };
+    }
     if (!s || s.balanceUsd === null) return null;
     const exposure = s.positions.reduce((a, p) => a + p.exposureUsd, 0);
     const committed = s.resting.reduce((a, r) => a + r.committedUsd, 0);
     const marked = s.portfolioUsd !== undefined && s.portfolioUsd !== null;
     const held = marked ? (s.portfolioUsd as number) : exposure;
-    return { source: "live", balanceUsd: s.balanceUsd, cashUsd: Math.max(0, s.balanceUsd - committed), equityUsd: s.balanceUsd + held, deployedUsd: held + committed, positions: s.positions.length, resting: s.resting.length, ageMs: now - s.fetchedAt, realizedUsd: null, marked };
+    return { source: "live", balanceUsd: s.balanceUsd, cashUsd: Math.max(0, s.balanceUsd - committed), equityUsd: s.balanceUsd + held, deployedUsd: held + committed, positions: s.positions.length, resting: s.resting.length, ageMs: now - s.fetchedAt, realizedUsd: null, marked, cryptoCashUsd: s.shardCashUsd ? (s.shardCashUsd[CRYPTO_SHARD] ?? 0) : null, ...(s.shardCashUsd ? { shardCashUsd: s.shardCashUsd } : {}) };
   }
 
   /** What the account already says about one market: money at work, and which side it leans (positions + your resting orders). */
   private marketState(ticker: string, mode: "paper" | "live") {
     const led = this.ledger.get(`${mode}:${ticker}`);
-    let exposure = led?.spentUsd ?? 0;
+    const exposure = led?.spentUsd ?? 0;
     let side: Side | null = led?.side ?? null;
     let conflict: string | null = null;
     if (mode === "live" && this.snapshot) {
@@ -1268,11 +1413,9 @@ export class Trader {
       const rest = this.snapshot.resting.filter((r) => r.ticker === ticker);
       const bull = rest.some((r) => r.intent === "bullish");
       const bear = rest.some((r) => r.intent === "bearish");
-      if (pos) {
-        exposure = Math.max(exposure, pos.exposureUsd);
-        side = pos.net > 0 ? "YES" : "NO";
-      }
-      exposure += rest.reduce((a, r) => a + r.committedUsd, 0);
+      // money at work stays the trader's own buys, exactly as in paper (the account also holds other traders' and your own positions);
+      // the account only decides which side is held, because Kalshi cannot hold both sides of one market
+      if (pos) side = side ?? (pos.net > 0 ? "YES" : "NO");
       if (bull && bear) conflict = "your resting orders on this market point both ways; leaving it alone";
       else if (bull || bear) {
         const rs: Side = bull ? "YES" : "NO";
@@ -1303,38 +1446,24 @@ export class Trader {
     const rows: PlanRow[] = [];
     const queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx; sn?: SniperMeta }[] = [];
 
-    const live = planMode === "live";
-    const age = this.snapshot ? this.now() - this.snapshot.fetchedAt : Infinity;
-    if (live && age > ACCOUNT_MAX_AGE_MS) {
-      const why = this.accountError ? `cannot read the account (${this.accountError})` : "waiting for the first account read";
-      this.plan = [{ asset: "ALL", ticker: "", state: "waiting", reason: `not buying: ${why}` }];
-      this.lastDecision = { all: this.plan[0].reason };
-      return;
-    }
-    const acct = this.accountViewFor(planMode);
+    const acct = this.accountViewFor(planMode, true);
     if (!acct) {
       this.plan = [{ asset: "ALL", ticker: "", state: "waiting", reason: "account balance unknown; not buying" }];
+      this.noteDecisions(this.plan);
       this.lastDecision = { all: this.plan[0].reason };
       return;
     }
 
     const symbols = this.cfg.assets.length ? this.cfg.assets : this.deps.listAssets();
     const cands: { symbol: string; ticker: string; c: Extract<Candidate, { ok: true }>; book: NonNullable<ReturnType<Collector["bookFor"]>>; secs: number; ctx: TradeCtx }[] = [];
-    const market = this.deps.sniper === "market";
-    if (market) this.hist.prune(this.now());
     for (const symbol of symbols) {
       const rt = this.deps.getAsset(symbol);
       if (!rt) continue;
       const sig0 = rt.engine.signal;
       const m = rt.engine.contract?.market;
       if (!sig0 || !m) {
-        rows.push({ asset: symbol, ticker: m?.ticker ?? "", state: "waiting", reason: sig0?.headline ?? "waiting for data" });
+        rows.push({ step: "data", asset: symbol, ticker: m?.ticker ?? "", state: "waiting", reason: sig0?.headline ?? "waiting for data" });
         continue;
-      }
-      // Market Player keeps every market's prices as they come in (also while OFF), so "the contract has been rising" can be measured when a move comes
-      if (market) {
-        const b0 = rt.collector.bookFor(m.ticker);
-        if (b0) this.hist.add(m.ticker, { t: b0.fetchedAt, ...this.quotes(b0) });
       }
       // The shared 15-minute clock: an old market still loaded just after the window rolls over is never traded, and time left comes from the wall clock.
       let sig = sig0;
@@ -1342,16 +1471,16 @@ export class Trader {
         const closeAt = Date.parse(m.closeTime);
         const gate = windowGate(this.now(), closeAt);
         if (gate) {
-          rows.push({ asset: symbol, ticker: m.ticker, state: "waiting", reason: gate });
+          rows.push({ step: "clock", asset: symbol, ticker: m.ticker, state: "waiting", reason: gate });
           continue;
         }
         sig = { ...sig0, secondsToClose: Math.min(sig0.secondsToClose, (closeAt - this.now()) / 1000) };
       }
-      // A sudden move (a dip) is not "free profit": wait until the projection has caught up with it. (Not for Market Player: a sudden move is what it buys, and it does not use the projection.)
-      if (this.deps.dipGuard && !market) {
+      // A sudden move (a dip) is not "free profit": wait until the projection has caught up with it.
+      if (this.deps.dipGuard) {
         const g = this.dipGuard(rt, sig);
         if (g) {
-          rows.push({ asset: symbol, ticker: m.ticker, state: "waiting", reason: g, secondsToClose: sig.secondsToClose });
+          rows.push({ step: "dip", asset: symbol, ticker: m.ticker, state: "waiting", reason: g, secondsToClose: sig.secondsToClose });
           continue;
         }
       }
@@ -1361,19 +1490,18 @@ export class Trader {
       const note0 = this.describe(rt, sig);
       const pUse = sig.p;
       let predNote: string | null = null;
-      // (Market Player has its own rule for a market it has already sold in this window: see tryMarket)
-      if (!market && this.stoppedTickers.has(m.ticker)) {
+      if (this.stoppedTickers.has(m.ticker)) {
         const tookProfit = this.sells.filter((s) => s.ticker === m.ticker).at(-1)?.reason.startsWith("take-profit");
-        rows.push({ asset: symbol, ticker: m.ticker, state: "at-target", reason: tookProfit ? "its take-profit already sold this window's position: not bought again" : "stopped out of this window by its stop-loss: not bought again", secondsToClose: sig.secondsToClose });
+        rows.push({ step: "done", asset: symbol, ticker: m.ticker, state: "at-target", reason: tookProfit ? "its take-profit already sold this window's position: not bought again" : "stopped out of this window by its stop-loss: not bought again", secondsToClose: sig.secondsToClose });
         continue;
       }
       if (this.deps.sniper) {
-        if (book) (this.deps.sniper === "sniper2" ? this.trySniper2 : market ? this.tryMarket : this.deps.sniper === "amalgam" ? this.tryAmalgam : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
-        else rows.push({ asset: symbol, ticker: m.ticker, state: "waiting", reason: "no fresh order book", secondsToClose: sig.secondsToClose });
+        if (book) (this.deps.sniper === "sniper2" ? this.trySniper2 : this.deps.sniper === "amalgam" ? this.tryAmalgam : this.deps.sniper === "gambler" ? this.tryGambler : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
+        else rows.push({ step: "book", asset: symbol, ticker: m.ticker, state: "waiting", reason: "no fresh order book", secondsToClose: sig.secondsToClose });
         continue;
       }
       if (Math.abs(pUse - 0.5) < 0.03) {
-        rows.push({ asset: symbol, ticker: m.ticker, state: "no-call", reason: "the prediction is too close to 50/50 to act on", secondsToClose: sig.secondsToClose });
+        rows.push({ step: "call", asset: symbol, ticker: m.ticker, state: "no-call", reason: "the prediction is too close to 50/50 to act on", secondsToClose: sig.secondsToClose });
         continue;
       }
       const predSide: Side = pUse >= 0.5 ? "YES" : "NO";
@@ -1387,7 +1515,7 @@ export class Trader {
       if (fav !== null && sig.side && conf < SUPER_CONF) {
         const favSide = edge.side === sig.side ? fav : -fav;
         if (favSide < -0.1) {
-          rows.push({ asset: symbol, ticker: m.ticker, state: "blocked", side: edge.side, reason: `the price is on the wrong side of the line right now (${Math.abs(favSide).toFixed(1)} standard deviations): not buying a reversal unless ${Math.round(SUPER_CONF * 100)}%+ sure (this is ${(conf * 100).toFixed(0)}%)`, secondsToClose: sig.secondsToClose });
+          rows.push({ step: "side", asset: symbol, ticker: m.ticker, state: "blocked", side: edge.side, reason: `the price is on the wrong side of the line right now (${Math.abs(favSide).toFixed(1)} standard deviations): not buying a reversal unless ${Math.round(SUPER_CONF * 100)}%+ sure (this is ${(conf * 100).toFixed(0)}%)`, secondsToClose: sig.secondsToClose });
           continue;
         }
       }
@@ -1396,12 +1524,12 @@ export class Trader {
       const c = evaluateCandidate({ cfg: this.cfg, lean, edge, winProb, secondsToClose: sig.secondsToClose, book, equityUsd: acct.equityUsd, marketExposureUsd: ms.exposure, heldSide: ms.side, conflict: ms.conflict });
       if (!c.ok) {
         const atTarget = /already at the target/.test(c.reason);
-        rows.push({ asset: symbol, ticker: m.ticker, state: atTarget ? "at-target" : "blocked", side: edge.side, reason: c.reason, secondsToClose: sig.secondsToClose, winProb });
+        rows.push({ step: "edge", asset: symbol, ticker: m.ticker, state: atTarget ? "at-target" : "blocked", side: edge.side, reason: c.reason, secondsToClose: sig.secondsToClose, winProb });
       } else if (book) {
         // Learned lessons: do not repeat a situation that has statistically lost money before.
         const lesson = this.deps.learner?.check({ asset: symbol, tier: c.hasEdge ? "edge" : "no-edge", price: c.price, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0 });
         if (lesson?.veto) {
-          rows.push({ asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: lesson.reasons[0], secondsToClose: sig.secondsToClose, winProb });
+          rows.push({ step: "lessons", asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: lesson.reasons[0], secondsToClose: sig.secondsToClose, winProb });
         } else {
           const raw = sig.pRaw ?? sig.p;
           const note = note0;
@@ -1409,11 +1537,11 @@ export class Trader {
           // The playbook: rules written after earlier mistakes. A rule can block this buy or shrink it.
           const cons = this.deps.learner?.consult({ asset: symbol, side: c.side, tier: c.hasEdge ? "edge" : "no-edge", price: c.price, secs: sig.secondsToClose, favSigma: sig.favSigma ?? null, agree: sig.agree ?? 0, patterns: note.patterns.map((p) => p.name), ticker: m.ticker, closeMs });
           if (cons?.skip) {
-            rows.push({ asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: `lesson ${cons.skip.id} applied: ${cons.skip.text} (learned because ${cons.skip.because})`, secondsToClose: sig.secondsToClose, winProb });
+            rows.push({ step: "lessons", asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: `lesson ${cons.skip.id} applied: ${cons.skip.text} (learned because ${cons.skip.because})`, secondsToClose: sig.secondsToClose, winProb });
           } else {
             const gv = this.gateVerdict(symbol, m.ticker, c.side, c.price, sig.secondsToClose, closeMs, mode);
             if (gv.block) {
-              rows.push({ asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: gv.block, secondsToClose: sig.secondsToClose, winProb });
+              rows.push({ step: "gate", asset: symbol, ticker: m.ticker, state: "blocked", side: c.side, reason: gv.block, secondsToClose: sig.secondsToClose, winProb });
               continue;
             }
             let cc = predNote ? { ...c, reason: `${c.reason.replace(/: model /, ": prediction record ")}. ${predNote}` } : c;
@@ -1437,19 +1565,20 @@ export class Trader {
       planned.add(x.symbol);
       const bp = buildBuy(x.c.side, x.c.winProb, pl.spendUsd, x.book, this.cfg, x.c.hasEdge);
       if (bp.action === "skip") {
-        rows.push({ asset: x.symbol, ticker: x.ticker, state: "blocked", side: x.c.side, reason: bp.reason, secondsToClose: x.secs, winProb: x.c.winProb });
+        rows.push({ step: "size", asset: x.symbol, ticker: x.ticker, state: "blocked", side: x.c.side, reason: bp.reason, secondsToClose: x.secs, winProb: x.c.winProb });
         continue;
       }
-      const row: PlanRow = { asset: x.symbol, ticker: x.ticker, state: "will-buy", side: x.c.side, contracts: bp.contracts, limitPrice: bp.limitPrice, expectedAvg: bp.expectedAvg, costUsd: bp.costUsd, tier: x.c.tier, winProb: x.c.winProb, secondsToClose: x.secs, reason: x.c.reason };
+      const row: PlanRow = { step: "buy", asset: x.symbol, ticker: x.ticker, state: "will-buy", side: x.c.side, contracts: bp.contracts, limitPrice: bp.limitPrice, expectedAvg: bp.expectedAvg, costUsd: bp.costUsd, tier: x.c.tier, winProb: x.c.winProb, secondsToClose: x.secs, reason: x.c.reason };
       rows.push(row);
       queue.push({ row, ticker: x.ticker, symbol: x.symbol, c: x.c, book: x.book, plan: bp, ctx: x.ctx });
     }
-    for (const x of cands) if (!planned.has(x.symbol)) rows.push({ asset: x.symbol, ticker: x.ticker, state: "blocked", side: x.c.side, reason: "wants to buy but the account-wide limit or cash is used up", secondsToClose: x.secs, winProb: x.c.winProb });
+    for (const x of cands) if (!planned.has(x.symbol)) rows.push({ step: "cash", asset: x.symbol, ticker: x.ticker, state: "blocked", side: x.c.side, reason: "wants to buy but the account-wide limit or cash is used up", secondsToClose: x.secs, winProb: x.c.winProb });
 
     this.applyGate(queue, mode);
     const order: Record<PlanRow["state"], number> = { ordering: 0, "will-buy": 0, cooling: 0, "at-target": 1, blocked: 2, "no-call": 3, waiting: 4 };
     rows.sort((a, b) => order[a.state] - order[b.state] || (b.costUsd ?? 0) - (a.costUsd ?? 0));
     this.plan = rows;
+    this.noteDecisions(rows);
     this.lastDecision = {};
     for (const r of rows) this.lastDecision[r.asset] = r.reason;
 
@@ -1481,9 +1610,17 @@ export class Trader {
 
   private async execute(mode: "paper" | "live", asset: string, ticker: string, d: { side: Side; contracts: number; limitPrice: number; expectedAvg?: number }, tier: LogEntry["tier"], reason: string, book: NonNullable<ReturnType<Collector["bookFor"]>>, ctx: TradeCtx, sn?: SniperMeta) {
     const base = { at: this.now(), mode, asset, ticker, side: d.side, tier, requested: d.contracts, limitPrice: d.limitPrice } as const;
+    book = await this.freshBook(asset, ticker, book);
     if (mode === "paper") {
+      // the same rule as a real order: if the price ran away from the plan, the buy is not made ("not chasing it")
+      const ask0 = askLadder(book, d.side)[0]?.price;
+      if (ask0 === undefined || ask0 > d.limitPrice + 1e-9) {
+        this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "blocked", note: ask0 === undefined ? `nobody was selling ${d.side} any more when the order went out: not bought` : `price moved from about ${centsFine(d.expectedAvg ?? d.limitPrice)} to ${centsFine(ask0)} before the order went out (limit ${centsFine(d.limitPrice)}): not chasing it` });
+        return;
+      }
       const lad = askLadder(book, d.side).filter((l) => l.price <= d.limitPrice + 1e-9);
-      const f = fillCost(lad, d.contracts);
+      const f0 = fillCost(lad, d.contracts);
+      const f = { ...f0, filled: Math.round(f0.filled * 100) / 100 }; // no floating-point dust in the contract count
       // a stop-loss under every held buy, when the stop-loss option is on
       // a trader with a take-profit also sets one (Paper: buys in the first 5 minutes; Spicy Sniper: every buy, never above 99¢) and watches every buy to learn the best target
       const track = !!this.tp && f.filled > 0 && f.avgPrice !== null;
@@ -1491,40 +1628,33 @@ export class Trader {
       const tpAt = track ? this.tp!.targetFor(f.avgPrice!, ctx.secs) : null;
       const tpOn = tpAt !== null;
       const stopOn = this.cfg.stopLoss && f.filled > 0 && f.avgPrice !== null;
-      // a Market Player buy is always guarded, even with its stop-loss and take-profit off: whatever is left is sold before the close
-      const mpOn = this.deps.sniper === "market" && f.filled > 0 && f.avgPrice !== null;
       // a top-up of a market that already has a guard always joins it (one guard: average price, ALL contracts), so the sale at the stop or target covers every contract
       const joinStop = !stopOn && !tpOn && f.filled > 0 && this.guards.get(ticker)?.mode === "paper";
-      const stop = stopOn || tpOn || mpOn ? { stopBid: stopOn ? this.stopAt(f.avgPrice!, sn ? sn.stopBid : stopFor(f.avgPrice!)) : 0, closeMs: ctx.closeMs, ...(sn && sn.thesis !== false ? { thesis: { strike: sn.strike } } : {}), ...(tpOn ? { tp: true } : {}), ...(stopOn ? {} : { noStop: true }), ...(mpOn ? { exitSecs: MP.exitSecs } : {}) } : joinStop ? { stopBid: 0, closeMs: ctx.closeMs, noStop: true } : undefined;
-      const label = [stopOn ? this.stopWords(stop!.stopBid) : "", tpOn ? `take-profit at ${Math.round(tpAt! * 100)}¢` : "", joinStop ? "added to the protected position already open here" : "", mpOn ? `what is left is sold ${MP.exitSecs}s before the close` : ""].filter(Boolean).join(", ");
+      const stop = stopOn || tpOn ? { stopBid: stopOn ? this.stopAt(f.avgPrice!, sn ? sn.stopBid : stopFor(f.avgPrice!)) : 0, closeMs: ctx.closeMs, ...(sn && sn.thesis !== false ? { thesis: { strike: sn.strike } } : {}), ...(tpOn ? { tp: true } : {}), ...(stopOn ? {} : { noStop: true }) } : joinStop ? { stopBid: 0, closeMs: ctx.closeMs, noStop: true } : undefined;
+      const label = [stopOn ? this.stopWords(stop!.stopBid) : "", tpOn ? `take-profit at ${Math.round(tpAt! * 100)}¢` : "", joinStop ? "added to the protected position already open here" : ""].filter(Boolean).join(", ");
       this.record({ ...base, filled: f.filled, avgPrice: f.avgPrice, feeUsd: null, orderId: "paper", status: f.fully ? "filled" : f.filled > 0 ? "partial" : "nofill", note: stop ? `PAPER (${label}): ${reason}` : `PAPER: ${reason}`, ...(stop ? { stop } : {}) });
       if (stop && f.avgPrice !== null) {
         const g = this.guards.get(ticker);
         // top-ups of the same window share one guard (average price, total contracts)
         const contracts = (g?.contracts ?? 0) + f.filled;
         const entry = g ? (g.entry * g.contracts + f.avgPrice * f.filled) / contracts : f.avgPrice;
-        this.guards.set(ticker, { mode: "paper", ticker, asset, side: d.side, contracts, entry, stopBid: joinStop && g && !g.noStop ? this.stopAt(entry, Math.max(0.01, entry - (g.entry - g.stopBid))) : this.stopAt(entry, sn ? sn.stopBid : stopFor(entry)), closeMs: ctx.closeMs, buyAt: g?.buyAt ?? base.at, thesis: g?.thesis ?? (sn && sn.thesis !== false ? { strike: sn.strike } : undefined), tp: stop.tp || g?.tp, ...(stop.noStop && (!g || g.noStop) ? { noStop: true } : {}), ...((stop.exitSecs ?? g?.exitSecs) !== undefined ? { exitSecs: stop.exitSecs ?? g?.exitSecs } : {}) });
+        this.guards.set(ticker, { mode: "paper", ticker, asset, side: d.side, contracts, entry, stopBid: joinStop && g && !g.noStop ? this.stopAt(entry, Math.max(0.01, entry - (g.entry - g.stopBid))) : this.stopAt(entry, sn ? sn.stopBid : stopFor(entry)), closeMs: ctx.closeMs, buyAt: g?.buyAt ?? base.at, thesis: g?.thesis ?? (sn && sn.thesis !== false ? { strike: sn.strike } : undefined), tp: stop.tp || g?.tp, ...(stop.noStop && (!g || g.noStop) ? { noStop: true } : {}) });
       }
       if (track) this.tp!.open({ at: base.at, mode: "paper", asset, ticker, side: d.side, contracts: f.filled, entry: f.avgPrice!, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, levelCents: tpOn ? tpLevel : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}) });
       if (sn && f.filled > 0) this.council?.bought(ticker);
-      if (sn && f.filled > 0 && f.avgPrice !== null) this.snj.open({ at: base.at, mode: "paper", asset, ticker, side: d.side, contracts: f.filled, entry: f.avgPrice, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}), tpBid: tpAt, why: sn.why, checks: sn.checks, favSigma: sn.favSigma, pSide: sn.pSide, tightest: sn.tightest, ...(sn.exitPlan ? { exitPlan: sn.exitPlan } : {}), ...(sn.trend ? { trend: sn.trend } : {}) });
+      if (sn && f.filled > 0 && f.avgPrice !== null) this.snj.open({ at: base.at, mode: "paper", asset, ticker, side: d.side, contracts: f.filled, entry: f.avgPrice, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}), tpBid: tpAt, why: sn.why, checks: sn.checks, favSigma: sn.favSigma, pSide: sn.pSide, tightest: sn.tightest });
       this.learnFrom(base, f.filled, f.avgPrice, null, ctx, d);
       return;
     }
     const client = this.client;
     if (!client) return;
     try {
-      // Price it from the book as it is right now (the plan is up to a second old): never pay more than 2¢ above the current ask, and do not chase a price that ran away.
-      let limitPrice = d.limitPrice;
-      const freshBook = this.deps.getAsset(asset)?.collector.bookFor(ticker);
-      const freshAsk = freshBook ? askLadder(freshBook, d.side)[0]?.price : undefined;
-      if (freshAsk !== undefined) {
-        if (freshAsk > d.limitPrice + 1e-9) {
-          this.cooldown.delete(`live:${ticker}`);
-          this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "blocked", note: `price moved from about ${Math.round((d.expectedAvg ?? d.limitPrice) * 100)}¢ to ${Math.round(freshAsk * 100)}¢ before the order went out (limit ${Math.round(d.limitPrice * 100)}¢): not chasing it` });
-          return;
-        }
-        limitPrice = Math.min(d.limitPrice, Math.round((freshAsk + 0.02) * 100) / 100);
+      // exactly the paper rule: the plan's own limit, and no buy when the price ran away from it or nobody is selling any more ("not chasing it")
+      const limitPrice = d.limitPrice;
+      const freshAsk = askLadder(book, d.side)[0]?.price;
+      if (freshAsk === undefined || freshAsk > d.limitPrice + 1e-9) {
+        this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "blocked", note: freshAsk === undefined ? `nobody was selling ${d.side} any more when the order went out: not bought` : `price moved from about ${centsFine(d.expectedAvg ?? d.limitPrice)} to ${centsFine(freshAsk)} before the order went out (limit ${centsFine(d.limitPrice)}): not chasing it` });
+        return;
       }
       // Re-check against the account: never reduce an opposite-side position (that would be a sale). A fresh account read (under 6 s old) is trusted; an older one costs a call.
       const snap = this.snapshot;
@@ -1534,23 +1664,67 @@ export class Trader {
         this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "blocked", note: `account holds ${net > 0 ? "YES" : "NO"} here; buying ${d.side} would reduce it (selling), so skipped` });
         return;
       }
-      const r = await client.placeBuy({ ticker, side: d.side, contracts: d.contracts, limitPrice, clientOrderId: randomUUID() });
+      // exactly the paper order goes out, whatever the balance. Only when Kalshi refuses it for lack of cash is it sent once more at the size the cash
+      // covers, counted the way Kalshi counts it (every contract at the full limit price, plus the fee)
+      const send = (k: number) => client.placeBuy({ ticker, side: d.side, contracts: k, limitPrice, clientOrderId: randomUUID() });
+      let n = d.contracts;
+      let r!: Awaited<ReturnType<typeof send>>; // set by the first send, the send after a move, or the cash-sized retry
+      try {
+        r = await send(n);
+      } catch (e0) {
+        let e: unknown = e0;
+        const short = (x: unknown) => x instanceof TradeError && /insufficient[_ ]balance/i.test(`${x.message} ${x.body}`);
+        if (!short(e)) throw e;
+        // the setting is on: move the shortfall to the crypto shard (as the Kalshi app does by itself) and send the very same order again
+        if (this.cfg.autoShard && client.ensureShardCash) {
+          const need = n * limitPrice + orderFee(n, limitPrice) + 0.01;
+          const mv = await client.ensureShardCash(need, CRYPTO_SHARD, randomUUID).catch((err: unknown) => ({ error: err instanceof Error ? err.message : String(err) }));
+          if ("movedUsd" in mv && mv.movedUsd > 0) {
+            const moved = ` (moved ${mv.movedUsd.toFixed(2)} from Kalshi shard ${mv.fromShard} to the crypto shard first)`;
+            try {
+              r = await send(n);
+              reason = reason + moved;
+              e = null;
+            } catch (e2) {
+              if (!short(e2)) throw e2;
+              e = e2;
+              reason = reason + moved;
+            }
+          } else if ("error" in mv) reason = `${reason} (could not move cash to the crypto shard: ${mv.error})`;
+        }
+      if (e) {
+        await this.refreshAccount();
+        // only the cash on Kalshi's crypto shard counts for a crypto order (the total can sit on another shard)
+        const view = this.accountViewFor("live");
+        const cash = view?.cryptoCashUsd ?? view?.cashUsd ?? 0;
+        const where = view && view.cryptoCashUsd != null && (view.balanceUsd ?? 0) - view.cryptoCashUsd >= 0.01 ? `; only ${view.cryptoCashUsd.toFixed(2)} of your ${(view.balanceUsd ?? 0).toFixed(2)} is on Kalshi's crypto shard, the only cash crypto orders can use: move it there with "Move cash to the crypto shard" in the Account panel, or switch on moving it automatically in Options` : "";
+        const step = qtyStep(this.cfg.partial);
+        let k = Math.min(n - step, roundQty(cash / (limitPrice * 1.02 + 0.0001), this.cfg.partial));
+        while (k >= step && k * limitPrice + orderFee(k, limitPrice) > cash + 1e-9) k = roundQty(k - step, this.cfg.partial);
+        if (k < step) {
+          this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "error", note: `sent the paper order of ${n} at up to ${Math.round(limitPrice * 100)}¢; Kalshi refused it: insufficient balance (cash ${cash.toFixed(2)} does not cover even ${this.cfg.partial ? "0.01 of a" : "one"} contract${where})` });
+          return;
+        }
+        reason = `${reason} (Kalshi refused the paper size of ${n}: insufficient balance; sent ${k}, what the cash ${cash.toFixed(2)} covers${where})`;
+        n = k;
+        r = await send(n);
+      }
+      }
       // a real stop-loss under every held buy when the stop-loss option is on: it is sold if the stop is hit
       const track = !!this.tp && r.filled > 0 && r.avgPrice !== null;
       const tpLevel = this.tp ? this.tp.levelCents() : 0;
       const tpAt = track ? this.tp!.targetFor(r.avgPrice!, ctx.secs) : null;
       const tpOn = tpAt !== null;
       const stopOn = this.cfg.stopLoss && r.filled > 0 && r.avgPrice !== null;
-      const mpOn = this.deps.sniper === "market" && r.filled > 0 && r.avgPrice !== null;
       const joinStop = !stopOn && !tpOn && r.filled > 0 && this.guards.get(ticker)?.mode === "live";
-      const stop = stopOn || tpOn || mpOn ? { stopBid: stopOn ? this.stopAt(r.avgPrice!, sn ? sn.stopBid : stopFor(r.avgPrice!)) : 0, closeMs: ctx.closeMs, ...(sn && sn.thesis !== false ? { thesis: { strike: sn.strike } } : {}), ...(tpOn ? { tp: true } : {}), ...(stopOn ? {} : { noStop: true }), ...(mpOn ? { exitSecs: MP.exitSecs } : {}) } : joinStop ? { stopBid: 0, closeMs: ctx.closeMs, noStop: true } : undefined;
-      const label = [stopOn ? this.stopWords(stop!.stopBid) : "", tpOn ? `take-profit at ${Math.round(tpAt! * 100)}¢` : "", joinStop ? "added to the protected position already open here" : "", mpOn ? `what is left is sold ${MP.exitSecs}s before the close` : ""].filter(Boolean).join(", ");
-      this.record({ ...base, filled: r.filled, avgPrice: r.avgPrice, feeUsd: r.feePaid, orderId: r.orderId, status: r.filled >= d.contracts ? "filled" : r.filled > 0 ? "partial" : "nofill", note: stop ? `LIVE (${label}): ${reason}` : reason, ...(stop ? { stop } : {}) });
+      const stop = stopOn || tpOn ? { stopBid: stopOn ? this.stopAt(r.avgPrice!, sn ? sn.stopBid : stopFor(r.avgPrice!)) : 0, closeMs: ctx.closeMs, ...(sn && sn.thesis !== false ? { thesis: { strike: sn.strike } } : {}), ...(tpOn ? { tp: true } : {}), ...(stopOn ? {} : { noStop: true }) } : joinStop ? { stopBid: 0, closeMs: ctx.closeMs, noStop: true } : undefined;
+      const label = [stopOn ? this.stopWords(stop!.stopBid) : "", tpOn ? `take-profit at ${Math.round(tpAt! * 100)}¢` : "", joinStop ? "added to the protected position already open here" : ""].filter(Boolean).join(", ");
+      this.record({ ...base, requested: n, filled: r.filled, avgPrice: r.avgPrice, feeUsd: r.feePaid, orderId: r.orderId, status: r.filled >= n ? "filled" : r.filled > 0 ? "partial" : "nofill", note: stop ? `LIVE (${label}): ${reason}` : reason, ...(stop ? { stop } : {}) });
       if (track) this.tp!.open({ at: base.at, mode: "live", asset, ticker, side: d.side, contracts: r.filled, entry: r.avgPrice!, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, levelCents: tpOn ? tpLevel : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}) });
       if (stop && r.avgPrice !== null) this.addLiveGuard(ticker, asset, d.side, r.filled, r.avgPrice, base.at, stop);
       this.learnFrom(base, r.filled, r.avgPrice, r.feePaid, ctx, d);
       if (sn && r.filled > 0) this.council?.bought(ticker);
-      if (sn && r.filled > 0 && r.avgPrice !== null) this.snj.open({ at: base.at, mode: "live", asset, ticker, side: d.side, contracts: r.filled, entry: r.avgPrice, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stop ? stop.stopBid : null, tpBid: tpAt, why: sn.why, checks: sn.checks, favSigma: sn.favSigma, pSide: sn.pSide, tightest: sn.tightest, ...(sn.exitPlan ? { exitPlan: sn.exitPlan } : {}), ...(sn.trend ? { trend: sn.trend } : {}) });
+      if (sn && r.filled > 0 && r.avgPrice !== null) this.snj.open({ at: base.at, mode: "live", asset, ticker, side: d.side, contracts: r.filled, entry: r.avgPrice, secsLeft: ctx.secs, closeMs: ctx.closeMs, stopBid: stopOn && !this.base.stopTrend ? stop!.stopBid : null, ...(stopOn && this.base.stopTrend ? { stopTrend: this.base.stopTrendMoves } : {}), tpBid: tpAt, why: sn.why, checks: sn.checks, favSigma: sn.favSigma, pSide: sn.pSide, tightest: sn.tightest });
       void this.refreshAccount();
     } catch (e) {
       const msg = e instanceof TradeError ? `${e.message}: ${e.body}` : e instanceof Error ? e.message : String(e);
@@ -1598,50 +1772,56 @@ export class Trader {
    *  - settled: Kalshi has confirmed the result.
    */
   /**
-   * Copy a paper trade with real money (one buy, never a sell). It buys the same contract (same market and side) when that can be filled; when it cannot
-   * (the window closed or is about to, nobody is offering it, or it is above 99¢) it buys the cheapest contract of the same side that can be filled right
-   * now. The size is the paper trade's, cut down to what the account's cash and the order book allow. `execute: false` only says what it would do.
+   * "Copy with real money": one real buy of EXACTLY the contract of the paper trade (the same market and the same side). The number of contracts may be
+   * cut to your cash and to what the order book offers, but it never buys another market or another coin: when that market can't be bought right now,
+   * it says why and buys nothing.
    */
   async copyReal(o: { ticker: string; side: Side; contracts: number }, execute: boolean) {
     if (!this.client) throw new Error("connect your Kalshi API key first");
     if (this.deps.learning?.()) throw new Error("Machine Learning mode is on: real-money trading is disabled");
     const now = this.now();
-    const open: { asset: string; ticker: string; book: NonNullable<ReturnType<Collector["bookFor"]>>; ask: number; secs: number }[] = [];
-    for (const sym of this.deps.listAssets()) {
-      const m = this.deps.getAsset(sym)?.engine.contract?.market;
-      if (!m) continue;
-      const closeMs = Date.parse(m.closeTime);
-      const secs = (closeMs - now) / 1000;
-      if (windowGate(now, closeMs) !== null || secs < this.cfg.minSecondsLeft) continue;
-      const book = this.deps.getAsset(sym)!.collector.bookFor(m.ticker);
-      const best = book ? askLadder(book, o.side)[0] : undefined;
-      if (!book || !best || best.price > 0.99) continue;
-      open.push({ asset: sym, ticker: m.ticker, book, ask: best.price, secs });
+    // the coin whose current market is this exact ticker
+    const sym = this.deps.listAssets().find((a) => this.deps.getAsset(a)?.engine.contract?.market?.ticker === o.ticker);
+    if (!sym) throw new Error(`that market (${o.ticker}) is no longer open: its window has ended, so it can't be copied. Nothing was bought.`);
+    const rt = this.deps.getAsset(sym)!;
+    const m = rt.engine.contract!.market!;
+    const closeMs = Date.parse(m.closeTime);
+    const secs = (closeMs - now) / 1000;
+    if (windowGate(now, closeMs) !== null) throw new Error(`that market (${o.ticker}) is not this window's market any more, so it can't be copied. Nothing was bought.`);
+    if (secs < COPY_MIN_SECS) throw new Error(`that market (${sym}, ${o.ticker}) closes in ${Math.max(0, Math.round(secs))}s: too late to copy (it needs ${COPY_MIN_SECS}s). Nothing was bought.`);
+    // the newest prices: a book more than a few seconds old is fetched again first
+    let book = rt.collector.bookFor(o.ticker);
+    if (!book || now - book.fetchedAt > COPY_BOOK_MAX_AGE_MS) {
+      await (rt.collector as { refreshBook?: () => Promise<unknown> }).refreshBook?.().catch(() => false);
+      book = rt.collector.bookFor(o.ticker) ?? book;
     }
-    const exact = open.find((x) => x.ticker === o.ticker);
-    const pick = exact ?? open.slice().sort((a, b) => a.ask - b.ask)[0];
-    if (!pick) throw new Error("no contract of that side can be filled right now (no open market with an offer at 99¢ or less and enough time left)");
+    const best = book ? askLadder(book, o.side)[0] : undefined;
+    if (!book || !best) throw new Error(`nobody is selling ${o.side} on ${sym} (${o.ticker}) right now, so it can't be copied. Nothing was bought.`);
+    if (best.price > 0.99) throw new Error(`${o.side} on ${sym} (${o.ticker}) costs ${Math.round(best.price * 100)}¢: nothing left to win. Nothing was bought.`);
+    const pick = { asset: sym, ticker: o.ticker, book, ask: best.price, secs };
     const limit = Math.min(0.99, Math.round((pick.ask + 0.03) * 100) / 100);
     const lad = askLadder(pick.book, o.side).filter((l) => l.price <= limit + 1e-9);
     const offered = lad.reduce((a, l) => a + l.size, 0);
     await this.refreshAccount();
     const cash = this.accountViewFor("live")?.cashUsd ?? 0;
-    let n = Math.min(Math.max(1, Math.floor(o.contracts)), this.cfg.maxContractsPerOrder, Math.floor(offered));
+    const pt = this.cfg.partial;
+    const step = qtyStep(pt);
+    let n = roundQty(Math.min(Math.max(step, o.contracts), this.cfg.maxContractsPerOrder, offered), pt);
     const cost = (k: number) => {
       const f = fillCost(lad, k);
       return f.filled * (f.avgPrice ?? 0) + orderFee(f.filled, f.avgPrice ?? 0);
     };
-    while (n >= 1 && cost(n) > cash) n--;
-    if (n < 1) throw new Error(`not enough cash for even one contract (cash ${cash.toFixed(2)}, the cheapest is ${Math.round(pick.ask * 100)}¢ plus fee)`);
+    while (n >= step && cost(n) > cash) n = roundQty(n - step, pt);
+    if (n < step) throw new Error(`not enough cash for even ${pt ? "0.01 of a" : "one"} contract (cash ${cash.toFixed(2)}, the cheapest is ${Math.round(pick.ask * 100)}¢ plus fee)`);
     const f = fillCost(lad, n);
     const plan = {
-      kind: exact ? ("exact" as const) : ("cheapest" as const),
-      reason: exact ? "the same contract is open and can be filled" : `the same contract can't be filled (${open.length ? "it is not open with an offer and enough time left" : "no market is open"}), so this is the cheapest ${o.side} contract that can be: ${pick.asset}`,
+      kind: "exact" as const,
+      reason: `the same contract: ${o.side} on ${pick.asset} (${pick.ticker})`,
       asset: pick.asset,
       ticker: pick.ticker,
       side: o.side,
       contracts: n,
-      wanted: Math.floor(o.contracts),
+      wanted: roundQty(o.contracts, pt),
       ask: pick.ask,
       limitPrice: limit,
       estAvgPrice: f.avgPrice ?? pick.ask,
@@ -1678,7 +1858,7 @@ export class Trader {
     for (const e of this.log) {
       if (e.filled <= 0 || e.avgPrice === null) continue;
       if (e.mode === "paper" && e.at < since) continue;
-      // one market can be bought, sold and bought again in a window (Market Player): a buy belongs to the sale whose stretch (the first buy of its
+      // one market can be bought, sold and bought again in a window: a buy belongs to the sale whose stretch (the first buy of its
       // guard up to the sale) contains it, as in the ledger; buys after the last sale are the position that is still open
       const sale = this.sells.find((x) => x.ticker === e.ticker && x.mode === e.mode && e.at >= x.buyAt && e.at <= x.at);
       const k = `${e.mode}:${e.ticker}:${sale ? sale.at : "open"}`;

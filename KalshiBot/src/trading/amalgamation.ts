@@ -4,8 +4,7 @@ import { readJsonSafe, writeAtomic } from "../persist/atomic.ts";
 
 /**
  * AMALGAMATION: the trader that is a combination of all the others. It has its own mind about which way a coin's price will end (the model's chance,
- * nudged by the coin's trend over the last minute), but before it buys it asks every other trader (Paper, Sniper, Sniper 2, Spicy Sniper, Market
- * Player) whether that trade is a good one by that trader's own way of thinking. Each trader's answer counts for as much as Amalgamation has learned
+ * nudged by the coin's trend over the last minute), but before it buys it asks every other trader (Paper, Sniper, Sniper 2, Spicy Sniper) whether that trade is a good one by that trader's own way of thinking. Each trader's answer counts for as much as Amalgamation has learned
  * to trust it. It buys when the trusted share of "good trade" answers reaches what it needs ("most of them" to start with: half the trust).
  *
  * It learns from its mistakes in two ways, after every window it had a call in (bought or not):
@@ -45,11 +44,10 @@ export const AM = {
 };
 
 export const ADVISERS: { key: string; name: string }[] = [
-  { key: "paper", name: "Paper" },
+  { key: "paper", name: "Default" },
   { key: "sniper", name: "Sniper" },
   { key: "sniper2", name: "Sniper 2" },
   { key: "spicy", name: "Spicy Sniper" },
-  { key: "market", name: "Market Player" },
 ];
 
 export interface Vote {

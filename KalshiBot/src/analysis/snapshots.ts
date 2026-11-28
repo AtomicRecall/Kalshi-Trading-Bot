@@ -12,7 +12,7 @@ import type { Obs } from "../types.ts";
  * average, and the window settles on its last-minute average (the same rule the bot uses to settle windows itself).
  */
 export type Slicer = (fromT: number, toT: number) => Obs[];
-export type Who = "paper" | "sniper" | "sniper2" | "spicy" | "market" | "amalgam";
+export type Who = "paper" | "sniper" | "sniper2" | "spicy" | "amalgam";
 
 export interface Snapshot {
   /** `${who}:${mode}:${ticker}:${at}` */
