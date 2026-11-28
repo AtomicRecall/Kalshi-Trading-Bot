@@ -3,7 +3,7 @@ import { copyBtn } from "/copy.js";
 import { snapSvg, snapCaption, SHARP_SD, BROAD_MIN } from "/snapchart.js";
 import { gateLine, gateRecent, gateState } from "/gate.js";
 // The journal, at the bottom of the HOW? tab (it was the JOURNAL tab): always reachable (also in Machine Learning mode). One list under PAPER TRADING that combines the journals of Paper, Sniper,
-// Sniper 2, Spicy Sniper and Amalgamation, newest first: what each trade was for, what it cost, what happened, and what to think about next time. Each finished trade also shows
+// Sniper 2 and Spicy Sniper, newest first: what each trade was for, what it cost, what happened, and what to think about next time. Each finished trade also shows
 // its chart snapshot, which can be compared with the most similar past trades; the pattern check at the top looks at the late, high-price buys.
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -13,8 +13,8 @@ const cents = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
 const et = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
 
 let learn = null; // Paper trader: /api/learning/state
-let sn = { sniper: null, sniper2: null, spicy: null, amalgam: null }; // /api/algo/journal?which=
-const SN = [["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"], ["amalgam", "Amalgamation"]];
+let sn = { sniper: null, sniper2: null, spicy: null }; // /api/algo/journal?which=
+const SN = [["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"]];
 const whoName = (w) => (w === "paper" ? "Default" : (SN.find(([k]) => k === w) || [w, w])[1]);
 let err = null;
 let last = "";
@@ -197,13 +197,11 @@ function render() {
     const p = par(k);
     // Spicy Sniper never asks the model for more than 95%
     const minP = k === "spicy" ? Math.min(p ? p.minP : 1, 0.95) : p ? p.minP : 0;
-    // Amalgamation's requirements are its council's (whom it trusts, how much agreement it needs): shown in its panel on PUT THE HOUSE DOWN
-    if (k === "amalgam") return s ? '<div class="small"><b>' + name + "</b>: " + s.trades + " reviewed (" + s.wins + " good), net <b class=\"" + (s.netUsd >= 0 ? "up" : "down") + '">' + sgn(s.netUsd) + "</b> · its own call, bought when enough of the other traders call it a good trade; it learns whom to trust and how much agreement to ask for</div>" : "";
     return s && p ? '<div class="small"><b>' + name + "</b>: " + s.trades + " reviewed (" + s.wins + " good), net <b class=\"" + (s.netUsd >= 0 ? "up" : "down") + '">' + sgn(s.netUsd) + "</b> · needs model " + Math.round(minP * 100) + "%+, " + p.minFav.toFixed(2) + "× distance, stop width ×" + p.stopMult + "</div>" : "";
   }).join("");
   const html =
     '<div class="t small dim">PAPER TRADING <span class="seg" style="margin-left:8px">' + [["all", "All"], ["paper", "Default"], ...SN].map(([k, l]) => '<button data-jf="' + k + '" class="' + (filter === k ? "on" : "") + '">' + l + " (" + counts[k] + ")</button>").join("") + "</span></div>" +
-    '<div class="hd-warn small">Every paper trade of Default, Sniper, Sniper 2, Spicy Sniper and Amalgamation in one list, newest first. Profit is what a trade ended for minus what it cost, after fees; a loss is the whole cost: contracts × price + Kalshi\'s fee. A trade sold early by its stop-loss or take-profit ends at that sale.</div>' +
+    '<div class="hd-warn small">Every paper trade of Default, Sniper, Sniper 2 and Spicy Sniper in one list, newest first. Profit is what a trade ended for minus what it cost, after fees; a loss is the whole cost: contracts × price + Kalshi\'s fee. A trade sold early by its stop-loss or take-profit ends at that sale.</div>' +
     patternBox() +
     knobs +
     (shown.length ? shown.slice(0, 60).map((x) => x.html).join("") : '<div class="small dim" style="margin-top:8px">No trades yet. Start Default, Sniper, Sniper 2, Spicy Sniper or Amalgamation on FAKE MONEY and each trade appears here with what it cost, why it bought, what happened and what it learned.</div>') +

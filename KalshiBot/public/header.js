@@ -7,9 +7,9 @@ const cls = (x) => (x > 0.004 ? "up" : x < -0.004 ? "down" : "dim");
 const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const cents = (x) => (x == null || !isFinite(x) ? "—" : Math.round(x * 100) + "¢");
 
-const TRADERS = [["paper", "📝 Default"], ["sniper", "🎯 Sniper"], ["sniper2", "🎯 Sniper 2"], ["spicy", "🌶️ Spicy Sniper"], ["amalgam", "🧬 Amalgamation"], ["gambler", "🎲 Default Gambler"]];
+const TRADERS = [["paper", "📝 Default"], ["sniper", "🎯 Sniper"], ["sniper2", "🎯 Sniper 2"], ["spicy", "🌶️ Spicy Sniper"], ["gambler", "🎲 Default Gambler"]];
 const LABEL = Object.fromEntries(TRADERS);
-const state = { paper: null, sniper: null, sniper2: null, spicy: null, amalgam: null, gambler: null }; // /api/trade/state and /api/algo/state
+const state = { paper: null, sniper: null, sniper2: null, spicy: null, gambler: null }; // /api/trade/state and /api/algo/state
 let last = "";
 
 async function getJson(url) {
@@ -21,20 +21,19 @@ async function getJson(url) {
 const pollTrade = () => {};
 const pollAlgos = () => Promise.all(TRADERS.map(([k]) => getJson("/api/algo/state?which=" + k).then((j) => { state[k] = j; }).catch(() => {}))).then(() => { paint(); window.dispatchEvent(new CustomEvent("traderstates", { detail: state })); });
 
+// one position: the trader (it stands out), paper or real money (plain text), what it holds and what that cost, and whether the coin is ahead or behind
 function chip(key, p) {
-  // the trader stands out; paper or real money is plain text next to it
   const tag = `<span class="fl-mode">${p.mode === "paper" ? "paper" : "real money"}</span>`;
-  const what = `<b>${esc(p.asset)}</b> <span class="${p.side === "YES" ? "up" : "down"}">${p.side === "YES" ? "▲" : "▼"}${p.side}</span> ×${p.contracts} @${cents(p.avgPrice)}`;
+  const n = Math.round(p.contracts * 100) / 100;
+  const what = `<b>${esc(p.asset)}</b> <span class="${p.side === "YES" ? "up" : "down"}">${p.side === "YES" ? "▲" : "▼"}${p.side}</span> ×${n} @${cents(p.avgPrice)}${p.costUsd != null ? ` <span class="dim">(${usd(p.costUsd)})</span>` : ""}`;
   const who = `<i class="fl-who">${esc(LABEL[key])}</i>`;
-  if (p.phase === "open") {
-    const s = p.standing;
-    const stand = s ? `<span class="${s.ahead ? "up" : "down"}">${s.ahead ? "ahead" : "behind"} ${usd(Math.abs(s.margin), Math.abs(s.margin) < 10 ? 2 : 0)}</span>` : "";
-    const b = p.bidNow;
-    const bid = b && b.ifSoldUsd != null ? ` <span class="dim">sell now</span> <b class="${cls(b.ifSoldUsd)}">${sgn(b.ifSoldUsd)}</b>` : "";
-    return `<span class="fl-p open">${who} ${tag} ${what} ${stand}${bid} <span class="dim mono">${mmss(p.secsLeft || 0)}</span></span>`;
-  }
-  return "";
+  const s = p.standing;
+  const stand = s ? `<span class="${s.ahead ? "up" : "down"}">${s.ahead ? "ahead" : "behind"} ${usd(Math.abs(s.margin), Math.abs(s.margin) < 10 ? 2 : 0)}</span>` : "";
+  return `<span class="fl-p open">${who} ${tag} ${what} ${stand}</span>`;
 }
+// the 15-minute window a position belongs to: when it closes (rounded to the window's boundary)
+const WIN_MS = 900_000;
+const windowClose = (p) => Math.round((Date.now() + (p.secsLeft || 0) * 1000) / WIN_MS) * WIN_MS;
 
 // the loading screen covers the page (nothing can be clicked) until every trader's state has loaded
 let loaded = false;
@@ -65,18 +64,36 @@ function paint() {
   if (!el) return;
   // lifeline.js asks before closing the tab while real money is running (closing the last tab stops the bot)
   window.__realMoneyRunning = TRADERS.some(([k]) => state[k] && state[k].mode === "live");
-  const chips = [];
-  // only positions still open in their window: finished trades waiting for their payout are not shown
-  for (const [k] of TRADERS) for (const p of (state[k] && state[k].positions) || []) if (p.phase === "open") chips.push(chip(k, p));
+  // only positions still open in their window (finished trades waiting for their payout are not shown), grouped by the window they were bought in
+  const groups = new Map();
+  let count = 0;
+  for (const [k] of TRADERS) for (const p of (state[k] && state[k].positions) || []) {
+    if (p.phase !== "open") continue;
+    const w = windowClose(p);
+    if (!groups.has(w)) groups.set(w, []);
+    groups.get(w).push(chip(k, p));
+    count++;
+  }
   ready();
-  const html = chips.length
-    // the positions fill the header column by column: down first, then the next column to the right (scrolls sideways if they do not all fit)
-    ? `<div class="fl-row"><span class="dim small"><b>POSITIONS</b> · ${chips.length} active</span></div><div class="fl-grid">${chips.join("")}</div>`
+  // one box per window, the time left until that window's contracts end in its top left; inside, the positions fill column by column (down, then right)
+  const boxes = [...groups.entries()].sort((a, b) => a[0] - b[0]).map(([w, chips]) => `<div class="fl-win"><div class="fl-win-h"><span class="mono fl-left" data-close="${w}"></span> <span class="dim">left · ${chips.length} position${chips.length === 1 ? "" : "s"}</span></div><div class="fl-grid">${chips.join("")}</div></div>`);
+  const html = count
+    ? `<div class="fl-row"><span class="dim small"><b>POSITIONS</b> · ${count} active</span></div><div class="fl-wins">${boxes.join("")}</div>`
     : '<div class="fl-row"><span class="dim small">No active positions.</span></div>';
-  if (html === last) return;
-  last = html;
-  el.innerHTML = html;
+  if (html !== last) {
+    last = html;
+    el.innerHTML = html;
+  }
+  tickWindows();
 }
+// each window's countdown, every second
+function tickWindows() {
+  for (const el of document.querySelectorAll("#fl .fl-left")) {
+    const s = Math.max(0, (Number(el.dataset.close) - Date.now()) / 1000);
+    el.textContent = mmss(s);
+  }
+}
+setInterval(tickWindows, 1000);
 
 // a click on the positions opens the P&L and balances at the top of the TRADERS tab
 $("#fl").addEventListener("click", () => {

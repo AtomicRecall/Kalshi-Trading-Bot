@@ -12,8 +12,8 @@ const etDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", m
 const resetDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const cls = (x) => (x > 0.004 ? "up" : x < -0.004 ? "down" : "dim");
 const gainTxt = (x) => (Math.abs(x) < 1 ? (x >= 0 ? "+" : "-") + Math.round(Math.abs(x) * 100) + "¢" : sgn(x));
-const WHO = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", amalgam: "Amalgamation", gambler: "Default Gambler" };
-const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️", amalgam: "🧬", gambler: "🎲" };
+const WHO = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", gambler: "Default Gambler" };
+const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️", gambler: "🎲" };
 
 const box = document.createElement("section");
 box.className = "card trade";
@@ -186,7 +186,7 @@ window.addEventListener("envchange", () => { view.env = null; lastList = ""; });
 
 // ---- the P&L graph: every trader's running profit and loss on one chart (settled trades, after fees)
 const LW = window.LightweightCharts;
-const COLORS = { paper: "#5aa2ff", sniper: "#f2b33d", sniper2: "#b388ff", spicy: "#f0616d", amalgam: "#0ac285", gambler: "#ff8a3d" };
+const COLORS = { paper: "#5aa2ff", sniper: "#f2b33d", sniper2: "#b388ff", spicy: "#f0616d", gambler: "#ff8a3d" };
 let chart = null;
 const lines = {};
 let lastGraph = "";

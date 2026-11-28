@@ -6,12 +6,12 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x, d = 2) => (x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "$") + Math.abs(Number(x)).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }));
 const etTime = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
-const NAMES = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", amalgam: "Amalgamation", gambler: "Default Gambler" };
-const ORDER = ["paper", "sniper", "sniper2", "spicy", "amalgam", "gambler"];
+const NAMES = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", gambler: "Default Gambler" };
+const ORDER = ["paper", "sniper", "sniper2", "spicy", "gambler"];
 
 let token = "";
 let st = null; // /api/trade/state (key, risk, options)
-const S = { paper: null, sniper: null, sniper2: null, spicy: null, amalgam: null, gambler: null }; // /api/algo/state?which=
+const S = { paper: null, sniper: null, sniper2: null, spicy: null, gambler: null }; // /api/algo/state?which=
 let paperInfo = null; // /api/paper/state
 let who = sessionStorage.getItem("hdWho") || "paper";
 // the trades section shows a trader's "paper" or "live" trades. It follows what that trader is running (Real money while it runs on real money,
@@ -49,7 +49,6 @@ house.innerHTML = `
   <span class="btn-pair" data-k="sniper"><button id="m-sniper" class="btn both">Sniper (FAKE MONEY)</button><button id="m-sniper-real" class="btn live">Sniper (REAL MONEY)</button></span>
   <span class="btn-pair" data-k="sniper2"><button id="m-s2" class="btn both">Sniper 2 (FAKE MONEY)</button><button id="m-s2-real" class="btn live">Sniper 2 (REAL MONEY)</button></span>
   <span class="btn-pair" data-k="spicy"><button id="m-sp" class="btn spicy">🌶️ Spicy Sniper (FAKE MONEY)</button><button id="m-sp-real" class="btn live">Spicy Sniper (REAL MONEY)</button></span>
-  <span class="btn-pair" data-k="amalgam"><button id="m-am" class="btn amal">🧬 Amalgamation (FAKE MONEY)</button><button id="m-am-real" class="btn live">Amalgamation (REAL MONEY)</button></span>
   <span class="btn-pair" data-k="gambler"><button id="m-gb" class="btn">🎲 Default Gambler (FAKE MONEY)</button><button id="m-gb-real" class="btn live">Default Gambler (REAL MONEY)</button></span>
   <button id="m-stop" class="btn stop">■ Stop all</button>
 </div>
@@ -82,14 +81,6 @@ house.innerHTML = `
   <button id="sc-save" class="btn sm">Save</button>
   <span class="dim">Blank distance = automatic. Applies at once to open protected buys, paper and real.</span>
   <div id="sc-live" class="tp-live"></div>
-</div>
-<div class="hd-sets small" id="hd-amcfg" hidden>
-  <b>Amalgamation's council</b>
-  <label class="chk"><input id="am-auto" type="checkbox"> the needed agreement follows what it learned</label>
-  <label>my own: buy when <input id="am-need" type="number" min="5" max="100" step="5" style="width:64px"> % of the council's trust says good trade</label>
-  <button id="am-save" class="btn sm">Save</button>
-  <span class="dim">Your own share is used while the box is unticked.</span>
-  <div id="am-live" class="tp-live"></div>
 </div>
 <div class="hd-sets small" id="hd-tpcfg" hidden>
   <b id="tp-title">Take-profit (Default)</b>
@@ -142,8 +133,8 @@ $("#traders-body").innerHTML = `
   // the picked trader's own controls: its clock and its two buttons
   const ctrl = $("#trader-ctrl");
   ctrl.append(house.querySelector("#hd-clock"), house.querySelector("#hd-buttons"));
-  // its stop-loss, take-profit and (Amalgamation) council sit at the bottom, under its next orders and attempts
-  $("#trader-risk").append(house.querySelector("#hd-stopcfg"), house.querySelector("#hd-amcfg"), house.querySelector("#hd-tpcfg"));
+  // its stop-loss and take-profit sit at the bottom
+  $("#trader-risk").append(house.querySelector("#hd-stopcfg"), house.querySelector("#hd-tpcfg"));
 }
 
 // ------------------------------------------------------------------ the 15-minute clock (shown in each trader's controls)
@@ -297,11 +288,6 @@ const ABOUT = {
 <li>The bet: up to twice Default's per-market share of the account (at most 30%), growing with how sure the call is: a quarter of that at a lean, all of it from 80% sure.</li>
 <li>Any price up to 98¢, with 3¢ of room for the price to move; never 99¢ or more, where even a right call pays nothing after the fee. No profit-edge limit.</li>
 <li>It follows Default's lessons without teaching them: its bets never change Default's lessons.</li></ul>`,
-  amalgam: `<p><b>🧬 Amalgamation</b> makes its own call, then asks the other four traders whether it is a good trade.</p>
-<ul><li>Its own mind: the model's chance, nudged by the coin's move over the last minute. It needs to be 58%+ sure of a side before it asks anyone.</li>
-<li>It decides from 14 minutes before the close until 1 minute before, and pays between 10¢ and 95¢.</li>
-<li>Each trader's answer counts by how much it trusts that trader. It buys when the trusted share of "good trade" answers reaches what it needs (learned automatically, or your own number in its council settings).</li>
-<li>Every call is remembered with the answers, bought or not, so the results teach it whom to trust and how much agreement to ask for. It holds to the end under the usual stop-loss.</li></ul>`,
 };
 
 // rebuilding big panels every refresh is what makes the page feel slow: only write HTML that changed
@@ -342,10 +328,8 @@ function render() {
   setBtn("#m-s2", m("sniper2") === "paper", "● Sniper 2 (FAKE MONEY) running: click to stop", "Sniper 2 (FAKE MONEY)", false, "");
   setBtn("#m-sp-real", m("spicy") === "live", "● Spicy Sniper (REAL MONEY) running: click to stop", "Spicy Sniper (REAL MONEY)", realOff && m("spicy") !== "live", realTitle);
   setBtn("#m-sp", m("spicy") === "paper", "● 🌶️ Spicy Sniper (FAKE MONEY) running: click to stop", "🌶️ Spicy Sniper (FAKE MONEY)", false, "");
-  setBtn("#m-am-real", m("amalgam") === "live", "● Amalgamation (REAL MONEY) running: click to stop", "Amalgamation (REAL MONEY)", realOff && m("amalgam") !== "live", realTitle);
   setBtn("#m-gb-real", m("gambler") === "live", "● Default Gambler (REAL MONEY) running: click to stop", "Default Gambler (REAL MONEY)", realOff && m("gambler") !== "live", realTitle);
   setBtn("#m-gb", m("gambler") === "paper", "● 🎲 Default Gambler (FAKE MONEY) running: click to stop", "🎲 Default Gambler (FAKE MONEY)", false, "");
-  setBtn("#m-am", m("amalgam") === "paper", "● 🧬 Amalgamation (FAKE MONEY) running: click to stop", "🧬 Amalgamation (FAKE MONEY)", false, "");
 
   const p = st.riskPreset;
   const risk = $("#c-risk");
@@ -383,39 +367,8 @@ function render() {
     $("#sc-thesis").hidden = !(who === "sniper" || who === "spicy");
   }
   renderStopLive(sa, who);
-  // Amalgamation asks the model for nothing of Sniper's and learns no stop width: its stop is the ordinary one for the price paid
-  if (sa && sa.amalgam && sa.snLearn && $("#sc-live").children.length >= 2) {
-    const sm = sa.snLearn.summary;
-    $("#sc-live").children[0].innerHTML = 'Right now: <b class="tp-now">the ordinary stop</b> for the price paid (35% of the price below it, never closer than 6¢ or further than 30¢), or your own distance above.';
-    $("#sc-live").children[1].textContent = sm.trades + " trades reviewed, " + sm.wins + " good, net " + (sm.netUsd >= 0 ? "+" : "-") + usd(Math.abs(sm.netUsd)) + ". Its stop is not learned; what it learns is whom to trust and how much agreement to ask for (the council panel below).";
-  }
   // the trend stop is on: say so above what the price stop has learned (which is not in use meanwhile)
   if (sa && sa.stopCfg && sa.stopCfg.stopTrend && $("#sc-live")) $("#sc-live").insertAdjacentHTML("afterbegin", '<div>Right now: <b class="tp-now">trend stop</b>: it sells when the coin moves ' + sa.stopCfg.stopTrendMoves + ' of its one-minute moves against the position in 60 s and is still moving that way. <span class="dim">The price distance below is not used while this is on.</span></div>');
-  // Amalgamation's council: how much agreement it needs, how much it trusts each trader, and what its calls taught it
-  const amBox = $("#hd-amcfg");
-  amBox.hidden = !(sa && sa.amalgam);
-  if (!amBox.hidden) {
-    const A = sa.amalgam;
-    const pc = (x) => Math.round(x * 100) + "%";
-    if (!amBox.contains(document.activeElement)) {
-      $("#am-auto").checked = !!A.auto;
-      $("#am-need").value = String(Math.round(A.manualNeed * 100));
-    }
-    const verdictTxt = { "good-buy": "bought, won", "bad-buy": "bought, lost", "good-skip": "skipped a loser", "bad-skip": "skipped a winner", unknown: "no result" };
-    const trustRows = A.advisers.map((v) => "<tr><td><b>" + esc(v.name) + '</b></td><td><b class="tp-now">' + pc(v.trust) + "</b></td><td class=\"dim\">" + (v.n ? "right " + v.right + " of " + v.n + " answers · said good trade " + v.saidGood + " times" : "no answers scored yet: starts at 50%") + "</td></tr>").join("");
-    const bars = A.learning.trades ? '<table class="small tp-table"><tr>' + A.learning.table.map((x) => '<td class="' + (Math.abs(x.need - A.learnedNeed) < 0.02 ? "now" : "") + '">' + pc(x.need) + '<br><b class="' + (x.avgCents >= 0 ? "up" : "down") + '">' + (x.avgCents >= 0 ? "+" : "") + x.avgCents.toFixed(1) + "¢</b></td>").join("") + "</tr></table>" : "";
-    const done = A.cases.filter((c) => c.result);
-    const caseRow = (c) => '<div class="small">' + esc(c.asset) + " " + esc(c.side) + " @ " + cents(c.ask) + " · " + pc(c.share) + " of the trust (needed " + pc(c.need) + ') · <b class="' + (c.result.verdict === "good-buy" || c.result.verdict === "good-skip" ? "up" : c.result.verdict === "unknown" ? "dim" : "down") + '">' + verdictTxt[c.result.verdict] + "</b>" + (c.result.change ? ' <span class="up">· ' + esc(c.result.change) + "</span>" : "") + '<div class="dim">' + c.result.lines.map(esc).join(" ") + "</div></div>";
-    const s = A.summary;
-    setHtml($("#am-live"),
-      "<div>Right now: it buys when <b class=\"tp-now\">" + pc(A.need) + "</b> of the council's trust says <b>good trade</b> " + (A.auto ? '<span class="dim">(learned automatically; starts at ' + pc(A.rules.needStart) + ", moves between " + pc(A.rules.needMin) + " and " + pc(A.rules.needMax) + ")</span>" : '<span class="dim">(your own; the learned value is ' + pc(A.learnedNeed) + ")</span>") + "</div>" +
-      '<div class="dim">Its own mind first has to be ' + pc(A.rules.minP) + "+ sure of a side (the model's chance, nudged by the coin's last-minute trend). Then every other trader is asked whether that is a good trade; each answer counts for the trust below.</div>" +
-      '<table class="small"><tbody>' + trustRows + "</tbody></table>" +
-      '<div class="dim">' + (A.learning.trades >= A.learning.needs ? "Learning from its last " + A.learning.trades + " calls: average profit per call (a call it would not have bought counts as 0) at each needed share:" : s.calls + " calls so far, " + s.reviewed + " finished. It starts moving the needed share after " + A.learning.needs + " finished calls; each trader's trust moves with every finished call.") + "</div>" + bars +
-      (s.reviewed ? '<div class="small">Bought and won <b class="up">' + s.goodBuys + '</b> · bought and lost <b class="down">' + s.badBuys + '</b> · skipped a loser <b class="up">' + s.goodSkips + '</b> · skipped a winner <b class="down">' + s.badSkips + "</b></div>" : "") +
-      (A.log.length ? '<div class="small">Latest changes: ' + A.log.slice(0, 3).map((x) => pc(x.from) + "→" + pc(x.to) + " (" + esc(x.why) + ")").join(" · ") + "</div>" : "") +
-      (done.length ? '<div class="dim small" style="margin-top:6px">Every call (' + done.length + ' finished, newest first; scroll for more):</div><div class="hd-scroll tp-recent">' + done.map(caseRow).join("") + "</div>" : ""));
-  }
   // the take-profit panel of a trader that has one: Paper (first-5-minute buys) or Spicy Sniper (every buy, never above 99¢)
   const tpBox = $("#hd-tpcfg");
   tpBox.hidden = !(sa && sa.tp);
@@ -599,13 +552,11 @@ $("#m-paper").addEventListener("click", () => toggle("paper", "paper"));
 $("#m-sniper").addEventListener("click", () => toggle("sniper", "paper"));
 $("#m-s2").addEventListener("click", () => toggle("sniper2", "paper"));
 $("#m-sp").addEventListener("click", () => toggle("spicy", "paper"));
-$("#m-am").addEventListener("click", () => toggle("amalgam", "paper"));
 $("#m-gb").addEventListener("click", () => toggle("gambler", "paper"));
 $("#m-paper-real").addEventListener("click", () => toggle("paper", "live"));
 $("#m-sniper-real").addEventListener("click", () => toggle("sniper", "live"));
 $("#m-s2-real").addEventListener("click", () => toggle("sniper2", "live"));
 $("#m-sp-real").addEventListener("click", () => toggle("spicy", "live"));
-$("#m-am-real").addEventListener("click", () => toggle("amalgam", "live"));
 $("#m-gb-real").addEventListener("click", () => toggle("gambler", "live"));
 $("#m-stop").addEventListener("click", async () => {
   try { await postJson("/api/algo/mode", { which: ORDER, mode: "off" }); await api("/api/trade/stop", {}).catch(() => {}); say(""); pollAll(); } catch (e) { say(e.message); }
@@ -617,13 +568,6 @@ $("#sc-save").addEventListener("click", async () => {
     if (sa && sa.tp && sa.tp.rules && sa.tp.rules.stopLearning) await postJson("/api/algo/config", { which: who, stopAuto: $("#sc-auto").checked });
     await postJson("/api/algo/config", { which: who, stopCents: cents === "" ? null : Number(cents), stopHoldSec: Number($("#sc-hold").value || 0), stopTrend: $("#sc-trend").checked, stopTrendMoves: Number($("#sc-tmoves").value || 1.5), ...(who === "sniper" || who === "spicy" ? { thesisStop: $("#sc-th").checked, thesisSd: Number($("#sc-sd").value) } : {}) });
     say("Stop-loss settings saved for " + NAMES[who] + ".");
-    await pollAll();
-  } catch (e) { say(e.message); }
-});
-$("#am-save").addEventListener("click", async () => {
-  try {
-    await postJson("/api/algo/config", { which: "amalgam", amAuto: $("#am-auto").checked, amNeed: Number($("#am-need").value) });
-    say("Amalgamation's council settings saved.");
     await pollAll();
   } catch (e) { say(e.message); }
 });

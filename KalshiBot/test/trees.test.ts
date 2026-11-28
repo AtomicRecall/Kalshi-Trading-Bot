@@ -47,13 +47,6 @@ test("every plan row names the step of its trader's decision tree where it stopp
       await u.tick();
       assert.equal(u.plan[0].step, "sure");
     } finally { unsure.done(); }
-    // Amalgamation: stopped at the council, with each trader's answer on the row
-    const stub = (key: string, name: string, good: boolean) => ({ key, name, trader: { opinion: () => ({ good, why: "because" }) } as any });
-    const am = late.mk({ sniper: "amalgam", sniperJournalPath: join(late.dir, "am.json"), councilPath: join(late.dir, "c.json"), advisers: () => [stub("paper", "Paper", false), stub("sniper", "Sniper", false), stub("sniper2", "Sniper 2", true), stub("spicy", "Spicy Sniper", false)] });
-    await am.tick();
-    assert.equal(am.plan[0].step, "council");
-    assert.equal(am.plan[0].votes!.length, 4);
-    assert.deepEqual(am.plan[0].votes!.map((v) => v.good), [false, false, true, false]);
     // Paper: a 98.5% call at 91¢ gets through to a buy
     const pa = late.mk({});
     await pa.tick();

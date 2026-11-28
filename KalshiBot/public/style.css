@@ -630,3 +630,19 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .fl-grid { display: grid; grid-auto-flow: column; grid-template-rows: repeat(3, auto); grid-auto-columns: max-content; gap: 4px 10px; align-content: start; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain; padding-bottom: 2px; }
 .fl-grid .fl-p { white-space: nowrap; }
 @media (max-width: 640px) { .fl-grid { grid-auto-flow: row; grid-template-rows: none; grid-auto-columns: auto; } .fl-grid .fl-p { white-space: normal; } .top > .fl { overflow-y: auto; } }
+
+/* header positions: one faint white box per 15-minute window, its countdown in the top left, the positions inside column by column */
+.fl-wins { display: flex; gap: 8px; align-items: flex-start; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain; padding-bottom: 2px; }
+.fl-win { flex: 0 0 auto; background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .14); border-radius: 10px; padding: 3px 6px 5px; }
+:root[data-theme="light"] .fl-win { background: rgba(0, 0, 0, .035); border-color: rgba(0, 0, 0, .12); }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .fl-win { background: rgba(0, 0, 0, .035); border-color: rgba(0, 0, 0, .12); } }
+.fl-win-h { font-size: 11px; margin-bottom: 3px; }
+.fl-win-h .fl-left { font-weight: 800; color: var(--text); }
+.fl-win .fl-grid { grid-template-rows: repeat(2, auto); overflow: visible; }
+@media (max-width: 640px) { .fl-wins { flex-direction: column; } .fl-win .fl-grid { grid-template-rows: none; } }
+
+/* the Machine Learning button sits under the DEMO / REAL switch */
+.env-ml { display: inline-flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.env-ml .envswitch { justify-content: center; }
+.env-ml .btn.ml { margin: 0; padding: 3px 8px; font-size: 11px; white-space: nowrap; }
+.env-ml .envswitch button { flex: 1; }

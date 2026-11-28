@@ -37,10 +37,10 @@ const REAL_PHRASE = "USE REAL KALSHI";
 
 /** One ledger per environment, readable at any time whichever environment the server is running (they only read that environment's saved order log). */
 const ledgers = new Map<string, Ledger>();
-type Who = "paper" | "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler";
-const LEDGER_FILES: Record<Who, [string, string]> = { paper: ["trades.jsonl", "ledger-results.json"], sniper: ["trades-sniper.jsonl", "ledger-results-sniper.json"], sniper2: ["trades-sniper2.jsonl", "ledger-results-sniper2.json"], spicy: ["trades-spicy.jsonl", "ledger-results-spicy.json"], amalgam: ["trades-amalgam.jsonl", "ledger-results-amalgam.json"], gambler: ["trades-gambler.jsonl", "ledger-results-gambler.json"] };
-const whoOf = (v: string | null): Who => (v === "sniper" || v === "sniper2" || v === "spicy" || v === "amalgam" || v === "gambler" ? v : "paper");
-/** Each trader (Paper, Sniper, Sniper 2, Spicy Sniper, Amalgamation) has its own order log, so its own ledger. */
+type Who = "paper" | "sniper" | "sniper2" | "spicy" | "gambler";
+const LEDGER_FILES: Record<Who, [string, string]> = { paper: ["trades.jsonl", "ledger-results.json"], sniper: ["trades-sniper.jsonl", "ledger-results-sniper.json"], sniper2: ["trades-sniper2.jsonl", "ledger-results-sniper2.json"], spicy: ["trades-spicy.jsonl", "ledger-results-spicy.json"], gambler: ["trades-gambler.jsonl", "ledger-results-gambler.json"] };
+const whoOf = (v: string | null): Who => (v === "sniper" || v === "sniper2" || v === "spicy" || v === "gambler" ? v : "paper");
+/** Each trader (Default, Sniper, Sniper 2, Spicy Sniper, Default Gambler) has its own order log, so its own ledger. */
 function ledgerFor(envName: "demo" | "prod", who: Who = "paper"): Ledger {
   if (current.envName === envName) return current.algo(who)!.ledger;
   const dir = current.envName === envName ? current.dataDir : envName === "demo" ? join(ROOT, "data") : join(ROOT, "data", "prod");
@@ -57,7 +57,7 @@ function ledgerFor(envName: "demo" | "prod", who: Who = "paper"): Ledger {
   return l;
 }
 /** Which reset slot each trader's P&L uses. */
-const RESET_KEY: Record<Who, PaperAccountName> = { paper: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", amalgam: "amalgam", gambler: "gambler" };
+const RESET_KEY: Record<Who, PaperAccountName> = { paper: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", gambler: "gambler" };
 /** The P&L resets of an environment: the running one's, or (read from its data folder, a few seconds at most old) the other one's. */
 const otherResets = new Map<string, { at: number; r: PaperResets }>();
 function resetsFor(envName: "demo" | "prod"): PaperResets {
@@ -164,11 +164,11 @@ const server = createServer(async (req, res) => {
       const bad = tradeGuard(req, true, SWITCH_TOKEN);
       if (bad) return json(403, { error: bad });
       const body = await readJson(req);
-      const map: Record<string, PaperAccountName | "all"> = { paper: "house", house: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", amalgam: "amalgam", gambler: "gambler", all: "all" };
+      const map: Record<string, PaperAccountName | "all"> = { paper: "house", house: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", gambler: "gambler", all: "all" };
       const which = map[String(body.which)];
-      if (!which) return json(400, { error: "which must be paper, sniper, sniper2, spicy, amalgam, gambler or all" });
+      if (!which) return json(400, { error: "which must be paper, sniper, sniper2, spicy, gambler or all" });
       const envName: "demo" | "prod" = body.env === "prod" ? "prod" : body.env === "demo" ? "demo" : current.envName === "prod" ? "prod" : "demo";
-      const whos: Who[] = which === "all" ? ["paper", "sniper", "sniper2", "spicy", "amalgam", "gambler"] : [(Object.keys(RESET_KEY) as Who[]).find((w) => RESET_KEY[w] === which)!];
+      const whos: Who[] = which === "all" ? ["paper", "sniper", "sniper2", "spicy", "gambler"] : [(Object.keys(RESET_KEY) as Who[]).find((w) => RESET_KEY[w] === which)!];
       const archived: Partial<Record<PaperAccountName, number>> = {};
       for (const w of whos) archived[RESET_KEY[w]] = ledgerFor(envName, w).entries().filter((e) => e.mode === "live").length;
       const r = resetsFor(envName);
@@ -181,21 +181,21 @@ const server = createServer(async (req, res) => {
       const bad = tradeGuard(req, true, SWITCH_TOKEN);
       if (bad) return json(403, { error: bad });
       const body = await readJson(req);
-      const map: Record<string, "house" | "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler" | "all"> = { paper: "house", house: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", amalgam: "amalgam", gambler: "gambler", all: "all" };
+      const map: Record<string, "house" | "sniper" | "sniper2" | "spicy" | "gambler" | "all"> = { paper: "house", house: "house", sniper: "sniper", sniper2: "sniper2", spicy: "spicy", gambler: "gambler", all: "all" };
       const which = map[String(body.which)];
-      if (!which) return json(400, { error: "which must be paper, sniper, sniper2, spicy, amalgam, gambler or all" });
+      if (!which) return json(400, { error: "which must be paper, sniper, sniper2, spicy, gambler or all" });
       const count = (l: { entries: () => { mode: string }[] }) => l.entries().filter((e) => e.mode === "paper").length;
       // the Ledger tab may be showing the other environment: its own data folder keeps its resets
       const envName: "demo" | "prod" = body.env === "prod" ? "prod" : body.env === "demo" ? "demo" : current.envName === "prod" ? "prod" : "demo";
       if (envName !== current.envName) {
         const led = (w: Who) => count(ledgerFor(envName, w));
-        resetsFor(envName).reset(which, { house: led("paper"), sniper: led("sniper"), sniper2: led("sniper2"), spicy: led("spicy"), amalgam: led("amalgam"), gambler: led("gambler") });
+        resetsFor(envName).reset(which, { house: led("paper"), sniper: led("sniper"), sniper2: led("sniper2"), spicy: led("spicy"), gambler: led("gambler") });
         otherResets.delete(envName === "demo" ? join(ROOT, "data") : join(ROOT, "data", "prod"));
         return json(200, { ok: true, env: envName });
       }
-      current.resets.reset(which, { house: count(current.ledger), sniper: count(current.sniperLedger), sniper2: count(current.sniper2Ledger), spicy: count(current.spicyLedger), amalgam: count(current.amalgamLedger), gambler: count(current.gamblerLedger) });
+      current.resets.reset(which, { house: count(current.ledger), sniper: count(current.sniperLedger), sniper2: count(current.sniper2Ledger), spicy: count(current.spicyLedger), gambler: count(current.gamblerLedger) });
       // only the trader(s) whose paper P&L was reset start their plan over
-      for (const [w, t] of [["house", current.trader], ["sniper", current.sniper], ["sniper2", current.sniper2], ["spicy", current.spicy], ["amalgam", current.amalgam], ["gambler", current.gambler]] as const) if (which === "all" || which === w) t.clearPaperPlan();
+      for (const [w, t] of [["house", current.trader], ["sniper", current.sniper], ["sniper2", current.sniper2], ["spicy", current.spicy], ["gambler", current.gambler]] as const) if (which === "all" || which === w) t.clearPaperPlan();
       return json(200, { ok: true });
     }
 
@@ -230,7 +230,7 @@ const server = createServer(async (req, res) => {
       } catch (e) {
         return json(400, { error: e instanceof Error ? e.message : String(e) });
       }
-      return json(200, { modes: { paper: current.trader.mode, sniper: current.sniper.mode, sniper2: current.sniper2.mode, spicy: current.spicy.mode, amalgam: current.amalgam.mode, gambler: current.gambler.mode } });
+      return json(200, { modes: { paper: current.trader.mode, sniper: current.sniper.mode, sniper2: current.sniper2.mode, spicy: current.spicy.mode, gambler: current.gambler.mode } });
     }
     // ---- copy a paper trade with real money: one buy of exactly the same contract (same market, same side), never another one
     if (url.pathname === "/api/copy-real" && req.method === "POST") {
@@ -264,15 +264,7 @@ const server = createServer(async (req, res) => {
       if (bad) return json(403, { error: bad });
       const body = await readJson(req);
       const target = current.algo(String(body.which))?.trader ?? null;
-      if (!target) return json(400, { error: "which must be paper, sniper, sniper2, spicy, amalgam or gambler" });
-      // Amalgamation's council: how much agreement it needs, and whether that follows what it learned
-      if (target.council && (typeof body.amAuto === "boolean" || "amNeed" in body)) {
-        try {
-          target.council.set({ ...(typeof body.amAuto === "boolean" ? { auto: body.amAuto } : {}), ...("amNeed" in body ? { manualNeed: Number(body.amNeed) / 100 } : {}) });
-        } catch (e) {
-          return json(400, { error: e instanceof Error ? e.message : String(e) });
-        }
-      }
+      if (!target) return json(400, { error: "which must be paper, sniper, sniper2, spicy or gambler" });
       // the take-profit of a trader that has one (Paper, Spicy Sniper)
       if (target.tp && (typeof body.tpOn === "boolean" || typeof body.tpAuto === "boolean" || typeof body.stopAuto === "boolean" || "tpCents" in body)) {
         try {

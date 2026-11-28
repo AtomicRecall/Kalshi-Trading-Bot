@@ -78,9 +78,6 @@ export class Runtime {
   /** "Spicy Sniper": Sniper's brain, but 95% sure is enough, 2.5x the stake, and a take-profit that banks its wins. Paper or real money, own account. */
   spicy: Trader;
   spicyLedger: Ledger;
-  /** Amalgamation: its own call, bought only when enough of the other traders call it a good trade. */
-  amalgam: Trader;
-  amalgamLedger: Ledger;
   /** Default Gambler: Default exactly, except that it bets big on its UP / DOWN call at any price under 99¢ instead of only buying contracts priced right. */
   gambler: Trader;
   gamblerLedger: Ledger;
@@ -165,10 +162,6 @@ export class Runtime {
       this.spicy.snj.params = { ...this.sniper.snj.params };
       this.spicy.snj.save();
     }
-    this.amalgamLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-amalgam.jsonl", "ledger-results-amalgam.json");
-    this.amalgamLedger.paperSince = () => this.resets.amalgam;
-    this.amalgamLedger.liveSince = () => this.resets.live.amalgam;
-    this.amalgam = new Trader({ ...common(), paperSince: () => this.resets.amalgam, sniper: "amalgam", paperAccount: () => this.amalgamLedger.account("paper"), liveAccount: () => this.amalgamLedger.account("live"), logPath: join(o.dataDir, "trades-amalgam.jsonl"), settingsPath: join(o.dataDir, "amalgam-settings.json"), sniperJournalPath: join(o.dataDir, "amalgamjournal.json"), warnGatePath: join(o.dataDir, "warngate-amalgam.json"), councilPath: join(o.dataDir, "amalgam.json"), advisers: () => [{ key: "paper", name: "Default", trader: this.trader }, { key: "sniper", name: "Sniper", trader: this.sniper }, { key: "sniper2", name: "Sniper 2", trader: this.sniper2 }, { key: "spicy", name: "Spicy Sniper", trader: this.spicy }] });
     this.gamblerLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-gambler.jsonl", "ledger-results-gambler.json");
     this.gamblerLedger.paperSince = () => this.resets.gambler;
     this.gamblerLedger.liveSince = () => this.resets.live.gambler;
@@ -224,7 +217,7 @@ export class Runtime {
 
   /** The risk level and whole / partial contracts you set in Options apply to EVERY trader, not only the paper one. */
   syncSettings() {
-    for (const t of [this.sniper, this.sniper2, this.spicy, this.amalgam, this.gambler]) {
+    for (const t of [this.sniper, this.sniper2, this.spicy, this.gambler]) {
       if (t.savedCfg.risk !== this.trader.savedCfg.risk) t.setRisk(this.trader.savedCfg.risk);
       if (t.savedCfg.partial !== this.trader.savedCfg.partial) t.setPartial(this.trader.savedCfg.partial);
       if (t.savedCfg.autoShard !== this.trader.savedCfg.autoShard) t.setAutoShard(this.trader.savedCfg.autoShard);
@@ -241,12 +234,11 @@ export class Runtime {
   }
 
   /** The five algorithms and what each runs on. */
-  algo(name: string): { trader: Trader; ledger: Ledger; resetKey: "house" | "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler" } | null {
+  algo(name: string): { trader: Trader; ledger: Ledger; resetKey: "house" | "sniper" | "sniper2" | "spicy" | "gambler" } | null {
     if (name === "paper") return { trader: this.trader, ledger: this.ledger, resetKey: "house" };
     if (name === "sniper") return { trader: this.sniper, ledger: this.sniperLedger, resetKey: "sniper" };
     if (name === "sniper2") return { trader: this.sniper2, ledger: this.sniper2Ledger, resetKey: "sniper2" };
     if (name === "spicy") return { trader: this.spicy, ledger: this.spicyLedger, resetKey: "spicy" };
-    if (name === "amalgam") return { trader: this.amalgam, ledger: this.amalgamLedger, resetKey: "amalgam" };
     if (name === "gambler") return { trader: this.gambler, ledger: this.gamblerLedger, resetKey: "gambler" };
     return null;
   }
@@ -269,7 +261,7 @@ export class Runtime {
       writeAtomic(this.mlFile, JSON.stringify({ on }));
     } catch {}
     if (on) {
-      for (const t of [this.trader, this.sniper, this.sniper2, this.spicy, this.amalgam, this.gambler]) if (t.mode === "live") t.setMode("off");
+      for (const t of [this.trader, this.sniper, this.sniper2, this.spicy, this.gambler]) if (t.mode === "live") t.setMode("off");
       if (this.trader.mode === "off") {
         this.trader.setMode("paper");
         this.mlStarted.trader = true;
@@ -304,7 +296,6 @@ export class Runtime {
       void this.sniperLedger.refresh().catch(() => {});
       void this.sniper2Ledger.refresh().catch(() => {});
       void this.spicyLedger.refresh().catch(() => {});
-      void this.amalgamLedger.refresh().catch(() => {});
       void this.gamblerLedger.refresh().catch(() => {});
     }, 6_000);
     this.backups();
@@ -339,7 +330,6 @@ export class Runtime {
     this.sniper.mode = "off";
     this.sniper2.mode = "off";
     this.spicy.mode = "off";
-    this.amalgam.mode = "off";
     this.gambler.mode = "off";
     this.trader.setClient(null);
     for (const rt of this.rts.values()) rt.collector.stop();
@@ -422,14 +412,14 @@ export class Runtime {
     for (const rt of this.rts.values()) {
       const watched = rt.clients.size > 0;
       // while any trader is running every asset is followed closely: a model that lags the price is how a dip looks like free profit
-      const trading = [this.trader, this.sniper, this.sniper2, this.spicy, this.amalgam, this.gambler].some((t) => t.mode !== "off");
+      const trading = [this.trader, this.sniper, this.sniper2, this.spicy, this.gambler].some((t) => t.mode !== "off");
       rt.collector.cfg.pollMs = watched ? POLL_MS : trading ? 1500 : BG_POLL_MS;
       rt.collector.cfg.marketPollMs = watched ? MARKET_MS : BG_MARKET_MS;
       // prices have to be fresher where it matters: a trader holds a position in this coin's market (its stop, its target), or any trader is buying with
       // real money (a real order priced from a book seconds old often finds the price gone: that was half of all real orders not filling)
       const cur = rt.engine.contract?.market;
-      const held = !!cur && [this.trader, this.sniper, this.sniper2, this.spicy, this.amalgam, this.gambler].some((t) => t.guards.has(cur.ticker));
-      const anyLive = [this.trader, this.sniper, this.sniper2, this.spicy, this.amalgam, this.gambler].some((t) => t.mode === "live");
+      const held = !!cur && [this.trader, this.sniper, this.sniper2, this.spicy, this.gambler].some((t) => t.guards.has(cur.ticker));
+      const anyLive = [this.trader, this.sniper, this.sniper2, this.spicy, this.gambler].some((t) => t.mode === "live");
       rt.collector.cfg.bookPollMs = held || anyLive ? FAST_BOOK_MS : null;
       rt.engine.cfg.forecastMinIntervalMs = watched || trading ? 1500 : 15_000;
     }
@@ -438,7 +428,7 @@ export class Runtime {
   /** Heartbeat doubles as the staleness clock: the UI must not show "live" when observations stopped. */
   private heartbeat() {
     this.retune();
-    for (const t of [this.sniper, this.sniper2, this.spicy, this.amalgam, this.gambler]) if (t.client && !this.trader.client) t.setClient(null); // key forgotten: every real-money trader stops with it
+    for (const t of [this.sniper, this.sniper2, this.spicy, this.gambler]) if (t.client && !this.trader.client) t.setClient(null); // key forgotten: every real-money trader stops with it
     for (const rt of this.rts.values()) {
       if (!rt.ready) continue;
       rt.collector.checkStale();
@@ -452,12 +442,11 @@ export class Runtime {
     void this.sniper.tick();
     void this.sniper2.tick();
     void this.spicy.tick();
-    void this.amalgam.tick();
     void this.gambler.tick();
   }
 
   /**
-   * Every 30 s: take the chart snapshot of every finished buy (Paper, Sniper, Sniper 2, Spicy Sniper, Amalgamation) that does not have one yet, from the price feeds held in
+   * Every 30 s: take the chart snapshot of every finished buy (Default, Sniper, Sniper 2, Spicy Sniper, Default Gambler) that does not have one yet, from the price feeds held in
    * memory (the last 72 hours). A buy is finished once its window has closed and its result is known.
    */
   private snapTick() {
@@ -493,7 +482,7 @@ export class Runtime {
       const fee = t.feeUsd * t.contracts;
       cands.push({ who: "paper", mode: t.mode, at: t.at, asset: t.asset, ticker: t.ticker, side: t.side, price: t.avgPrice, contracts: t.contracts, secsLeft: t.secs, openMs: w.openMs, closeMs: w.closeMs, result, pnlUsd: le?.pnlUsd ?? hold(t.side, result, t.avgPrice, t.contracts, fee), holdUsd: hold(t.side, result, t.avgPrice, t.contracts, fee), sale: saleOf(le), agree: t.agree, patModel: pm ? ((pm[2] === "UP") === (t.side === "YES") ? +pm[1] / 100 : 1 - +pm[1] / 100) : null });
     }
-    for (const [who, tr, led] of [["sniper", this.sniper, this.sniperLedger], ["sniper2", this.sniper2, this.sniper2Ledger], ["spicy", this.spicy, this.spicyLedger], ["amalgam", this.amalgam, this.amalgamLedger]] as const) {
+    for (const [who, tr, led] of [["sniper", this.sniper, this.sniperLedger], ["sniper2", this.sniper2, this.sniper2Ledger], ["spicy", this.spicy, this.spicyLedger]] as const) {
       const leds = byId(led);
       for (const e of tr.snj.entries) {
         const id = snapId(who as Who, e.mode, e.ticker, e.at);
@@ -522,7 +511,7 @@ export class Runtime {
   }
 
   private seedGates() {
-    for (const [who, tr] of [["paper", this.trader], ["sniper", this.sniper], ["sniper2", this.sniper2], ["spicy", this.spicy], ["amalgam", this.amalgam]] as const) {
+    for (const [who, tr] of [["paper", this.trader], ["sniper", this.sniper], ["sniper2", this.sniper2], ["spicy", this.spicy]] as const) {
       if (tr.gate.seeded) continue;
       const own = this.snaps.gateHistory(who);
       // Spicy Sniper has Sniper's brain: with no setups of its own yet, it starts from Sniper's record
@@ -667,9 +656,7 @@ export class Runtime {
         const les = tp!.lessonFor(e.at, e.ticker);
         return { ...e, tpLesson: les?.tp ?? null, stopLesson: tp!.rules.stopLearning ? (les?.stop ?? null) : null };
       };
-      // Amalgamation: each trade also carries what its council learned from it (who was right, how the trust moved, what changed)
-      const council = a.trader.council;
-      const entries = tp ? sj.entries.map(withLesson) : council ? sj.entries.map((e) => ({ ...e, councilLesson: council.lessonFor(e.ticker) })) : sj.entries;
+      const entries = tp ? sj.entries.map(withLesson) : sj.entries;
       return json({ ...sj, entries, env: this.envName, mode: a.trader.mode }), true;
     }
     if (p === "/api/algo/state") {
@@ -678,7 +665,7 @@ export class Runtime {
       if (!a) return json({ error: "unknown trader" }, 404), true;
       await a.ledger.refresh().catch(() => {});
       const sm = a.trader.summary();
-      json({ which: name, mode: sm.mode, learning: this.ml, env: this.envName, realMoney: this.envName !== "demo", account: sm.account, plan: sm.plan.slice(0, 12), positions: sm.positions, stops: sm.stops, stopLoss: a.trader.savedCfg.stopLoss, tp: a.trader.tp ? a.trader.tp.snapshot() : null, stopCfg: { stopLoss: a.trader.savedCfg.stopLoss, stopCents: a.trader.savedCfg.stopCents, thesisStop: a.trader.savedCfg.thesisStop, thesisSd: a.trader.savedCfg.thesisSd, stopHoldSec: a.trader.savedCfg.stopHoldSec, stopChart: a.trader.savedCfg.stopChart, stopTrend: a.trader.savedCfg.stopTrend, stopTrendMoves: a.trader.savedCfg.stopTrendMoves }, brief: a.ledger.brief(), entries: a.ledger.entries().slice(0, url.searchParams.get("full") ? 400 : 20), entryTotal: a.ledger.entries().length, orders: url.searchParams.get("full") ? a.trader.log.slice(-60).reverse().map((e) => ({ at: e.at, mode: e.mode, asset: e.asset, ticker: e.ticker, side: e.side, requested: e.requested, filled: e.filled, avgPrice: e.avgPrice, limitPrice: e.limitPrice, status: e.status, note: (e.note ?? "").slice(0, 240) })) : undefined, paperReset: { since: this.resets[a.resetKey], archived: a.ledger.paperArchived() }, liveReset: { since: this.resets.live[a.resetKey], archived: a.ledger.liveArchived() }, params: name === "paper" || name === "gambler" ? null : a.trader.snj.params, snLearn: name === "paper" || name === "gambler" ? null : this.snLearn(a.trader), gate: a.trader.gate.status(), spicy: name === "spicy" ? { conf: SPICY_CONF, ...spicyLimits(RISK_PRESETS[a.trader.cfg.risk]) } : null, amalgam: a.trader.council ? { ...a.trader.council.snapshot(), perMarket: RISK_PRESETS[a.trader.cfg.risk].perMarket, deployed: RISK_PRESETS[a.trader.cfg.risk].deployed } : null });
+      json({ which: name, mode: sm.mode, learning: this.ml, env: this.envName, realMoney: this.envName !== "demo", account: sm.account, plan: sm.plan.slice(0, 12), positions: sm.positions, stops: sm.stops, stopLoss: a.trader.savedCfg.stopLoss, tp: a.trader.tp ? a.trader.tp.snapshot() : null, stopCfg: { stopLoss: a.trader.savedCfg.stopLoss, stopCents: a.trader.savedCfg.stopCents, thesisStop: a.trader.savedCfg.thesisStop, thesisSd: a.trader.savedCfg.thesisSd, stopHoldSec: a.trader.savedCfg.stopHoldSec, stopChart: a.trader.savedCfg.stopChart, stopTrend: a.trader.savedCfg.stopTrend, stopTrendMoves: a.trader.savedCfg.stopTrendMoves }, brief: a.ledger.brief(), entries: a.ledger.entries().slice(0, url.searchParams.get("full") ? 400 : 20), entryTotal: a.ledger.entries().length, orders: url.searchParams.get("full") ? a.trader.log.slice(-60).reverse().map((e) => ({ at: e.at, mode: e.mode, asset: e.asset, ticker: e.ticker, side: e.side, requested: e.requested, filled: e.filled, avgPrice: e.avgPrice, limitPrice: e.limitPrice, status: e.status, note: (e.note ?? "").slice(0, 240) })) : undefined, paperReset: { since: this.resets[a.resetKey], archived: a.ledger.paperArchived() }, liveReset: { since: this.resets.live[a.resetKey], archived: a.ledger.liveArchived() }, params: name === "paper" || name === "gambler" ? null : a.trader.snj.params, snLearn: name === "paper" || name === "gambler" ? null : this.snLearn(a.trader), gate: a.trader.gate.status(), spicy: name === "spicy" ? { conf: SPICY_CONF, ...spicyLimits(RISK_PRESETS[a.trader.cfg.risk]) } : null });
       return true;
     }
     if (p === "/api/ml/state") return json(this.mlState()), true;
@@ -691,8 +678,7 @@ export class Runtime {
         ["sniper", "Sniper", this.sniper],
         ["sniper2", "Sniper 2", this.sniper2],
         ["spicy", "Spicy Sniper", this.spicy],
-        ["amalgam", "Amalgamation", this.amalgam],
-          ["gambler", "Default Gambler", this.gambler],
+                  ["gambler", "Default Gambler", this.gambler],
       ] as const;
       const rows: Record<string, unknown>[] = [];
       for (const [key, name, t] of traders) {
@@ -714,8 +700,7 @@ export class Runtime {
           ["sniper", "Sniper", this.sniper],
           ["sniper2", "Sniper 2", this.sniper2],
           ["spicy", "Spicy Sniper", this.spicy],
-          ["amalgam", "Amalgamation", this.amalgam],
-          ["gambler", "Default Gambler", this.gambler],
+                    ["gambler", "Default Gambler", this.gambler],
         ] as const
       ).filter(([k]) => which === "all" || which === k);
       const rows: Record<string, unknown>[] = [];
@@ -750,8 +735,7 @@ export class Runtime {
           ["sniper", "Sniper", this.sniper],
           ["sniper2", "Sniper 2", this.sniper2],
           ["spicy", "Spicy Sniper", this.spicy],
-          ["amalgam", "Amalgamation", this.amalgam],
-          ["gambler", "Default Gambler", this.gambler],
+                    ["gambler", "Default Gambler", this.gambler],
         ] as const
       ).map(([key, name, t]) => {
         const buys = t.log.slice(-8).map((e) => ({ at: e.at, kind: "buy" as const, mode: e.mode, asset: e.asset, side: e.side, contracts: e.filled, price: e.avgPrice, status: e.status, note: (e.note ?? "").slice(0, 160) }));
@@ -772,7 +756,7 @@ export class Runtime {
       return json({ at: Date.now(), env: this.envName, learning: this.ml, bots }), true;
     }
     if (p === "/api/paper/state") {
-      json({ start: this.paperStart, house: { since: this.resets.house, archived: this.ledger.paperArchived() }, sniper: { since: this.resets.sniper, archived: this.sniperLedger.paperArchived() }, sniper2: { since: this.resets.sniper2, archived: this.sniper2Ledger.paperArchived() }, spicy: { since: this.resets.spicy, archived: this.spicyLedger.paperArchived() }, gambler: { since: this.resets.gambler, archived: this.gamblerLedger.paperArchived() }, amalgam: { since: this.resets.amalgam, archived: this.amalgamLedger.paperArchived() }, history: this.resets.history.slice(-10).reverse() });
+      json({ start: this.paperStart, house: { since: this.resets.house, archived: this.ledger.paperArchived() }, sniper: { since: this.resets.sniper, archived: this.sniperLedger.paperArchived() }, sniper2: { since: this.resets.sniper2, archived: this.sniper2Ledger.paperArchived() }, spicy: { since: this.resets.spicy, archived: this.spicyLedger.paperArchived() }, gambler: { since: this.resets.gambler, archived: this.gamblerLedger.paperArchived() }, history: this.resets.history.slice(-10).reverse() });
       return true;
     }
     if (p === "/api/learning/state") {
@@ -802,7 +786,7 @@ export class Runtime {
       const r = this.snaps.similar(url.searchParams.get("id") ?? "", Math.min(24, Number(url.searchParams.get("k") ?? 12) || 12));
       return r ? json(r) : json({ error: "no snapshot for that trade yet" }, 404), true;
     }
-    if (p === "/api/snapshots/study") return json({ ...this.snaps.study(Date.now()), gates: { paper: this.trader.gate.status(), sniper: this.sniper.gate.status(), sniper2: this.sniper2.gate.status(), spicy: this.spicy.gate.status(), amalgam: this.amalgam.gate.status() } }), true;
+    if (p === "/api/snapshots/study") return json({ ...this.snaps.study(Date.now()), gates: { paper: this.trader.gate.status(), sniper: this.sniper.gate.status(), sniper2: this.sniper2.gate.status(), spicy: this.spicy.gate.status() } }), true;
     if (!p.startsWith("/api/")) return false;
     const rt = this.rts.get((url.searchParams.get("asset") ?? this.defaultAsset).toUpperCase());
     if (!rt) return json({ error: "unknown asset" }, 404), true;
