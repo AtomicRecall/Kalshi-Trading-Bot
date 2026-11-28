@@ -30,11 +30,12 @@ html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.
 h2 { font-size: 15px; margin: 22px 0 8px; font-weight: 600; }
 h2 .small { font-weight: 400; margin-left: 6px; }
 
-.top { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 20px; align-items: start; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; z-index: 5; }
+.top { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 20px; align-items: start; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; z-index: 5; }
 /* brand on top of meta on the left; the quick ledger (fl) beside both on the right */
-.top > .brand { grid-column: 1; grid-row: 1; }
-.top > .meta { grid-column: 1; grid-row: 2; }
-.top > .fl { grid-column: 2; grid-row: 1 / span 2; }
+/* positions on the left; the buttons, the key and the status on the right */
+.top > .brand { grid-column: 2; grid-row: 1; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
+.top > .meta { grid-column: 2; grid-row: 2; justify-content: flex-end; justify-self: end; }
+.top > .fl { grid-column: 1; grid-row: 1 / span 2; }
 .brand { font-weight: 700; font-size: 16px; }
 .brand .envswitch { margin-left: 0; }
 .meta { max-width: 460px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
@@ -292,8 +293,8 @@ body.real .top { border-bottom: 3px solid var(--orange); }
 
 /* ---- header: fast ledger */
 /* the quick ledger sits beside the status block and takes the rest of the header row; on a narrow screen it drops below */
-.fl { min-width: 0; display: flex; flex-direction: column; gap: 5px; border-left: 1px solid var(--line); padding-left: 16px; align-self: stretch; cursor: pointer; font-size: 13px; }
-@media (max-width: 640px) { .top { grid-template-columns: 1fr; } .top > .fl { grid-column: 1; grid-row: 3; border-left: 0; padding-left: 0; border-top: 1px solid var(--line); padding-top: 8px; } }
+.fl { min-width: 0; display: flex; flex-direction: column; gap: 5px; border-right: 1px solid var(--line); padding-right: 16px; align-self: stretch; cursor: pointer; font-size: 13px; }
+@media (max-width: 640px) { .top { grid-template-columns: 1fr; } .top > .brand, .top > .meta { grid-column: 1; justify-content: flex-start; justify-self: start; } .top > .fl { grid-column: 1; grid-row: 3; border-right: 0; padding-right: 0; border-top: 1px solid var(--line); padding-top: 8px; } }
 .fl-row { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; }
 .fl-c b { font-variant-numeric: tabular-nums; }
 .fl-t { font-style: normal; font-size: 10px; font-weight: 800; letter-spacing: .06em; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--dim); }
