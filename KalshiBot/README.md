@@ -458,3 +458,5 @@ Amalgamation is removed (its trader, council, tests and every list it was in; it
 Header position cards no longer say ahead / behind: a card is green while its contract is winning and red while it is losing (hover for how far the coin is from the target), and three fit in each column of a window box.
 
 The paper starting balance is set in the trader tab, next to the FAKE MONEY / REAL MONEY buttons, instead of the header (it still applies to every trader's paper account).
+
+Header positions: the POSITIONS title row is gone (each window box shows its count), so four positions fit per column.

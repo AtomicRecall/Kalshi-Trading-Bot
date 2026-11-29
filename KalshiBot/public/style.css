@@ -650,7 +650,7 @@ html.waiting, html.waiting * { cursor: progress !important; }
 /* header positions: winning green, losing red (the card's left edge and a faint tint), and compact enough for three to a column */
 .fl-p.win { border-left-color: var(--green); background: color-mix(in srgb, var(--green) 14%, var(--card2)); }
 .fl-p.lose { border-left-color: var(--red); background: color-mix(in srgb, var(--red) 14%, var(--card2)); }
-.fl-win .fl-grid { grid-template-rows: repeat(3, auto); gap: 3px 8px; }
+.fl-win .fl-grid { grid-template-rows: repeat(4, auto); gap: 3px 8px; }
 .fl-win .fl-p { padding: 1px 7px; font-size: 12px; line-height: 1.35; }
 .fl-win .fl-p .fl-who { font-size: 10.5px; padding: 0 6px; }
 .fl-win-h { margin-bottom: 2px; line-height: 1.2; }

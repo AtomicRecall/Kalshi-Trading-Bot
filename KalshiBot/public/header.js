@@ -80,7 +80,8 @@ function paint() {
   // one box per window, the time left until that window's contracts end in its top left; inside, the positions fill column by column (down, then right)
   const boxes = [...groups.entries()].sort((a, b) => a[0] - b[0]).map(([w, chips]) => `<div class="fl-win"><div class="fl-win-h"><span class="mono fl-left" data-close="${w}"></span> <span class="dim">left · ${chips.length} position${chips.length === 1 ? "" : "s"}</span></div><div class="fl-grid">${chips.join("")}</div></div>`);
   const html = count
-    ? `<div class="fl-row"><span class="dim small"><b>POSITIONS</b> · ${count} active</span></div><div class="fl-wins">${boxes.join("")}</div>`
+    // no title row above them: every bit of the header's height goes to the positions (each window box says how many it holds)
+    ? `<div class="fl-wins">${boxes.join("")}</div>`
     : '<div class="fl-row"><span class="dim small">No active positions.</span></div>';
   if (html !== last) {
     last = html;
