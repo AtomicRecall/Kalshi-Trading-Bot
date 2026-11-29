@@ -521,7 +521,10 @@ paperBox.addEventListener("click", (e) => {
   secPick[who] = { sec: b.dataset.sec, mode: S[who] ? S[who].mode : "off" };
   secKey = "";
   renderPaper();
+  window.dispatchEvent(new Event("sectionchange"));
 });
+// the P&L graph (ledger.js) draws each trader's line from the same trades this section shows for it: its paper trades or its real-money ones
+window.__traderSection = secFor;
 
 // ------------------------------------------------------------------ actions
 // messages show in both places on the TRADERS tab (the shared settings and the picked trader), whichever the action came from

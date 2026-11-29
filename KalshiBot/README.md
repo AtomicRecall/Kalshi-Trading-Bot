@@ -466,3 +466,7 @@ Key dialog: choosing a key file connects and verifies at once (Key ID from the f
 Each trader has a Journal tab next to What it is thinking / Every decision, showing only its own trades; the journal is gone from HOW?. Default Gambler keeps its own journal (data/learning-gambler.jsonl): every buy and, once its window settles, the same review Default gets; it is never read for lessons (the Gambler still follows Default's lessons, read only).
 
 Header position colors now follow profit, not the coin vs the target: green while selling now (at the best bid) would make money after fees, red while it would lose; hover shows the sell price, the buy price and what selling now brings.
+
+Journal: every entry has a Copy for Claude button that copies the whole entry (as written, plus its raw data as JSON) in one block, ready to paste into a chat.
+
+P&L graph: by default (Trades: as in each trader's tab) each trader's line uses the same trades its tab's trades section shows (paper, or real money while it runs on it, or the Paper / Real money toggle), so totals and trade counts match; it redraws when the toggle changes.

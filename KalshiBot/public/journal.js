@@ -173,6 +173,55 @@ let patOpen = false;
 
 const tag = (name) => '<div class="small dim" style="margin:10px 0 2px"><b>' + name + "</b></div>";
 
+// ---- "Copy for Claude": each entry, as written in the journal plus its raw data, in one block to paste into a chat
+const copyData = new Map(); // entry key -> { who, raw }
+const BUTTON_LABELS = /^(📋 Copy for Claude|✅ Copied|Copy with real money|Compare with similar past trades|Hide similar trades)$/;
+/** Put the copy button on a journal card and remember the entry's data for it. */
+function withCopy(html, key, raw) {
+  copyData.set(key, { who, raw });
+  return html.replace(/^(<div class="lesson kd[^"]*">)/, `$1<button class="btn sm jn-copy" data-jcopy="${esc(key)}" title="Copy everything about this trade, ready to paste to Claude">📋 Copy for Claude</button>`);
+}
+/** Arrays longer than this are cut in the raw data (price samples and the like add nothing to read). */
+const trimArrays = (k, v) => (Array.isArray(v) && v.length > 30 ? [...v.slice(0, 30), `… ${v.length - 30} more`] : v);
+function copyText(card, key) {
+  const d = copyData.get(key);
+  const written = card.innerText
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !BUTTON_LABELS.test(l))
+    .join("\n");
+  return [
+    "=== KALSHI BOT TRADE (journal entry) ===",
+    "Trader: " + whoName(d ? d.who : who) + " (key: " + (d ? d.who : who) + ")",
+    "Copied: " + new Date().toISOString(),
+    "",
+    "--- As written in the journal ---",
+    written,
+    "",
+    "--- Raw data (JSON) ---",
+    d ? JSON.stringify(d.raw, trimArrays, 2) : "(not available)",
+    "=== END OF TRADE ===",
+  ].join("\n");
+}
+async function copyToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // older browsers, or no clipboard permission: the old way
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch {}
+    ta.remove();
+    return ok;
+  }
+}
+
 function render() {
   if (!host) return;
   const learn = learnBy[who];
@@ -180,14 +229,14 @@ function render() {
   const items = [];
   const ids = [];
   if ((who === "paper" || who === "gambler") && learn) for (const j of learn.journal || []) {
-    items.push({ at: j.at, html: paperCard(j) });
+    items.push({ at: j.at, html: withCopy(paperCard(j), who + ":" + j.mode + ":" + j.ticker + ":" + j.at, j) });
     if (j.settled && j.snapId) ids.push(j.snapId);
   }
   const name = (SN.find(([k]) => k === who) || [])[1];
   if (name && sn[who]) for (const e of sn[who].entries || []) {
     const id = who + ":" + e.mode + ":" + e.ticker + ":" + e.at;
     const closed = e.status !== "open";
-    items.push({ at: e.at, html: sniperCard(e, snapBlock(id, closed), who) });
+    items.push({ at: e.at, html: withCopy(sniperCard(e, snapBlock(id, closed), who), id, e) });
     if (closed) ids.push(id);
   }
   items.sort((a, b) => b.at - a.at);
@@ -213,7 +262,15 @@ function render() {
 /** Draw the journal into `el`; bots.js says whose journal to show and whether its tab is open. */
 export function mountJournal(el) {
   host = el;
-  host.addEventListener("click", (e) => {
+  host.addEventListener("click", async (e) => {
+    const c = e.target.closest("button[data-jcopy]");
+    if (c) {
+      const card = c.closest(".lesson");
+      const ok = card ? await copyToClipboard(copyText(card, c.dataset.jcopy)) : false;
+      c.textContent = ok ? "✅ Copied" : "Copy failed";
+      setTimeout(() => { c.textContent = "📋 Copy for Claude"; }, 1800);
+      return;
+    }
     const s = e.target.closest("button[data-sim]");
     if (s) {
       const id = s.dataset.sim;

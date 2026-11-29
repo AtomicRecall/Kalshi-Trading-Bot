@@ -22,7 +22,7 @@ box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class
   <div id="lgc-graphview">
     <div class="lgc-bar small" style="border-top:0;margin-top:0;padding-top:0">
       <label>Environment <select id="lgc-genv"><option value="demo">DEMO</option><option value="prod">REAL</option></select></label>
-      <label>Trades <select id="lgc-gmode"><option value="all">paper and real</option><option value="paper">paper only</option><option value="live">real money only</option></select></label>
+      <label>Trades <select id="lgc-gmode"><option value="tab">as in each trader's tab</option><option value="all">paper and real</option><option value="paper">paper only</option><option value="live">real money only</option></select></label>
       <span class="dim">running profit / loss of each trader's settled trades, after fees (since its last P&amp;L reset)</span>
     </div>
     <div id="lgc-legend" class="lgc-legend small"></div>
@@ -43,15 +43,17 @@ const top = $("#traders-top");
 top.parentNode.insertBefore(box, top);
 
 // panel: "graph" (the default: every trader's running P&L on one chart) or "table" (balances, P&L figures and the trade lists)
-let view = { env: null, mode: "all", who: "paper", show: "", panel: "graph" };
+// gmode: the graph's trades. "tab" (the default) draws each trader from the same trades its tab's trades section shows: paper, or real money while it runs on it
+let view = { env: null, mode: "all", gmode: "tab", who: "paper", show: "", panel: "graph" };
 try {
   const j = JSON.parse(sessionStorage.getItem("lgcView") || "{}");
   if (WHO[j.who]) view.who = j.who;
   if (["all", "paper", "live"].includes(j.mode)) view.mode = j.mode;
+  if (["tab", "all", "paper", "live"].includes(j.gmode)) view.gmode = j.gmode;
   if (["", "trades", "market", "day"].includes(j.show)) view.show = j.show;
   if (j.panel === "table") view.panel = "table";
 } catch {}
-const save = () => { try { sessionStorage.setItem("lgcView", JSON.stringify({ who: view.who, mode: view.mode, show: view.show, panel: view.panel })); } catch {} };
+const save = () => { try { sessionStorage.setItem("lgcView", JSON.stringify({ who: view.who, mode: view.mode, gmode: view.gmode, show: view.show, panel: view.panel })); } catch {} };
 let lastTable = "";
 let lastList = "";
 let realMoney = false;
@@ -87,7 +89,7 @@ function paintControls() {
   $("#lgc-who").value = view.who;
   $("#lgc-mode").value = view.mode;
   if (view.env) $("#lgc-envsel").value = $("#lgc-genv").value = view.env;
-  $("#lgc-gmode").value = view.mode;
+  $("#lgc-gmode").value = view.gmode;
   for (const b of document.querySelectorAll("#lgc-panel button")) b.classList.toggle("on", b.dataset.panel === view.panel);
   $("#lgc-graphview").hidden = view.panel !== "graph";
   $("#lgc-tableview").hidden = view.panel !== "table";
@@ -145,14 +147,14 @@ async function loadList() {
 }
 setInterval(loadList, 8000);
 
-for (const [id, key] of [["#lgc-show", "show"], ["#lgc-who", "who"], ["#lgc-envsel", "env"], ["#lgc-mode", "mode"], ["#lgc-genv", "env"], ["#lgc-gmode", "mode"]]) {
+for (const [id, key] of [["#lgc-show", "show"], ["#lgc-who", "who"], ["#lgc-envsel", "env"], ["#lgc-mode", "mode"], ["#lgc-genv", "env"], ["#lgc-gmode", "gmode"]]) {
   $(id).addEventListener("change", (e) => {
     view[key] = e.target.value;
     save();
     lastList = "";
     paintControls();
     loadList();
-    if (key === "env" || key === "mode") { lastGraph = ""; loadGraph(); }
+    if (key === "env" || key === "mode" || key === "gmode") { lastGraph = ""; loadGraph(); }
   });
 }
 paintControls();
@@ -199,10 +201,13 @@ function ensureChart() {
 }
 async function loadGraph() {
   if (view.panel !== "graph" || !view.env || $("#view-traders").hidden || document.hidden) return;
-  const asked = JSON.stringify([view.env, view.mode]);
-  const got = await Promise.all(Object.keys(WHO).map((k) => fetch(`/api/ledger?env=${view.env}&mode=${view.mode}&who=${k}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null)));
-  if (JSON.stringify([view.env, view.mode]) !== asked) return; // the pick changed while loading
-  const key = JSON.stringify(got.map((s) => (s ? s.curve : null)));
+  // each trader's trades: as its tab's trades section shows them (paper, or real money), or the picked kind for all of them
+  const modeOf = (k) => (view.gmode === "tab" ? (window.__traderSection ? window.__traderSection(k) : "paper") : view.gmode);
+  const modes = Object.keys(WHO).map(modeOf);
+  const asked = JSON.stringify([view.env, view.gmode, modes]);
+  const got = await Promise.all(Object.keys(WHO).map((k, i) => fetch(`/api/ledger?env=${view.env}&mode=${modes[i]}&who=${k}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null)));
+  if (JSON.stringify([view.env, view.gmode, Object.keys(WHO).map(modeOf)]) !== asked) return; // the pick changed while loading
+  const key = JSON.stringify([modes, got.map((s) => (s ? s.curve : null))]);
   if (key === lastGraph) return;
   lastGraph = key;
   ensureChart();
@@ -222,12 +227,16 @@ async function loadGraph() {
     if (lines[k]) lines[k].setData(pts);
     if (pts.length) any = true;
     const end = pts.length ? pts[pts.length - 1].value : null;
-    return `<span class="lgc-key"><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]} ${end == null ? '<span class="dim">no settled trades</span>' : `<b class="${cls(end)}">${sgn(end)}</b> <span class="dim">${s.summary.trades} trades</span>`}</span>`;
+    const kind = view.gmode === "tab" ? ` <span class="dim">(${modes[i] === "live" ? "real money" : "paper"})</span>` : "";
+    return `<span class="lgc-key"><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]}${kind} ${end == null ? '<span class="dim">no settled trades</span>' : `<b class="${cls(end)}">${sgn(end)}</b> <span class="dim">${s.summary.trades} trades</span>`}</span>`;
   }).join("");
   $("#lgc-legend").innerHTML = legend + (any ? "" : ' <span class="dim">· the lines appear once trades have settled</span>');
   if (chart) chart.timeScale().fitContent();
 }
 setInterval(loadGraph, 15000);
+// a trader's trades section switched between paper and real money (or a trader started or stopped): redraw from the same trades
+window.addEventListener("sectionchange", () => { lastGraph = ""; loadGraph(); });
+window.addEventListener("tradechange", () => { lastGraph = ""; setTimeout(loadGraph, 1500); });
 $("#lgc-panel").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-panel]");
   if (!b || b.dataset.panel === view.panel) return;

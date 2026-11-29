@@ -657,3 +657,7 @@ html.waiting, html.waiting * { cursor: progress !important; }
 
 /* the paper starting balance, next to the FAKE MONEY / REAL MONEY buttons in the trader tab */
 #hd-buttons .hd-bal { margin-left: 4px; align-self: center; }
+
+/* journal: the "Copy for Claude" button in the top right of every entry */
+.lesson.kd { position: relative; }
+.lesson.kd > .jn-copy { float: right; margin: 0 0 4px 8px; font-size: 11px; padding: 2px 8px; }
