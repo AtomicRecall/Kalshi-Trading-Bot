@@ -154,6 +154,17 @@ function tickClock() {
   const now = Date.now();
   const left = Math.max(0, Math.ceil(((Math.floor(now / WIN) + 1) * WIN - now) / 1000));
   const el = $("#hd-clock");
+  // the header's countdown: time left, how much of the window has gone, and a warning colour in the last minutes
+  const hl = $("#wt-left");
+  if (hl) {
+    hl.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+    const box = $("#win-timer");
+    box.classList.toggle("soon", left <= 180 && left > 60);
+    box.classList.toggle("last", left <= 60);
+    $("#wt-fill").style.width = `${Math.min(100, ((WIN / 1000 - left) / (WIN / 1000)) * 100).toFixed(1)}%`;
+    const closeAt = new Date((Math.floor(now / WIN) + 1) * WIN);
+    box.title = `This 15-minute window closes at ${closeAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. Every asset's Kalshi window opens and closes together (:00, :15, :30, :45 on the clock).`;
+  }
   if (el) el.innerHTML = `⏱ <b>Shared 15-minute clock</b>: this window closes in <b class="mono">${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}</b> <span class="dim">· every asset opens and closes together; a trader waits for the new market to open and never buys the old one.</span>`;
 }
 tickClock();

@@ -9,7 +9,7 @@
 <body class="is-loading">
 <div id="loading" role="alert" aria-busy="true"><div class="ld-box"><div class="ld-spin"></div><b>Kalshi Trading Bot</b><div class="ld-msg dim small">Loading traders…</div></div></div>
 <header class="top">
-  <div class="brand"><span class="env-ml"><span class="envswitch" id="envswitch" title="Switch between demo.kalshi.co and kalshi.com"><button data-e="demo">DEMO</button><button data-e="prod" class="on">REAL</button></span><button id="ml-btn" class="btn ml" title="Only prediction + paper trading run, together; the aim is lessons, not profit">🧠 MACHINE LEARNING</button></span> <button id="key-btn" class="btn keybtn">🔑 Connect Kalshi key</button></div>
+  <div class="brand"><span class="win-timer" id="win-timer" title="Every asset's 15-minute Kalshi window opens and closes together (:00, :15, :30, :45 on the clock)"><span class="wt-label">WINDOW CLOSES IN</span><b class="wt-left mono" id="wt-left">--:--</b><span class="wt-bar"><i id="wt-fill"></i></span></span><span class="env-ml"><span class="envswitch" id="envswitch" title="Switch between demo.kalshi.co and kalshi.com"><button data-e="demo">DEMO</button><button data-e="prod" class="on">REAL</button></span><button id="ml-btn" class="btn ml" title="Only prediction + paper trading run, together; the aim is lessons, not profit">🧠 MACHINE LEARNING</button></span> <button id="key-btn" class="btn keybtn">🔑 Connect Kalshi key</button></div>
   <div class="meta">
     <span id="conn" class="pill pill-connecting"><i></i><b>CONNECTING</b></span> <span id="armed" class="pill armed" hidden><i></i><b></b></span>
     <div class="small dim" id="last-update">last update —</div>

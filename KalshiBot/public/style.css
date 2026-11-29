@@ -683,3 +683,16 @@ html.waiting, html.waiting * { cursor: progress !important; }
   .lgc-total { position: static; width: auto; margin: 4px 0 8px; flex-basis: 100%; }
   #tr-ledger.lgc-on-graph .lgc-h, #tr-ledger.lgc-on-graph .lgc-bar, #tr-ledger.lgc-on-graph .lgc-legend { padding-right: 0; }
 }
+
+/* header: the countdown to the end of the current 15-minute window, on the right next to DEMO / REAL */
+.win-timer { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 5px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card2); min-width: 118px; }
+.win-timer .wt-label { font-size: 9.5px; font-weight: 800; letter-spacing: 0.1em; color: var(--dim); white-space: nowrap; }
+.win-timer .wt-left { font-size: 20px; font-weight: 800; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.win-timer .wt-bar { display: block; width: 100%; height: 3px; border-radius: 2px; background: rgba(135, 147, 160, 0.2); overflow: hidden; }
+.win-timer .wt-bar i { display: block; height: 100%; width: 0; background: var(--dim); transition: width 0.9s linear; }
+.win-timer.soon { border-color: #d9a441; }
+.win-timer.soon .wt-left { color: #f0b84f; }
+.win-timer.soon .wt-bar i { background: #f0b84f; }
+.win-timer.last { border-color: #e5534b; }
+.win-timer.last .wt-left { color: #ff6b63; }
+.win-timer.last .wt-bar i { background: #ff6b63; }
