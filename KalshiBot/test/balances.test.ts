@@ -1,0 +1,55 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Trader } from "../src/trading/trader.ts";
+import { Runtime } from "../src/server/runtime.ts";
+
+const acct = (realizedUsd: number, atWorkUsd: number) => ({ realizedUsd, atWorkUsd, open: atWorkUsd > 0 ? 1 : 0, pending: 0 });
+
+test("real money: a trader with its own balance sizes from that amount, and goes back to the paper starting amount when shared", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ownbal-"));
+  try {
+    const deps = { getAsset: () => null, listAssets: () => [], env: "demo" as const, logPath: join(dir, "t.jsonl"), settingsPath: join(dir, "s.json"), paperStartUsd: () => 1000, liveAccount: () => acct(2, 1.5) } as any;
+    const tr = new Trader(deps);
+    // shared (the default): the paper starting amount plus its own real P&L
+    let v = tr.accountViewFor("live", true)!;
+    assert.equal(v.equityUsd, 1002);
+    // its own $10: $10 + $2 made, $1.50 at work -> $10.50 left to bet
+    tr.setOwnBalance(10);
+    v = tr.accountViewFor("live", true)!;
+    assert.equal(v.equityUsd, 12);
+    assert.equal(v.cashUsd, 10.5);
+    assert.equal((tr.summary() as any).ownAccount!.cashUsd, 10.5);
+    // it is kept across restarts, per trader
+    const again = new Trader(deps);
+    assert.equal(again.savedCfg.ownBalanceUsd, 10);
+    assert.equal(again.accountViewFor("live", true)!.cashUsd, 10.5);
+    // used up: nothing left to bet, whatever the paper starting amount is
+    const spent = new Trader({ ...deps, liveAccount: () => acct(-4, 6) });
+    assert.equal(spent.accountViewFor("live", true)!.cashUsd, 0);
+    // back to sharing the account
+    tr.setOwnBalance(null);
+    assert.equal(tr.accountViewFor("live", true)!.equityUsd, 1002);
+    assert.equal((tr.summary() as any).ownAccount, null);
+    assert.throws(() => tr.setOwnBalance(0));
+    assert.throws(() => tr.setOwnBalance(Number.NaN));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("paper: with the shared balance on, every trader's paper account is all the traders' paper trades together", () => {
+  const led = (a: ReturnType<typeof acct>) => ({ account: (m: string) => (m === "paper" ? a : acct(0, 0)) });
+  const self: any = { paperStart: { usd: 1000, shared: false }, ledger: led(acct(5, 2)), sniperLedger: led(acct(-1, 0)), sniper2Ledger: led(acct(0, 3)), spicyLedger: led(acct(2, 0)), gamblerLedger: led(acct(-3, 1)) };
+  const paperAcct = (Runtime.prototype as any).paperAcct;
+  // off: its own trades only
+  assert.deepEqual(paperAcct.call(self, self.sniperLedger), acct(-1, 0));
+  // on: all of them
+  self.paperStart.shared = true;
+  const all = paperAcct.call(self, self.sniperLedger);
+  assert.equal(all.realizedUsd, 3);
+  assert.equal(all.atWorkUsd, 6);
+  assert.equal(all.open, 3);
+});

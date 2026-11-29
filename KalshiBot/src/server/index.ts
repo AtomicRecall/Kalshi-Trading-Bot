@@ -200,6 +200,15 @@ const server = createServer(async (req, res) => {
     }
 
     // ---- the paper balance every paper account starts with: an amount you type
+    // one paper balance for every trader (shared: true), or one each (false)
+    if (url.pathname === "/api/paper/shared" && req.method === "POST") {
+      const bad = tradeGuard(req, true, SWITCH_TOKEN);
+      if (bad) return json(403, { error: bad });
+      const body = await readJson(req);
+      if (typeof body.shared !== "boolean") return json(400, { error: "shared must be true or false" });
+      current.setPaperShared(body.shared);
+      return json(200, current.paperStart);
+    }
     if (url.pathname === "/api/paper/start" && req.method === "POST") {
       const bad = tradeGuard(req, true, SWITCH_TOKEN);
       if (bad) return json(403, { error: bad });
@@ -274,6 +283,8 @@ const server = createServer(async (req, res) => {
         }
       }
       try {
+        // real money: the trader's own balance (a dollar amount), or null / "" to share the account again
+        if ("ownBalanceUsd" in body) target.setOwnBalance(body.ownBalanceUsd === null || body.ownBalanceUsd === "" ? null : Number(body.ownBalanceUsd));
         if (typeof body.stopLoss === "boolean") target.setStopLoss(body.stopLoss);
         target.setStopTuning({
           ...("stopCents" in body ? { stopCents: body.stopCents === null || body.stopCents === "" ? null : Number(body.stopCents) } : {}),

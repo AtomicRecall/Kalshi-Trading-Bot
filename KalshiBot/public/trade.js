@@ -126,13 +126,24 @@ $("#traders-body").innerHTML = `
   const lab = house.querySelector("#c-bal").closest("label");
   lab.firstChild.textContent = "📝 Paper starting balance $ ";
   bal.append(lab, house.querySelector("#c-bal-set"));
+  // shared: every trader's paper trades draw on one paper account of that amount; off: each trader has its own
+  const share = document.createElement("label");
+  share.className = "hd-bal-share";
+  share.title = "On: every trader's paper (FAKE MONEY) trades draw on ONE paper account, so together they can never spend more than this amount. Off: each trader gets its own paper account of this amount.";
+  share.innerHTML = `<input type="checkbox" id="c-bal-shared"> 🤝 Shared by all traders`;
+  bal.append(share);
+  // real money: this trader's own balance, or (empty) it shares the Kalshi account with the other real-money traders
+  const own = document.createElement("span");
+  own.className = "hd-bal hd-own small";
+  own.title = "Give this trader its own real-money balance: it sizes its bets from this amount (plus what its real trades make or lose) and never has more than that at work, whatever the Kalshi account holds. Empty: it shares the account's cash with the other real-money traders.";
+  own.innerHTML = `<label>💵 Own real balance $ <input id="c-own" type="number" min="0.01" step="any" inputmode="decimal" placeholder="shared"></label><button id="c-own-set" class="btn sm">Set</button><button id="c-own-clear" class="btn sm" title="Share the Kalshi account with the other real-money traders again">Share</button><span class="dim" id="c-own-left"></span>`;
   // the explanation of the traders now sits in each trader's own tab ("About this trader"); this card only keeps the message line, out of sight
   top.append(house.querySelector("#c-msg"));
   top.hidden = true;
   // the picked trader's own controls: its clock and its two buttons
   const ctrl = $("#trader-ctrl");
   ctrl.append(house.querySelector("#hd-clock"), house.querySelector("#hd-buttons"));
-  $("#hd-buttons").append(bal);
+  $("#hd-buttons").append(bal, own);
   // its stop-loss and take-profit sit at the bottom
   $("#trader-risk").append(house.querySelector("#hd-stopcfg"), house.querySelector("#hd-tpcfg"));
 }
@@ -340,6 +351,8 @@ function render() {
   if (partEl !== document.activeElement) partEl.value = st.savedCfg.partial ? "partial" : "whole";
   const bal = $("#c-bal");
   if (bal !== document.activeElement && paperInfo && paperInfo.start) bal.value = String(paperInfo.start.usd);
+  const shEl = $("#c-bal-shared");
+  if (shEl && shEl !== document.activeElement && paperInfo && paperInfo.start) shEl.checked = !!paperInfo.start.shared;
   const spl = S.spicy && S.spicy.spicy;
   $("#c-risk-note").textContent = "Bet size follows confidence: a token stake at a coin flip, rising to " + Math.round(p.perMarket * 100) + "% of the account in one market (1.5x while the account is under $500, at most 20%) at 95%+ sure, and at most " + Math.round(p.deployed * 100) + "% deployed in total." + (spl ? " Spicy Sniper puts up to " + Math.round(spl.perMarket * 100) + "% of its account into one market and up to " + Math.round(spl.deployed * 100) + "% at once." : "");
 
@@ -349,6 +362,23 @@ function render() {
   // the paper starting balance only matters on paper: hidden while the picked trader runs on real money
   const balBox = document.querySelector("#hd-buttons .hd-bal");
   if (balBox) balBox.hidden = m(who) === "live";
+  // its own real balance only matters on real money: hidden while it runs on paper
+  const ownBox = document.querySelector("#hd-buttons .hd-own");
+  if (ownBox) {
+    ownBox.hidden = m(who) === "paper";
+    const sw = S[who];
+    const ownUsd = sw ? sw.ownBalanceUsd : null;
+    const ownIn = $("#c-own");
+    if (ownIn !== document.activeElement && ownIn.dataset.who !== who + ":" + ownUsd) {
+      ownIn.value = ownUsd ? String(ownUsd) : "";
+      ownIn.dataset.who = who + ":" + ownUsd;
+    }
+    $("#c-own-clear").hidden = !ownUsd;
+    const oa = sw && sw.ownAccount;
+    $("#c-own-left").textContent = ownUsd
+      ? (oa ? `${usd(oa.cashUsd)} left${oa.deployedUsd > 0.005 ? ` · ${usd(oa.deployedUsd)} at work` : ""}${Math.abs(oa.realizedUsd || 0) > 0.005 ? ` · ${oa.realizedUsd > 0 ? "+" : ""}${usd(oa.realizedUsd)} made` : ""}` : "")
+      : "shares the account";
+  }
   // the TRADERS tab: which trader its account, positions, results and orders show
   setHtml($("#hd-who"), ORDER.map((k) => `<button data-w="${k}" class="${who === k ? "on" : ""}">${NAMES[k]} ${modeLabel(m(k))}</button>`).join("") + `<span class="small dim"> ← pick a trader to see its account, next orders, positions and results</span>`);
 
@@ -606,6 +636,22 @@ $("#c-bal-set").addEventListener("click", async () => {
   try { await postJson("/api/paper/start", { usd: usdv }); say(""); await pollAll(); } catch (e) { say(e.message); }
 });
 $("#c-bal").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#c-bal-set").click(); });
+$("#c-bal-shared").addEventListener("change", async (e) => {
+  try { await postJson("/api/paper/shared", { shared: e.target.checked }); say(""); await pollAll(); } catch (err) { say(err.message); }
+});
+// real money: the picked trader's own balance
+async function setOwn(v) {
+  try { await postJson("/api/algo/config", { which: who, ownBalanceUsd: v }); say(""); $("#c-own").dataset.who = ""; await pollAll(); } catch (err) { say(err.message); }
+}
+$("#c-own-set").addEventListener("click", () => {
+  const raw = $("#c-own").value.trim();
+  if (raw === "") return setOwn(null);
+  const v = Number(raw);
+  if (!(v > 0)) return say("Type the real-money amount this trader may use, for example 5, or leave it empty to share the account.");
+  setOwn(v);
+});
+$("#c-own-clear").addEventListener("click", () => setOwn(null));
+$("#c-own").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#c-own-set").click(); });
 $("#hd-who").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-w]");
   if (!b) return;

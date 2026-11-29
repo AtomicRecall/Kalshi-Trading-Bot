@@ -661,3 +661,8 @@ html.waiting, html.waiting * { cursor: progress !important; }
 /* journal: the "Copy for Claude" button in the top right of every entry */
 .lesson.kd { position: relative; }
 .lesson.kd > .jn-copy { float: right; margin: 0 0 4px 8px; font-size: 11px; padding: 2px 8px; }
+
+/* paper balance: the "shared by all traders" switch; real money: the trader's own balance */
+.hd-bal-share { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; padding-right: 6px; cursor: pointer; }
+.hd-own #c-own-left { white-space: nowrap; padding-right: 6px; }
+#hd-buttons .hd-own { margin-left: 4px; align-self: center; }

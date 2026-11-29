@@ -41,6 +41,8 @@ export interface TradeConfig {
   partial: boolean;
   /** Real money: when Kalshi refuses an order because its crypto shard is short of cash, move the shortfall over from your other shard and send it again (what the Kalshi app does by itself). Off by default. */
   autoShard: boolean;
+  /** Real money: this trader's own balance (null = none: it sizes from the paper starting amount and shares the Kalshi account's cash with the other real-money traders). With one set, it sizes from this amount plus what its own real trades have made or lost, and never has more than that at work. */
+  ownBalanceUsd: number | null;
   /** Highest price it will pay per contract when buying without an edge. */
   maxNoEdgePrice: number;
   /** Sell a held contract if its bid collapses (paper and real money; a real one sells only what this bot bought). */
@@ -71,6 +73,7 @@ export const DEFAULT_TRADE_CONFIG: TradeConfig = {
   requireEdge: false,
   partial: false,
   autoShard: false,
+  ownBalanceUsd: null,
   maxNoEdgePrice: 0.95,
   stopLoss: true,
   stopCents: null,

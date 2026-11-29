@@ -382,7 +382,7 @@ export class Trader {
   private loadSettings() {
     const p = this.deps.settingsPath;
     if (!p) return;
-    const r = readJsonSafe<{ risk?: string; requireEdge?: boolean; partial?: boolean; autoShard?: boolean; assets?: string[]; stopLoss?: boolean; stopCents?: number | null; thesisStop?: boolean; thesisSd?: number; stopHoldSec?: number; stopChart?: boolean; stopTrend?: boolean; stopTrendMoves?: number }>(p);
+    const r = readJsonSafe<{ risk?: string; requireEdge?: boolean; partial?: boolean; autoShard?: boolean; ownBalanceUsd?: number | null; assets?: string[]; stopLoss?: boolean; stopCents?: number | null; thesisStop?: boolean; thesisSd?: number; stopHoldSec?: number; stopChart?: boolean; stopTrend?: boolean; stopTrendMoves?: number }>(p);
     if (!r) return;
     const v = r.value;
     if (typeof v.stopLoss === "boolean") this.base = { ...this.base, stopLoss: v.stopLoss };
@@ -396,6 +396,7 @@ export class Trader {
     if (v.risk && v.risk in RISK_PRESETS) this.base = { ...this.base, risk: v.risk as Risk };
     if (typeof v.partial === "boolean") this.base = { ...this.base, partial: v.partial };
     if (typeof v.autoShard === "boolean") this.base = { ...this.base, autoShard: v.autoShard };
+    if (v.ownBalanceUsd === null || (typeof v.ownBalanceUsd === "number" && v.ownBalanceUsd > 0)) this.base = { ...this.base, ownBalanceUsd: v.ownBalanceUsd ?? null };
     if (Array.isArray(v.assets)) this.base = { ...this.base, assets: v.assets.filter((x) => typeof x === "string") };
   }
 
@@ -403,7 +404,7 @@ export class Trader {
     const p = this.deps.settingsPath;
     if (!p) return;
     try {
-      writeAtomic(p, JSON.stringify({ risk: this.base.risk, partial: this.base.partial, autoShard: this.base.autoShard, assets: this.base.assets, stopLoss: this.base.stopLoss, stopCents: this.base.stopCents, thesisStop: this.base.thesisStop, thesisSd: this.base.thesisSd, stopHoldSec: this.base.stopHoldSec, stopChart: this.base.stopChart, stopTrend: this.base.stopTrend, stopTrendMoves: this.base.stopTrendMoves }));
+      writeAtomic(p, JSON.stringify({ risk: this.base.risk, partial: this.base.partial, autoShard: this.base.autoShard, ownBalanceUsd: this.base.ownBalanceUsd ?? null, assets: this.base.assets, stopLoss: this.base.stopLoss, stopCents: this.base.stopCents, thesisStop: this.base.thesisStop, thesisSd: this.base.thesisSd, stopHoldSec: this.base.stopHoldSec, stopChart: this.base.stopChart, stopTrend: this.base.stopTrend, stopTrendMoves: this.base.stopTrendMoves }));
     } catch {}
   }
 
@@ -463,6 +464,13 @@ export class Trader {
   /** Real money: move cash to Kalshi's crypto shard by itself when an order is refused for lack of cash there (true), or never (false). */
   setAutoShard(b: boolean) {
     this.base = { ...this.base, autoShard: !!b };
+    this.saveSettings();
+  }
+
+  /** Real money: give this trader its own balance (a dollar amount), or null to go back to sharing the account. Applies from its next order. */
+  setOwnBalance(usd: number | null) {
+    if (usd !== null && !(Number.isFinite(usd) && usd > 0 && usd <= 1_000_000)) throw new Error("the trader's own real balance must be a dollar amount above $0 (or empty to share the account)");
+    this.base = { ...this.base, ownBalanceUsd: usd === null ? null : Math.round(usd * 100) / 100 };
     this.saveSettings();
   }
 
@@ -1188,7 +1196,9 @@ export class Trader {
     // (the real cash only caps an order the account cannot pay for; see execute)
     const la = this.deps.liveAccount?.();
     if (la && sizing) {
-      const start = this.deps.paperStartUsd?.() ?? PAPER_EQUITY_USD;
+      // with its own balance it sizes from that amount instead (and so never has more than it at work); without one, from the paper starting amount
+      const own = this.base.ownBalanceUsd;
+      const start = own !== null && own !== undefined && own > 0 ? own : this.deps.paperStartUsd?.() ?? PAPER_EQUITY_USD;
       const equity = start + la.realizedUsd;
       const cash = Math.max(0, equity - la.atWorkUsd);
       return { source: "live", balanceUsd: s?.balanceUsd ?? null, cashUsd: cash, equityUsd: equity, deployedUsd: la.atWorkUsd, positions: la.open + la.pending, resting: s ? s.resting.length : 0, ageMs: s ? now - s.fetchedAt : 0, realizedUsd: la.realizedUsd, marked: false, startUsd: start };
@@ -1778,6 +1788,8 @@ export class Trader {
       keyHint: this.client ? this.client.keyId.slice(0, 4) + "…" + this.client.keyId.slice(-3) : null,
       orderApi: this.client?.orderApi ?? null,
       account: this.accountView(),
+      // real money with its own balance: what is left of it (its amount plus what its real trades made or lost, minus what is at work)
+      ownAccount: this.base.ownBalanceUsd ? this.accountViewFor("live", true) : null,
       accountError: this.accountError,
       risk: this.cfg.risk,
       riskPreset: p,

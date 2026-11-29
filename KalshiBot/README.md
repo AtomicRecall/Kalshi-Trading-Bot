@@ -470,3 +470,8 @@ Header position colors now follow profit, not the coin vs the target: green whil
 Journal: every entry has a Copy for Claude button that copies the whole entry (as written, plus its raw data as JSON) in one block, ready to paste into a chat.
 
 P&L graph: by default (Trades: as in each trader's tab) each trader's line uses the same trades its tab's trades section shows (paper, or real money while it runs on it, or the Paper / Real money toggle), so totals and trade counts match; it redraws when the toggle changes.
+
+### Shared paper balance / own real balance
+
+- Paper: tick "Shared by all traders" next to the paper starting balance and every trader's paper trades draw on ONE paper account of that amount. Off (the default): each trader has its own paper account of that amount.
+- Real money: type an amount in "Own real balance $" next to a trader's REAL MONEY button. That trader then sizes its bets from that amount plus what its own real trades made or lost, and never has more than that at work. "Share" (or an empty box) goes back to sharing the Kalshi account with the other real-money traders. Each trader keeps its own setting.
