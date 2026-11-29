@@ -86,7 +86,7 @@ export const BROAD_MIN = 3;
 const r2 = (x: number) => Math.round(x * 100) / 100;
 
 /** The value at (or just before) t, from observations sorted by time; null if the nearest one is more than 5 s older. */
-function valueAt(obs: Obs[], t: number): number | null {
+export function valueAt(obs: Obs[], t: number): number | null {
   let lo = 0, hi = obs.length - 1;
   if (hi < 0 || obs[0].t > t) return null;
   while (lo < hi) {

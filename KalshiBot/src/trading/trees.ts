@@ -52,6 +52,18 @@ export const TREES: Record<string, TreeStep[]> = {
   ],
   sniper: SNIPER,
   spicy: SNIPER.map((s) => (s.id === "sure" ? { ...s, label: "Model sure enough (95% is enough)" } : s)),
+  // The Looker: one side looks safe, but the coin has started to turn back: it bets on the turn (looker.ts)
+  looker: [
+    ...COMMON,
+    { id: "time", label: "In the last 10 minutes" },
+    { id: "holding", label: "Not already holding this window" },
+    { id: "favorite", label: "One side looks safe (70-97¢)" },
+    { id: "price", label: "The other side is cheap (35¢ or less)" },
+    { id: "chart", label: "Chart history to measure a turn" },
+    { id: "look", label: "A sign of a turn" },
+    { id: "record", label: "Betting that sign has been paying" },
+    ...TAIL,
+  ],
   sniper2: [
     ...COMMON,
     { id: "time", label: "Under 2 minutes left" },

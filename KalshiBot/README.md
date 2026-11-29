@@ -481,3 +481,14 @@ P&L graph: by default (Trades: as in each trader's tab) each trader's line uses 
 - A paper buy now goes through the same checks as a real order (price still under the limit, never buying the side opposite to what the trader holds), then "travels" as long as a real order does: the typical (median) time of your last 40 real orders, 350 ms until real orders have been timed (kept in order-latency.json).
 - Halfway through that wait it is matched against a brand-new order book, what is for sale when a real order would reach Kalshi. It buys only what is still there at or under its limit, so it can come back partly filled or with nothing, like a real order.
 - Every buy, paper or real, says how long the order took and how old the price was when it went out.
+
+### The Looker
+
+- A trader that bets on the turn: in the last 10 minutes of a window, when one side looks safe (70-97c) but the coin has started to snap back toward the line, it buys the cheap side (35c or less) with a small stake (1/2/3% of its account at Cautious/Balanced/Aggressive), held to the end (no stop-loss unless you switch one on).
+- Signs of a turn: snapping back 1.5+ one-minute moves in the last 60 s; turning back 0.5+ in the last 30 s while other coins had run the same way; turning back 0.5+ in the last 30 s after a 1+ SD run its way.
+- Each sign keeps a scorecard (looker.json) of every setup it fired on, bought or only watched: how often the window really turned against the win rate the cheap side's price needs. A sign is bet on only while it is more than 60% sure the turn pays (after 15+ setups) and stops below 30%. The scorecards start from the chart snapshots of every past buy of the other traders.
+- Its own journal (lookerjournal.json), P&L line and trades file (trades-looker.jsonl).
+
+### P&L right after the close
+
+- When a window closes, every trader's P&L settles its trades from the bot's own copy of the price feed within a few seconds (marked "estimated"), when the result is clear. Kalshi's official result replaces it when it is published. Too close to call: it waits for Kalshi.

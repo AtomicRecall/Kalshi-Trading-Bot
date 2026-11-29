@@ -6,12 +6,12 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x, d = 2) => (x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "$") + Math.abs(Number(x)).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }));
 const etTime = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
-const NAMES = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", gambler: "Default Gambler" };
-const ORDER = ["paper", "sniper", "sniper2", "spicy", "gambler"];
+const NAMES = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", gambler: "Default Gambler", looker: "The Looker" };
+const ORDER = ["paper", "sniper", "sniper2", "spicy", "gambler", "looker"];
 
 let token = "";
 let st = null; // /api/trade/state (key, risk, options)
-const S = { paper: null, sniper: null, sniper2: null, spicy: null, gambler: null }; // /api/algo/state?which=
+const S = { paper: null, sniper: null, sniper2: null, spicy: null, gambler: null, looker: null }; // /api/algo/state?which=
 let paperInfo = null; // /api/paper/state
 let who = sessionStorage.getItem("hdWho") || "paper";
 // the trades section shows a trader's "paper" or "live" trades. It follows what that trader is running (Real money while it runs on real money,
@@ -50,6 +50,7 @@ house.innerHTML = `
   <span class="btn-pair" data-k="sniper2"><button id="m-s2" class="btn both">Sniper 2 (FAKE MONEY)</button><button id="m-s2-real" class="btn live">Sniper 2 (REAL MONEY)</button></span>
   <span class="btn-pair" data-k="spicy"><button id="m-sp" class="btn spicy">🌶️ Spicy Sniper (FAKE MONEY)</button><button id="m-sp-real" class="btn live">Spicy Sniper (REAL MONEY)</button></span>
   <span class="btn-pair" data-k="gambler"><button id="m-gb" class="btn">🎲 Default Gambler (FAKE MONEY)</button><button id="m-gb-real" class="btn live">Default Gambler (REAL MONEY)</button></span>
+  <span class="btn-pair" data-k="looker"><button id="m-lk" class="btn">👀 The Looker (FAKE MONEY)</button><button id="m-lk-real" class="btn live">The Looker (REAL MONEY)</button></span>
   <button id="m-stop" class="btn stop">■ Stop all</button>
 </div>
 <div class="hd-sets small">
@@ -268,7 +269,8 @@ function posGrid(a, mode) {
   return grp("open", "OPEN", "the 15-minute window is still running; nothing is decided yet") + grp("pending", "PENDING", "the window has closed and Kalshi has not paid out; we settle these ourselves from the same price feed") + grp("unknown", "LOOKING UP", "");
 }
 
-const paperBadge = (e) => (e.status === "won" ? '<b class="up">WON</b>' : e.status === "lost" ? '<b class="down">LOST</b>' : e.status === "open" ? '<span style="color:var(--blue)">open</span>' : '<span style="color:var(--amber)">pending</span>');
+const estMark = (e) => (e.estimated ? ' <span class="lb-est" title="Settled from the bot\'s own price feed the moment the window closed; Kalshi\'s official result replaces it in a few minutes">· estimated</span>' : "");
+const paperBadge = (e) => (e.status === "won" ? '<b class="up">WON</b>' + estMark(e) : e.status === "lost" ? '<b class="down">LOST</b>' + estMark(e) : e.status === "open" ? '<span style="color:var(--blue)">open</span>' : '<span style="color:var(--amber)">pending</span>');
 // every order this trader sent (paper or real), filled or not, and why: a real order that did not fill shows here and in the Real money list
 const ORDER_ST = { filled: '<b class="up">FILLED</b>', partial: '<b class="up">PART FILLED</b>', nofill: '<b style="color:var(--amber)">NOT FILLED</b>', blocked: '<span class="dim">NOT SENT</span>', error: '<b class="down">ERROR</b>' };
 function ordersHtml(list, max = 60) {
@@ -310,6 +312,12 @@ const ABOUT = {
 <li>The bet: up to twice Default's per-market share of the account (at most 30%), growing with how sure the call is: a quarter of that at a lean, all of it from 80% sure.</li>
 <li>Any price up to 98¢, with 3¢ of room for the price to move; never 99¢ or more, where even a right call pays nothing after the fee. No profit-edge limit.</li>
 <li>It follows Default's lessons without teaching them: its bets never change Default's lessons.</li></ul>`,
+  looker: `<p><b>👀 The Looker</b> hunts the "unlucky" losses of the other traders: a window whose finish looks settled, where the coin turns around right after they buy. It bets on the turn.</p>
+<ul><li>It looks during the last 10 minutes of every window, at any coin where one side looks safe (70-97¢) and the other side is cheap (35¢ or less).</li>
+<li>Signs of a turn it watches for: the coin snapping back toward the line in the last minute; turning back in the last 30 seconds while other coins had run the same way; turning back after a sharp run its way.</li>
+<li>When a sign shows up, it buys the cheap side: a small stake (1% of its account at Cautious, 2% at Balanced, 3% at Aggressive), held to the end. Most of these bets lose; one that wins pays several times its cost.</li>
+<li>It only bets on a sign while that sign has been paying: each sign keeps a scorecard of every setup it fired on (bought or only watched), started from the chart snapshots of every past buy of the other traders, and it stops betting a sign whose scorecard turns bad.</li>
+<li>No stop-loss unless you switch one on: a turn usually comes in the last seconds.</li></ul>`,
 };
 
 // rebuilding big panels every refresh is what makes the page feel slow: only write HTML that changed
@@ -352,6 +360,8 @@ function render() {
   setBtn("#m-sp", m("spicy") === "paper", "● 🌶️ Spicy Sniper (FAKE MONEY) running: click to stop", "🌶️ Spicy Sniper (FAKE MONEY)", false, "");
   setBtn("#m-gb-real", m("gambler") === "live", "● Default Gambler (REAL MONEY) running: click to stop", "Default Gambler (REAL MONEY)", realOff && m("gambler") !== "live", realTitle);
   setBtn("#m-gb", m("gambler") === "paper", "● 🎲 Default Gambler (FAKE MONEY) running: click to stop", "🎲 Default Gambler (FAKE MONEY)", false, "");
+  setBtn("#m-lk-real", m("looker") === "live", "● The Looker (REAL MONEY) running: click to stop", "The Looker (REAL MONEY)", realOff && m("looker") !== "live", realTitle);
+  setBtn("#m-lk", m("looker") === "paper", "● 👀 The Looker (FAKE MONEY) running: click to stop", "👀 The Looker (FAKE MONEY)", false, "");
 
   const p = st.riskPreset;
   const risk = $("#c-risk");
@@ -600,11 +610,13 @@ $("#m-sniper").addEventListener("click", () => toggle("sniper", "paper"));
 $("#m-s2").addEventListener("click", () => toggle("sniper2", "paper"));
 $("#m-sp").addEventListener("click", () => toggle("spicy", "paper"));
 $("#m-gb").addEventListener("click", () => toggle("gambler", "paper"));
+$("#m-lk").addEventListener("click", () => toggle("looker", "paper"));
 $("#m-paper-real").addEventListener("click", () => toggle("paper", "live"));
 $("#m-sniper-real").addEventListener("click", () => toggle("sniper", "live"));
 $("#m-s2-real").addEventListener("click", () => toggle("sniper2", "live"));
 $("#m-sp-real").addEventListener("click", () => toggle("spicy", "live"));
 $("#m-gb-real").addEventListener("click", () => toggle("gambler", "live"));
+$("#m-lk-real").addEventListener("click", () => toggle("looker", "live"));
 $("#m-stop").addEventListener("click", async () => {
   try { await postJson("/api/algo/mode", { which: ORDER, mode: "off" }); await api("/api/trade/stop", {}).catch(() => {}); say(""); pollAll(); } catch (e) { say(e.message); }
 });

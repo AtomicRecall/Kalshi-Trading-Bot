@@ -13,7 +13,7 @@ const sgn = (x) => (x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "+$") + 
 const cents = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
 const et = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
 
-const SN = [["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"]];
+const SN = [["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"], ["looker", "The Looker"]];
 const whoName = (w) => (w === "paper" ? "Default" : w === "gambler" ? "Default Gambler" : (SN.find(([k]) => k === w) || [w, w])[1]);
 let who = (() => { try { return sessionStorage.getItem("hdWho") || "paper"; } catch { return "paper"; } })(); // whose journal
 let host = null; // where it is drawn

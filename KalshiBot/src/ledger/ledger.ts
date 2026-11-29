@@ -45,6 +45,8 @@ export interface LedgerEntry {
   /** pnl / (cost + fee). */
   roi: number | null;
   note: string;
+  /** Settled from the bot's own price feed right after the window closed, until Kalshi publishes its official result (which then replaces it). */
+  estimated?: boolean;
 }
 
 interface LogLine {
@@ -204,6 +206,37 @@ export class Ledger {
     return out;
   }
 
+  /**
+   * The bot's own settlement of a closed window, from its copy of Kalshi's price feed (the last-minute average against the line): "yes" / "no", or
+   * null while it is too close to call or the feed does not cover the close yet. Set by the server. The P&L counts it at once; Kalshi's official
+   * result replaces it when it comes (a few minutes later).
+   */
+  estimate: ((ticker: string, closeMs: number) => "yes" | "no" | null) | null = null;
+  private est = new Map<string, "yes" | "no">();
+  private estTried = new Map<string, number>();
+  private estVer = 0;
+  /** Markets with a buy still undecided, and when they close (from the last entries()). */
+  private awaiting = new Map<string, number>();
+
+  /** Settle every just-closed window with an undecided buy from the bot's own feed (called every second; each market is tried at most every 2 s). */
+  estimateTick(now = Date.now()) {
+    if (!this.estimate || !this.awaiting.size) return;
+    for (const [ticker, closeMs] of this.awaiting) {
+      if (this.est.has(ticker) || this.cache.get(ticker)?.result) continue;
+      if (now < closeMs + 1500 || now > closeMs + 6 * 3600_000) continue; // the feed needs a moment past the close; very old ones wait for Kalshi
+      if (now - (this.estTried.get(ticker) ?? 0) < 2000) continue;
+      this.estTried.set(ticker, now);
+      let r: "yes" | "no" | null = null;
+      try {
+        r = this.estimate(ticker, closeMs);
+      } catch {}
+      if (r) {
+        this.est.set(ticker, r);
+        this.estVer++;
+      }
+    }
+  }
+
   /** Look up settlement for windows whose result is not known yet (a few per call; results that are final are cached forever). */
   async refresh(now = Date.now(), maxLookups = 6): Promise<void> {
     if (this.inflight || now - this.lastRefresh < 5_000) return;
@@ -253,7 +286,7 @@ export class Ledger {
     // the result only changes with the log, what is known about each market, the resets, and which known markets have closed by `now`
     let closed = 0;
     for (const c of this.cache.values()) if (c.closeMs && c.closeMs <= now) closed++;
-    const key = [lg.key, this.cacheVer, since, liveSince, closed].join("|");
+    const key = [lg.key, this.cacheVer, since, liveSince, closed, this.estVer].join("|");
     if (this.entriesCache && this.entriesCache.key === key) return this.entriesCache.out.slice();
     const out: LedgerEntry[] = [];
     const lines = lg.lines;
@@ -280,8 +313,13 @@ export class Ledger {
       let endPrice: number | null = null;
       let endedFor: number | null = null;
       let gross: number | null = null;
-      if (c?.result) {
-        const pr = tradeProfit({ contracts: l.filled, buyPrice: l.avgPrice, endPrice: settlementPrice(l.side, c.result), buyFee: fee });
+      // Kalshi's official result, or until it is published the bot's own settlement from its price feed (marked estimated)
+      const winClose = c?.closeMs ?? (Math.floor(l.at / 900_000) + 1) * 900_000;
+      const res = c?.result ?? (winClose <= now ? this.est.get(l.ticker) ?? null : null);
+      const estimated = !c?.result && !!res;
+      if (!res) this.awaiting.set(l.ticker, winClose);
+      if (res) {
+        const pr = tradeProfit({ contracts: l.filled, buyPrice: l.avgPrice, endPrice: settlementPrice(l.side, res), buyFee: fee });
         status = pr.endPrice === 1 ? "won" : "lost";
         pnl = pr.netUsd;
         endPrice = pr.endPrice;
@@ -290,9 +328,11 @@ export class Ledger {
       } else if (c?.closeMs && c.closeMs <= now) status = "pending";
       else if (c?.closeMs) status = "open";
       else status = "pending"; // window details not looked up yet
-      out.push({ id: `${l.mode}:${l.ticker}:${l.at}`, at: l.at, mode: l.mode, asset: l.asset, ticker: l.ticker, side: l.side, tier: l.tier, contracts: l.filled, requested: l.requested, avgPrice: l.avgPrice, limitPrice: l.limitPrice, feeUsd: fee, costUsd: cost, status, closeMs: c?.closeMs ?? null, result: c?.result ?? null, endPrice, endedForUsd: endedFor, grossUsd: gross, pnlUsd: pnl, roi: pnl === null ? null : pnl / (cost + fee), note: l.note });
+      out.push({ id: `${l.mode}:${l.ticker}:${l.at}`, at: l.at, mode: l.mode, asset: l.asset, ticker: l.ticker, side: l.side, tier: l.tier, contracts: l.filled, requested: l.requested, avgPrice: l.avgPrice, limitPrice: l.limitPrice, feeUsd: fee, costUsd: cost, status, closeMs: c?.closeMs ?? (estimated ? winClose : null), result: res, endPrice, endedForUsd: endedFor, grossUsd: gross, pnlUsd: pnl, roi: pnl === null ? null : pnl / (cost + fee), note: l.note, ...(estimated ? { estimated: true } : {}) });
     }
     for (const e of out) e.windowCloseMs = this.cache.get(e.ticker)?.closeMs ?? (Math.floor(e.at / 900_000) + 1) * 900_000;
+    // a market that has its official result no longer waits for the bot's own settlement
+    for (const t of [...this.awaiting.keys()]) if (this.cache.get(t)?.result) this.awaiting.delete(t);
     out.sort((a, b) => b.at - a.at);
     this.entriesCache = { key, out };
     return out.slice();

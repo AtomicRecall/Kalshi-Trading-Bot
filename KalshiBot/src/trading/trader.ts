@@ -14,6 +14,7 @@ import { TakeProfit, PAPER_TP, SPICY_TP } from "./takeprofit.ts";
 import { WarnGate, LATE_SECS, HIGH_PRICE, judge } from "./warngate.ts";
 import { signAt, minuteMove, SHARP_SD, BROAD_MIN } from "../analysis/snapshots.ts";
 import { windowGate } from "../windowclock.ts";
+import { LookerBrain, SIGNS, LOOK_SECS, MIN_SECS, FAV_MIN, FAV_MAX, OPP_MAX, lookerFeatures, type SignId } from "./looker.ts";
 import { feePerContract, type EntryNote, type Learner, type PatternNote, type WindowInfo } from "../learning/learner.ts";
 import type { LocalResolution } from "../learning/localResolve.ts";
 
@@ -120,7 +121,9 @@ export interface TraderDeps {
   /** The "Sniper" algorithm: only the last 5 minutes, only contracts priced 88-99¢, only when the projected graph is aligned with the prediction. Paper, or real money when you start it that way (buy-only, same rules).
    *  "spicy" is Spicy Sniper: Sniper's brain, but 95% sure is enough for it and it bets 2.5x as much (SPICY_CONF, spicyLimits).
    */
-  sniper?: "sniper" | "sniper2" | "spicy";
+  sniper?: "sniper" | "sniper2" | "spicy" | "looker";
+  /** THE LOOKER's brain (with sniper: "looker"): its signs of a turn and their scorecards (looker.ts). */
+  looker?: LookerBrain;
   /**
    * Default Gambler: Default exactly (its checks, lessons, warning-sign rule, take-profit, stop-loss, top-ups), except the buy: instead of only buying a
    * contract that is priced right, it bets big on its UP / DOWN call at whatever sellers ask, up to 98¢ (see gambleCandidate in strategy.ts).
@@ -375,7 +378,7 @@ export class Trader {
     this.deps = deps;
     const tpRules = deps.sniper === "spicy" ? SPICY_TP : !deps.sniper ? PAPER_TP : null;
     this.tp = deps.takeProfit && tpRules ? new TakeProfit(deps.takeProfitPath ?? null, () => this.now(), tpRules) : null;
-    this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : "sniper");
+    this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : deps.sniper === "looker" ? "looker" : "sniper");
     if (deps.sniper === "spicy") this.snj.capP = SPICY_CONF;
     this.gate = new WarnGate(deps.warnGatePath ?? null, () => this.now());
     this.loadLog();
@@ -669,6 +672,65 @@ export class Trader {
     const stake = spicy ? ` Stake $${spend.toFixed(2)}, ${Math.round((spend / acct.equityUsd) * 100)}% of its account (up to ${Math.round(lim.perMarket * 100)}% in one market, 2.5x Sniper's).` : "";
     const reason = `${spicy ? "SPICY SNIPER" : "SNIPER"}: ${Math.round(secs)}s left, ${side} at ${Math.round(ask * 100)}¢ (${tier.name}). Every projection line stays on the ${side} side of the line at ${strike.toFixed(2)} (typical ${d2(mg.med)}, band ${d2(mg.band)}, extreme edge ${d2(mg.extreme)}), ${obv.toFixed(2)} SD clear (needs ${reqObv.toFixed(2)} at this time), model ${(pSide * 100).toFixed(1)}% sure${easier ? `, and 95% is enough for it${easier}` : ""}.${stake} ${this.cfg.stopLoss ? `${this.stopWords(stopBid, true)}, or sooner if the price crosses the line` : "No stop-loss (switched off): held to the end"}`;
     this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike, tightest, fav: sig.favSigma ?? null });
+  }
+
+  /**
+   * THE LOOKER: when one side looks safe (70-97¢) in the last 10 minutes but the coin has started to snap back toward the line, bet on the turn: buy
+   * the cheap side, a small stake (1-3% of its account by risk level), held to the end. Each sign of a turn is bet on only while its scorecard says
+   * betting the turn pays (looker.ts); every setup it sees is scored, bought or not, so it keeps learning while it only watches.
+   */
+  private tryLooker(rows: PlanRow[], queue: Parameters<Trader["trySniper"]>[1], x: Parameters<Trader["trySniper"]>[2]) {
+    const { rt, sig, m, book, symbol, acct, note0, pUse } = x;
+    const L = this.deps.looker;
+    const no = (step: string, reason: string, state: PlanRow["state"] = "no-call") => rows.push({ step, asset: symbol, ticker: m.ticker, state, reason, secondsToClose: sig.secondsToClose });
+    if (!L) return no("brain", "no scorecards");
+    const secs = sig.secondsToClose;
+    const c = (p: number) => `${Math.round(p * 100)}¢`;
+    if (secs > LOOK_SECS || secs < MIN_SECS) return no("time", secs > LOOK_SECS ? `looks during the last ${LOOK_SECS / 60} minutes (${Math.round(secs)}s left)` : "too close to the close for an order to arrive");
+    const ms = this.marketState(m.ticker, x.planMode);
+    if (ms.exposure > 0) return no("holding", "already holding this window", "at-target");
+    const q = this.quotes(book);
+    if (q.askYes === null || q.askNo === null) return no("price", "no price on both sides");
+    const fav: Side = q.askYes >= q.askNo ? "YES" : "NO";
+    const favAsk = fav === "YES" ? q.askYes : q.askNo;
+    const side: Side = fav === "YES" ? "NO" : "YES";
+    const ask = side === "YES" ? q.askYes : q.askNo;
+    if (favAsk < FAV_MIN) return no("favorite", `no side looks safe yet (${fav} at ${c(favAsk)}, it looks for ${c(FAV_MIN)}-${c(FAV_MAX)})`);
+    if (favAsk > FAV_MAX) return no("favorite", `${fav} at ${c(favAsk)} is all but settled: nothing to bet on`);
+    if (ask > OPP_MAX) return no("price", `the cheap side (${side}) costs ${c(ask)}, over ${c(OPP_MAX)}`);
+    const sliceOf = (a: string) => {
+      const sr = this.deps.getAsset(a)?.collector.series;
+      return sr ? (from: number, to: number) => sr.slice(from, to) : null;
+    };
+    const openMs = Date.parse(m.openTime);
+    const closeMs = Date.parse(m.closeTime);
+    const f = lookerFeatures(sliceOf, this.deps.listAssets(), symbol, fav, this.now(), openMs);
+    if (!f) return no("chart", "not enough chart history yet to measure a turn");
+    const d1 = (v: number | null) => (v === null ? "?" : (v >= 0 ? "+" : "") + v.toFixed(1));
+    const fired = SIGNS.filter((s) => s.test(f));
+    if (!fired.length) return no("look", `${fav} looks safe at ${c(favAsk)} and nothing says it will turn (last 60 s ${d1(f.m60)}, last 30 s ${d1(f.m30)} one-minute moves its way)`);
+    const open = fired.filter((s) => L.isOpen(s.id));
+    L.note({ at: this.now(), asset: symbol, ticker: m.ticker, side: fav, opp: ask, closeMs, signs: fired.map((s) => s.id), bought: open.length > 0 && this.mode !== "off" });
+    if (!open.length) return no("record", `a sign of a turn (${fired.map((s) => s.words(f)).join("; ")}), but betting the turn on it has not been paying lately: ${L.words(fired[0].id)}. Only watching.`, "blocked");
+    const rp = RISK_PRESETS[this.cfg.risk];
+    const share = this.cfg.risk === "cautious" ? 0.01 : this.cfg.risk === "aggressive" ? 0.03 : 0.02;
+    const room = Math.max(0, rp.deployed * acct.equityUsd - acct.deployedUsd);
+    const spend = Math.min(acct.cashUsd, room, acct.equityUsd * share);
+    const n = roundQty(spend / (ask + 0.01), this.cfg.partial);
+    if (n < qtyStep(this.cfg.partial)) return no("cash", "not enough cash or room for a contract", "blocked");
+    const fee = orderFee(n, ask) / n;
+    if (1 - ask - fee <= 0) return no("profit", `${side} at ${c(ask)} plus the fee leaves no profit even if the turn comes`);
+    const ids = open.map((s) => s.id as SignId);
+    const pSide = L.chance(ids);
+    const checks: SniperCheck[] = [
+      { name: "time", ok: true, detail: `${Math.round(secs)}s left` },
+      { name: "looks safe", ok: true, detail: `${fav} costs ${c(favAsk)}: the other traders would buy it; the price is ${d1(f.favNow)} one-minute moves on its side of the line` },
+      ...SIGNS.map((s) => ({ name: `sign: ${s.name}`, ok: s.test(f) && L.isOpen(s.id), detail: s.test(f) ? `${s.words(f)}; ${L.isOpen(s.id) ? "bet on" : "only watched"}: ${L.words(s.id)}` : `not seen (${L.isOpen(s.id) ? "bet on" : "only watched"}: ${L.words(s.id)})` })),
+      { name: "the bet", ok: true, detail: `${side} at ${c(ask)}: wins ${c(1 - ask)} a contract if the turn comes, loses ${c(ask)} if not` },
+      { name: "profit possible after the fee", ok: true, detail: `+${((1 - ask - fee) * 100).toFixed(1)}¢ a contract if the turn comes` },
+    ];
+    const reason = `THE LOOKER: ${fav} looks safe at ${c(favAsk)} with ${Math.round(secs)}s left, but ${open.map((s) => s.words(f)).join(", and ")}. Betting on the turn: ${side} at ${c(ask)} (wins ${c(1 - ask)}, risks ${c(ask)}). Scorecard: ${L.words(ids[0])}. Stake ${spend.toFixed(2)}, ${Math.round(share * 100)}% of its account, held to the end.`;
+    this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid: 0.01, strike: m.strike ?? 0, tightest: 0, fav: sig.favSigma ?? null, noThesis: true });
   }
 
   /**
@@ -1261,6 +1323,7 @@ export class Trader {
     if (this.guards.size) this.manageGuards();
     this.tp?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     if (this.deps.sniper) this.snj.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
+    this.deps.looker?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     this.gate.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     const mode = this.mode;
     // Keep the account fresh whenever a key is connected, so even the OFF preview reflects your real cash and orders.
@@ -1322,7 +1385,7 @@ export class Trader {
         continue;
       }
       if (this.deps.sniper) {
-        if (book) (this.deps.sniper === "sniper2" ? this.trySniper2 : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
+        if (book) (this.deps.sniper === "looker" ? this.tryLooker : this.deps.sniper === "sniper2" ? this.trySniper2 : this.trySniper).call(this, rows, queue, { rt, sig, m, book, symbol, acct, note0, pUse, planMode });
         else rows.push({ step: "book", asset: symbol, ticker: m.ticker, state: "waiting", reason: "no fresh order book", secondsToClose: sig.secondsToClose });
         continue;
       }

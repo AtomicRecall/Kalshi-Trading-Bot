@@ -93,7 +93,7 @@ const r2 = (x: number) => Math.round(x * 100) / 100;
 export class SniperJournal {
   params: SniperParams;
   readonly defaults: SniperParams;
-  readonly kind: "sniper" | "sniper2" | "amalgam";
+  readonly kind: "sniper" | "sniper2" | "amalgam" | "looker";
   entries: SniperEntry[] = [];
   restored: "none" | "main" | "backup" = "none";
   savedAt = 0;
@@ -104,11 +104,11 @@ export class SniperJournal {
   private file: string | null;
   private now: () => number;
 
-  constructor(path: string | null, now: () => number = Date.now, kind: "sniper" | "sniper2" | "amalgam" = "sniper") {
+  constructor(path: string | null, now: () => number = Date.now, kind: "sniper" | "sniper2" | "amalgam" | "looker" = "sniper") {
     this.file = path;
     this.now = now;
     this.kind = kind;
-    this.defaults = kind === "sniper2" ? DEFAULT_SNIPER2 : kind === "amalgam" ? DEFAULT_AMALGAM : DEFAULT_SNIPER;
+    this.defaults = kind === "sniper2" ? DEFAULT_SNIPER2 : kind === "amalgam" || kind === "looker" ? DEFAULT_AMALGAM : DEFAULT_SNIPER;
     this.params = { ...this.defaults };
     if (!path) return;
     const r = readJsonSafe<Saved>(path);
@@ -177,7 +177,7 @@ export class SniperJournal {
       if (o) e.outcome = o;
       e.result = this.review(e);
       e.result.stop = this.reviewStop(e, e.result.netUsd, e.result.holdNetUsd);
-      e.result.call = this.kind === "amalgam" ? this.callLinesAmalgam(e) : this.callLines(e);
+      e.result.call = this.kind === "amalgam" ? this.callLinesAmalgam(e) : this.kind === "looker" ? this.callLinesLooker(e) : this.callLines(e);
       delete e.samples;
       e.status = "reviewed";
       n++;
@@ -225,6 +225,8 @@ export class SniperJournal {
       if (holdNet !== undefined && holdNet > net && e.sale.reason.startsWith("stop-loss (trend)")) {
         // a trend stop has no width below the price paid: nothing to widen
         next = "It would have won if held: the coin's move against it did not last. The trend stop sells on a move of the strength you set; a stronger setting sells less often.";
+      } else if (holdNet !== undefined && holdNet > net && this.kind === "looker") {
+        next = "It would have won if held: the turn came after the stop sold. The Looker's bets are cheap and meant to be held to the end; its stop is off unless you switch it on.";
       } else if (holdNet !== undefined && holdNet > net && this.kind === "amalgam") {
         next = "It would have won if held: the stop sold a trade the council had right. Its stop is the ordinary one (or your own distance); the council is still scored on how the window ended.";
       } else if (holdNet !== undefined && holdNet > net) {
@@ -245,7 +247,12 @@ export class SniperJournal {
       happened = e.outcome
         ? `Bought ${e.contracts} ${side} at ${cents(e.entry)} (cost $${e.costUsd.toFixed(2)}). The window ended ${e.outcome.toUpperCase()}, so the contract ended for $${ended.toFixed(2)}: ${gain(net)} after fees (${perContract(net)}).`
         : `Bought ${e.contracts} ${side} at ${cents(e.entry)} (cost $${e.costUsd.toFixed(2)}). The result was never reported, so it is not scored.`;
-      if (this.kind === "amalgam") {
+      if (this.kind === "looker") {
+        // The Looker changes no setting here: each sign's scorecard learns from every window it watched (see looker.ts)
+        next = good
+          ? `The turn came: the favorite lost and the cheap side paid ${gain(net)}. The scorecard of every sign that fired counts it as a turn.`
+          : `No turn: the favorite held and the bet lost ${gain(net)}. Most bets on a turn lose; they pay only if the turns come often enough for their price. The scorecard of every sign that fired counts it, and a sign that stops paying is no longer bet on.`;
+      } else if (this.kind === "amalgam") {
         // Amalgamation changes nothing here: whom it trusts and how much agreement it needs are learned by its council from every call (see amalgamation.ts)
         const said = (ok: boolean) => e.checks.filter((c) => c.ok === ok && / trade$/.test(c.name)).map((c) => c.name.replace(/ \(trusted.*$/, "")).join(", ") || "nobody";
         next = good ? `It paid ${gain(net)}. The traders that called it a good trade (${said(true)}) gain trust; those that did not (${said(false)}) lose some.` : `It lost. The traders that called it a good trade (${said(true)}) lose trust; those that did not (${said(false)}) gain some. If approvals like this keep losing, it asks for more agreement before buying.`;
@@ -283,14 +290,31 @@ export class SniperJournal {
             p.minFav = to;
           } else {
             const to = r2(clamp(p.minP + 0.01, 0.95, 0.99));
-            changes.push(`required probability ${Math.round(p.minP * 100)}% → ${Math.round(to * 100)}%`);
+            if (to !== p.minP) changes.push(`required probability ${Math.round(p.minP * 100)}% → ${Math.round(to * 100)}%`);
             p.minP = to;
           }
-          next += " Second time: now applied.";
+          next += changes.length ? " Second time: now applied." : " Second time: it already asks for the most it can, so nothing changes.";
         } else next += " First time: noted.";
       }
     }
     return { endedForUsd: ended, netUsd: net, netCents: Math.round((net / e.contracts) * 100), how, holdNetUsd: holdNet, happened, next, verdict: good ? "good" : "bad", changes };
+  }
+
+  /** The Looker's "what to think about next time": what looked safe, the signs of a turn it saw, and whether the turn came. */
+  private callLinesLooker(e: SniperEntry): string[] {
+    const r = e.result!;
+    const out: string[] = [];
+    const fav = e.side === "YES" ? "NO" : "YES";
+    out.push(`What looked safe: ${fav}. Its bet: the turn, ${e.side} at ${cents(e.entry)}, ${Math.round(e.secsLeft)}s before the close (it thought a turn about ${Math.round(e.pSide * 100)}% likely; the price needs about ${Math.round(e.entry * 100)}%).`);
+    for (const c of e.checks.filter((c) => c.name.startsWith("sign: ") && c.ok)) out.push(`Sign of a turn: ${c.name.slice(6)}: ${c.detail}.`);
+    if (!e.outcome) {
+      out.push("The window's result was never reported, so it cannot be said whether the turn came.");
+      return out;
+    }
+    const right = settlementPrice(e.side, e.outcome) === 1;
+    out.push(`The turn ${right ? "CAME" : "did NOT come"}: the window ended ${e.outcome.toUpperCase()}${e.sale ? `, and it was sold before the end at ${cents(e.sale.price)}` : ""}: ${gain(r.netUsd)} after fees.`);
+    out.push(`What to do next time: ${r.next}`);
+    return out;
   }
 
   /** Amalgamation's "what to think about next time": its own call, what each trader answered, whether the call was right, and what it does about it. */

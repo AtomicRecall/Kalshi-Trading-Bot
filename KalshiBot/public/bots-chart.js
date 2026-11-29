@@ -20,6 +20,7 @@ const ALL_BOTS = [
   ["sniper2", "Sniper 2", "🎯"],
   ["spicy", "Spicy Sniper", "🌶️"],
   ["gambler", "Default Gambler", "🎲"],
+  ["looker", "The Looker", "👀"],
 ];
 // the chart sits in one trader's tab and shows only that trader (mountBotsChart's "only"); the chart is rebuilt when another trader is picked
 let BOTS = ALL_BOTS;

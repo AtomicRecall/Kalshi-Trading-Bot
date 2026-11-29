@@ -7,9 +7,9 @@ const cls = (x) => (x > 0.004 ? "up" : x < -0.004 ? "down" : "dim");
 const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const cents = (x) => (x == null || !isFinite(x) ? "—" : Math.round(x * 100) + "¢");
 
-const TRADERS = [["paper", "📝 Default"], ["sniper", "🎯 Sniper"], ["sniper2", "🎯 Sniper 2"], ["spicy", "🌶️ Spicy Sniper"], ["gambler", "🎲 Default Gambler"]];
+const TRADERS = [["paper", "📝 Default"], ["sniper", "🎯 Sniper"], ["sniper2", "🎯 Sniper 2"], ["spicy", "🌶️ Spicy Sniper"], ["gambler", "🎲 Default Gambler"], ["looker", "👀 The Looker"]];
 const LABEL = Object.fromEntries(TRADERS);
-const state = { paper: null, sniper: null, sniper2: null, spicy: null, gambler: null }; // /api/trade/state and /api/algo/state
+const state = { paper: null, sniper: null, sniper2: null, spicy: null, gambler: null, looker: null }; // /api/trade/state and /api/algo/state
 let last = "";
 
 async function getJson(url) {

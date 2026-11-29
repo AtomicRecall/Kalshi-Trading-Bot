@@ -34,6 +34,6 @@ test("a real-money P&L reset sets earlier real trades aside (kept in the log), l
     assert.equal(new PaperResets(dir).live.house, T0 + 2000);
     // "all" resets every trader's real-money P&L
     again.resetLive("all", {}, T0 + 4000);
-    assert.deepEqual(Object.values(new PaperResets(dir).live), [T0 + 4000, T0 + 4000, T0 + 4000, T0 + 4000, T0 + 4000, T0 + 4000]); // every trader, the Default Gambler included
+    assert.deepEqual(Object.values(new PaperResets(dir).live), [T0 + 4000, T0 + 4000, T0 + 4000, T0 + 4000, T0 + 4000, T0 + 4000, T0 + 4000]); // every trader, the Default Gambler and The Looker included
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -1,8 +1,8 @@
 import { join } from "node:path";
 import { readJsonSafe, writeAtomic } from "./atomic.ts";
 
-export type PaperAccountName = "house" | "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler";
-const NAMES: PaperAccountName[] = ["house", "sniper", "sniper2", "spicy", "amalgam", "gambler"];
+export type PaperAccountName = "house" | "sniper" | "sniper2" | "spicy" | "amalgam" | "gambler" | "looker";
+const NAMES: PaperAccountName[] = ["house", "sniper", "sniper2", "spicy", "amalgam", "gambler", "looker"];
 
 /**
  * "Reset P&L": a trader's profit and loss start again from zero as of a moment in time, for its paper account or for its real-money trades.
@@ -17,8 +17,9 @@ export class PaperResets {
   spicy = 0;
   amalgam = 0;
   gambler = 0;
+  looker = 0;
   /** Real-money resets: real trades before these times no longer count in the P&L. */
-  live: Record<PaperAccountName, number> = { house: 0, sniper: 0, sniper2: 0, spicy: 0, amalgam: 0, gambler: 0 };
+  live: Record<PaperAccountName, number> = { house: 0, sniper: 0, sniper2: 0, spicy: 0, amalgam: 0, gambler: 0, looker: 0 };
   /** When each reset happened (paper or real money) and how many trades it set aside, newest last. */
   history: { which: PaperAccountName; at: number; archived: number; mode?: "paper" | "live" }[] = [];
   private file: string | null;
@@ -26,7 +27,7 @@ export class PaperResets {
   constructor(dir: string | null) {
     this.file = dir ? join(dir, "paper-reset.json") : null;
     if (!this.file) return;
-    const r = readJsonSafe<{ house?: number; sniper?: number; sniper2?: number; spicy?: number; amalgam?: number; gambler?: number; live?: Partial<Record<PaperAccountName, number>>; history?: PaperResets["history"] }>(this.file);
+    const r = readJsonSafe<{ house?: number; sniper?: number; sniper2?: number; spicy?: number; amalgam?: number; gambler?: number; looker?: number; live?: Partial<Record<PaperAccountName, number>>; history?: PaperResets["history"] }>(this.file);
     if (!r) return;
     for (const n of NAMES) {
       this[n] = Number(r.value[n]) || 0;
@@ -61,7 +62,7 @@ export class PaperResets {
     this.history = this.history.slice(-50);
     if (!this.file) return;
     try {
-      writeAtomic(this.file, JSON.stringify({ house: this.house, sniper: this.sniper, sniper2: this.sniper2, spicy: this.spicy, amalgam: this.amalgam, gambler: this.gambler, live: this.live, history: this.history }));
+      writeAtomic(this.file, JSON.stringify({ house: this.house, sniper: this.sniper, sniper2: this.sniper2, spicy: this.spicy, amalgam: this.amalgam, gambler: this.gambler, looker: this.looker, live: this.live, history: this.history }));
     } catch {}
   }
 }

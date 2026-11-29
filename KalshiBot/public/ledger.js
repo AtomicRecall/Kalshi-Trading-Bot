@@ -12,8 +12,8 @@ const etDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", m
 const resetDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const cls = (x) => (x > 0.004 ? "up" : x < -0.004 ? "down" : "dim");
 const gainTxt = (x) => (Math.abs(x) < 1 ? (x >= 0 ? "+" : "-") + Math.round(Math.abs(x) * 100) + "¢" : sgn(x));
-const WHO = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", gambler: "Default Gambler" };
-const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️", gambler: "🎲" };
+const WHO = { paper: "Default", sniper: "Sniper", sniper2: "Sniper 2", spicy: "Spicy Sniper", gambler: "Default Gambler", looker: "The Looker" };
+const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️", gambler: "🎲", looker: "👀" };
 
 const box = document.createElement("section");
 box.className = "card trade";
@@ -100,8 +100,10 @@ function paintControls() {
 }
 function badge(e) {
   const paper = e.mode === "paper";
-  if (e.status === "won") return `<span class="lb win">${paper ? "WOULD HAVE WON" : "WON"}</span>`;
-  if (e.status === "lost") return `<span class="lb loss">${paper ? "WOULD HAVE LOST" : "LOST"}</span>`;
+  // settled from the bot's own price feed until Kalshi publishes its result
+  const est = e.estimated ? ` <span class="lb-est" title="Settled from the bot's own price feed the moment the window closed; Kalshi's official result replaces it in a few minutes">· estimated</span>` : "";
+  if (e.status === "won") return `<span class="lb win">${paper ? "WOULD HAVE WON" : "WON"}${est}</span>`;
+  if (e.status === "lost") return `<span class="lb loss">${paper ? "WOULD HAVE LOST" : "LOST"}${est}</span>`;
   if (e.status === "open") return `<span class="lb open">OPEN · window running</span>`;
   return `<span class="lb pend">PENDING · awaiting result</span>`;
 }
@@ -191,7 +193,7 @@ window.addEventListener("envchange", () => { view.env = null; lastList = ""; });
 
 // ---- the P&L graph: every trader's running profit and loss on one chart (settled trades, after fees)
 const LW = window.LightweightCharts;
-const COLORS = { paper: "#5aa2ff", sniper: "#f2b33d", sniper2: "#b388ff", spicy: "#f0616d", gambler: "#ff8a3d" };
+const COLORS = { paper: "#5aa2ff", sniper: "#f2b33d", sniper2: "#b388ff", spicy: "#f0616d", gambler: "#ff8a3d", looker: "#3ddc97" };
 let chart = null;
 const lines = {};
 let lastGraph = "";
@@ -259,6 +261,14 @@ async function loadGraph() {
   if (chart) chart.timeScale().fitContent();
 }
 setInterval(loadGraph, 15000);
+// right after every 15-minute window closes, look again a few times: the P&L settles each trade from the bot's own feed within seconds of the close
+function afterClose() {
+  const WIN = 900_000;
+  const next = (Math.floor(Date.now() / WIN) + 1) * WIN;
+  for (const d of [2500, 5000, 9000, 16000, 30000]) setTimeout(() => { lastGraph = ""; loadGraph(); if (view.panel !== "graph") loadList(); }, next - Date.now() + d);
+  setTimeout(afterClose, next - Date.now() + 1000);
+}
+afterClose();
 // a trader's trades section switched between paper and real money (or a trader started or stopped): redraw from the same trades
 window.addEventListener("sectionchange", () => { lastGraph = ""; loadGraph(); });
 window.addEventListener("tradechange", () => { lastGraph = ""; setTimeout(loadGraph, 1500); });

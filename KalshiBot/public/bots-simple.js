@@ -2,7 +2,7 @@
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x) => (x == null ? "—" : "$" + Number(x).toFixed(2));
 const cents = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
-const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️", gambler: "🎲" };
+const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️", gambler: "🎲", looker: "👀" };
 
 /** "2m 05s", "40s". */
 export const mmss = (s) => (s == null ? "" : s <= 0 ? "0s" : (s >= 60 ? Math.floor(s / 60) + "m " + String(Math.round(s % 60)).padStart(2, "0") : String(Math.round(s))) + "s");
@@ -55,6 +55,7 @@ export function nextStep(bot, r) {
       return "It already holds this: it waits for the result (or its stop-loss / take-profit).";
     case "time":
       if (k === "sniper" || k === "spicy") return s > 300 ? `Wait ${mmss(s - 300)}: it only buys in the last 5 minutes.` : "Too close to the close this window: next window.";
+      if (k === "looker") return s > 600 ? `Wait ${mmss(s - 600)}: it looks during the last 10 minutes.` : "Too close to the close this window: next window.";
       if (k === "sniper2") return s >= 120 ? `Wait ${mmss(s - 120)}: it only buys with under 2 minutes left.` : "Too close to the close this window: next window.";
       return "Wait for the right time in the window.";
     case "graph":
@@ -63,7 +64,16 @@ export function nextStep(bot, r) {
       return "Needs the coin far enough from the target that every projected path ends on the same side.";
     case "agree":
       return "Needs the projected paths and the prediction to point the same way.";
+    case "favorite":
+      return "Waits for one side to look safe (70-97¢): that is when a turn would catch the other traders out.";
+    case "chart":
+      return "Needs more price history for this window to measure a turn.";
+    case "look":
+      return "Watching: the coin is not turning back toward the line (no sign of a turn yet).";
+    case "record":
+      return "A sign of a turn showed up, but betting that sign has not been paying lately: it only watches (and scores it) until it does.";
     case "price": {
+      if (k === "looker") return "Needs the cheap side to cost 35¢ or less.";
       if (/waiting until the last 2\.5 minutes/.test(t) && s != null) return `Wait ${mmss(s - 150)}: below 87¢ it only buys in the last 2.5 minutes.`;
       return "Needs the winning side to cost between 80¢ and 99¢.";
     }
