@@ -699,3 +699,16 @@ html.waiting, html.waiting * { cursor: progress !important; }
 
 /* a trade settled from the bot's own price feed, until Kalshi's official result comes */
 .lb-est { font-weight: 600; opacity: 0.75; font-size: 0.92em; }
+
+/* the overall figure's dropdown: which traders count */
+.lgc-tpick { position: relative; }
+.lgc-tpick > summary { list-style: none; cursor: pointer; user-select: none; }
+.lgc-tpick > summary::-webkit-details-marker { display: none; }
+.lgc-tpick > summary:hover { text-decoration: underline; }
+.lgc-tpick-body { position: absolute; right: -14px; top: calc(100% + 8px); z-index: 30; min-width: 250px; display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); white-space: nowrap; }
+.lgc-tpick-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+.lgc-tpick-head .btn { margin: 0 0 0 4px; }
+.lgc-tpick-row { display: flex; align-items: center; gap: 6px; padding: 3px 2px; cursor: pointer; border-radius: 6px; }
+.lgc-tpick-row:hover { background: var(--card2); }
+.lgc-tpick-row i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; }
+.lgc-tpick-v { margin-left: auto; padding-left: 12px; font-variant-numeric: tabular-nums; }

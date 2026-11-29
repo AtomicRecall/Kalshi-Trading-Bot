@@ -18,7 +18,7 @@ const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️",
 const box = document.createElement("section");
 box.className = "card trade";
 box.id = "tr-ledger";
-box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class="seg" id="lgc-panel"><button data-panel="graph">P&amp;L graph</button><button data-panel="table">Balances and trades</button></span> <span class="dim small" id="lgc-env"></span><div id="lgc-total" class="lgc-total"></div></div>
+box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class="seg" id="lgc-panel"><button data-panel="graph">P&amp;L graph</button><button data-panel="table">Balances and trades</button></span> <span class="dim small" id="lgc-env"></span><div id="lgc-total" class="lgc-total"><div class="lgc-tmain dim" id="lgc-tmain"><span class="lgc-tval">—</span></div><div class="lgc-tside"><details class="lgc-tpick" id="lgc-tpick"><summary class="lgc-tlabel" id="lgc-tsum" title="Choose which traders count in the overall figure">Overall, all traders ▾</summary><div class="lgc-tpick-body small" id="lgc-tpick-body"></div></details><div id="lgc-tstats" class="dim">loading…</div></div></div></div>
   <div id="lgc-graphview">
     <div class="lgc-bar small" style="border-top:0;margin-top:0;padding-top:0">
       <label>Environment <select id="lgc-genv"><option value="demo">DEMO</option><option value="prod">REAL</option></select></label>
@@ -218,7 +218,7 @@ async function loadGraph() {
   ensureChart();
   let any = false;
   // the overall figure on the right: every line's last value added up (so it is exactly what the graph shows), split into paper and real money
-  const tot = { all: 0, paper: 0, live: 0, trades: 0, wins: 0, losses: 0, lines: 0, kinds: new Set() };
+  const rows = [];
   const legend = Object.keys(WHO).map((k, i) => {
     const s = got[i];
     const curve = s ? s.curve : [];
@@ -234,32 +234,80 @@ async function loadGraph() {
     if (lines[k]) lines[k].setData(pts);
     if (pts.length) any = true;
     const end = pts.length ? pts[pts.length - 1].value : null;
-    if (end != null) {
-      tot.all += end;
-      tot.lines++;
-      tot.trades += s.summary.trades || 0;
-      tot.wins += s.summary.wins || 0;
-      tot.losses += s.summary.losses || 0;
-      const kd = modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all";
-      tot.kinds.add(kd);
-      if (kd !== "all") tot[kd] += end;
-    }
+    rows.push({ k, end, kind: modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all", trades: s ? s.summary.trades || 0 : 0, wins: s ? s.summary.wins || 0 : 0, losses: s ? s.summary.losses || 0 : 0 });
     const kind = view.gmode === "tab" ? ` <span class="dim">(${modes[i] === "live" ? "real money" : "paper"})</span>` : "";
     return `<span class="lgc-key"><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]}${kind} ${end == null ? '<span class="dim">no settled trades</span>' : `<b class="${cls(end)}">${sgn(end)}</b> <span class="dim">${s.summary.trades} trades</span>`}</span>`;
   }).join("");
   $("#lgc-legend").innerHTML = legend + (any ? "" : ' <span class="dim">· the lines appear once trades have settled</span>');
+  totRows = rows;
+  renderTotal();
+  if (chart) chart.timeScale().fitContent();
+}
+
+// ---- the overall figure: every included trader's line added up (so it is exactly what the graph shows); the dropdown picks which traders count
+let totRows = [];
+let excluded = new Set();
+try { excluded = new Set(JSON.parse(localStorage.getItem("lgcExcluded") || "[]").filter((k) => k in WHO)); } catch {}
+function renderTotal() {
+  const tot = { all: 0, paper: 0, live: 0, trades: 0, wins: 0, losses: 0, lines: 0, kinds: new Set() };
+  for (const r of totRows) {
+    if (excluded.has(r.k) || r.end == null) continue;
+    tot.all += r.end;
+    tot.lines++;
+    tot.trades += r.trades;
+    tot.wins += r.wins;
+    tot.losses += r.losses;
+    tot.kinds.add(r.kind);
+    if (r.kind !== "all") tot[r.kind] += r.end;
+  }
+  const keys = Object.keys(WHO);
+  const n = keys.filter((k) => !excluded.has(k)).length;
+  $("#lgc-tsum").textContent = (n === keys.length ? "Overall, all traders" : n === 0 ? "Overall, no traders" : `Overall, ${n} of ${keys.length} traders`) + " ▾";
   const word = tot.all > 0.004 ? "UP" : tot.all < -0.004 ? "DOWN" : "EVEN";
+  const main = $("#lgc-tmain");
+  main.className = "lgc-tmain " + (tot.lines ? cls(tot.all) : "dim");
+  main.innerHTML = tot.lines ? `<span class="lgc-tword">${word}</span><span class="lgc-tval">${sgn(tot.all)}</span>` : `<span class="lgc-tval">—</span>`;
   const split = tot.kinds.has("paper") && tot.kinds.has("live") && !tot.kinds.has("all")
     ? `<div class="lgc-tsplit"><span>📝 paper <b class="${cls(tot.paper)}">${sgn(tot.paper)}</b></span><span>💵 real money <b class="${cls(tot.live)}">${sgn(tot.live)}</b></span></div>`
     : "";
+  $("#lgc-tstats").innerHTML = tot.lines ? `<div>${tot.trades} trades · ${tot.wins}W–${tot.losses}L</div>${split}` : `<div>${n === 0 ? "no trader picked" : "no settled trades yet"}</div>`;
   const what = view.gmode === "paper" ? "paper trades" : view.gmode === "live" ? "real-money trades" : view.gmode === "all" ? "paper and real trades" : "trades as in each trader's tab";
-  const tEl = $("#lgc-total");
-  tEl.title = tot.lines ? `The sum of the ${tot.lines} line${tot.lines === 1 ? "" : "s"} on the graph (${what}), after fees` : "";
-  tEl.innerHTML = tot.lines
-    ? `<div class="lgc-tmain ${cls(tot.all)}"><span class="lgc-tword">${word}</span><span class="lgc-tval">${sgn(tot.all)}</span></div><div class="lgc-tside"><div class="lgc-tlabel">Overall, all traders</div><div class="dim">${tot.trades} trades · ${tot.wins}W–${tot.losses}L</div>${split}</div>`
-    : `<div class="lgc-tmain dim"><span class="lgc-tval">—</span></div><div class="lgc-tside"><div class="lgc-tlabel">Overall, all traders</div><div class="dim">no settled trades yet</div></div>`;
-  if (chart) chart.timeScale().fitContent();
+  $("#lgc-total").title = tot.lines ? `The sum of ${tot.lines} line${tot.lines === 1 ? "" : "s"} on the graph (${what}), after fees${n < keys.length ? `; left out: ${keys.filter((k) => excluded.has(k)).map((k) => WHO[k]).join(", ")}` : ""}` : "";
+  // the dropdown: one switch per trader, with what its line stands at
+  const body = $("#lgc-tpick-body");
+  const byK = Object.fromEntries(totRows.map((r) => [r.k, r]));
+  body.innerHTML =
+    `<div class="lgc-tpick-head"><b>Count in the overall figure</b><span><button type="button" class="btn sm" data-tp="all">All</button><button type="button" class="btn sm" data-tp="none">None</button></span></div>` +
+    keys.map((k) => {
+      const r = byK[k];
+      const v = r && r.end != null ? `<b class="${cls(r.end)}">${sgn(r.end)}</b>` : '<span class="dim">no trades</span>';
+      return `<label class="lgc-tpick-row"><input type="checkbox" data-k="${k}" ${excluded.has(k) ? "" : "checked"}><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]}<span class="lgc-tpick-v">${v}</span></label>`;
+    }).join("");
 }
+function saveExcluded() {
+  try { localStorage.setItem("lgcExcluded", JSON.stringify([...excluded])); } catch {}
+}
+$("#lgc-tpick-body").addEventListener("change", (e) => {
+  const c = e.target.closest("input[data-k]");
+  if (!c) return;
+  if (c.checked) excluded.delete(c.dataset.k);
+  else excluded.add(c.dataset.k);
+  saveExcluded();
+  renderTotal();
+});
+$("#lgc-tpick-body").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-tp]");
+  if (!b) return;
+  e.preventDefault();
+  excluded = b.dataset.tp === "all" ? new Set() : new Set(Object.keys(WHO));
+  saveExcluded();
+  renderTotal();
+});
+// a click anywhere else closes the dropdown
+document.addEventListener("click", (e) => {
+  const d = $("#lgc-tpick");
+  if (d && d.open && !d.contains(e.target)) d.open = false;
+});
 setInterval(loadGraph, 15000);
 // right after every 15-minute window closes, look again a few times: the P&L settles each trade from the bot's own feed within seconds of the close
 function afterClose() {
