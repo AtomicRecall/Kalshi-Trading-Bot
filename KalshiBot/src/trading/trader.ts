@@ -81,6 +81,8 @@ export interface TraderDeps {
   learner?: Learner;
   /** Lessons to follow without teaching them (Default Gambler follows Default's): checked before a bet, never written to. */
   lessons?: Learner;
+  /** A journal of this trader's own (Default Gambler): every buy is written here and reviewed once its window settles, like Default's; it is never read for lessons. */
+  journal?: Learner;
   /** Open/close time and target of a window, if known. */
   windowInfo?: (ticker: string) => WindowInfo | undefined;
   /** Ask for a window's details to be looked up (account positions we did not open ourselves). */
@@ -1552,7 +1554,8 @@ export class Trader {
   }
 
   private learnFrom(base: { at: number; mode: "paper" | "live"; asset: string; ticker: string; side: Side; tier: LogEntry["tier"] }, filled: number, avg: number | null, fee: number | null, ctx: TradeCtx, d: { contracts: number; limitPrice: number; expectedAvg?: number }) {
-    if (!this.deps.learner || filled <= 0 || avg === null) return;
+    const L = this.deps.learner ?? this.deps.journal; // Default learns from its buys; Default Gambler only journals them
+    if (!L || filled <= 0 || avg === null) return;
     const cost = filled * avg;
     const entry: EntryNote = {
       did: `Bought ${filled} ${base.side} (${base.side === "YES" ? "UP" : "DOWN"}) on ${base.asset} at an average of ${Math.round(avg * 100)}¢ (limit ${Math.round(d.limitPrice * 100)}¢, planned ${d.contracts} contracts), about ${cost.toFixed(2)}, ${Math.round(ctx.secs)} seconds before the window closed${base.mode === "paper" ? " [paper]" : ""}.`,
@@ -1560,7 +1563,7 @@ export class Trader {
       patterns: ctx.patterns,
       context: ctx.context,
     };
-    this.deps.learner.recordTrade({ at: base.at, mode: base.mode, asset: base.asset, ticker: base.ticker, closeMs: ctx.closeMs, side: base.side, contracts: filled, avgPrice: avg, feeUsd: fee ?? feePerContract(avg, filled), tier: base.tier, winRaw: ctx.winRaw, winCal: ctx.winCal, secs: ctx.secs, favSigma: ctx.favSigma, agree: ctx.agree, price0: ctx.price0, sd: ctx.sd, strikeGap: ctx.strikeGap, requested: d.contracts, limitPrice: d.limitPrice, plannedAvg: d.expectedAvg ?? avg, entry });
+    L.recordTrade({ at: base.at, mode: base.mode, asset: base.asset, ticker: base.ticker, closeMs: ctx.closeMs, side: base.side, contracts: filled, avgPrice: avg, feeUsd: fee ?? feePerContract(avg, filled), tier: base.tier, winRaw: ctx.winRaw, winCal: ctx.winCal, secs: ctx.secs, favSigma: ctx.favSigma, agree: ctx.agree, price0: ctx.price0, sd: ctx.sd, strikeGap: ctx.strikeGap, requested: d.contracts, limitPrice: d.limitPrice, plannedAvg: d.expectedAvg ?? avg, entry });
   }
 
   /**

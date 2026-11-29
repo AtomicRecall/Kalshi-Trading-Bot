@@ -534,6 +534,31 @@ test("Default Gambler follows Default's lessons: a losing setup is skipped, a pl
   }
 });
 
+test("Default Gambler writes every buy to its own journal, never to Default's lessons", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gjournal-"));
+  try {
+    let t = 1_700_000_000_000;
+    const journal: any[] = [];
+    const lessonWrites: string[] = [];
+    const lessons = { check: () => ({ veto: false, reasons: [] }), peek: () => ({ skip: null, factor: 1, rules: [] }), consult: () => { lessonWrites.push("consult"); return { skip: null, factor: 1, rules: [] }; }, recordTrade: () => { lessonWrites.push("recordTrade"); } } as any;
+    const own = { recordTrade: (r: any) => { journal.push(r); return r; } } as any;
+    const a = fakeAsset(0.8, deepNo, "T-BTC");
+    const tr = new Trader({ getAsset: () => a, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, "g.jsonl"), now: () => t, gamble: true, lessons, journal: own });
+    tr.setMode("paper");
+    t += 7000;
+    await tr.tick();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(tr.log.length, 1);
+    assert.equal(journal.length, 1); // the buy is in its own journal
+    assert.equal(journal[0].asset, "BTC");
+    assert.equal(journal[0].contracts, tr.log[0].filled);
+    assert.match(journal[0].entry.did, /Bought .* YES/);
+    assert.deepEqual(lessonWrites, []); // and Default's lessons are only read
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("traders run independently: one trader's buy on the shared Kalshi account does not count as another trader's holding", async () => {
   const dir = mkdtempSync(join(tmpdir(), "indep-"));
   try {

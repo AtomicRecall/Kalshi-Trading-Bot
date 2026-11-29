@@ -33,7 +33,7 @@
   <section class="card trade" id="traders"><div id="traders-body"></div></section>
 </main>
 <main id="view-how" hidden>
-  <h2 style="margin:14px 0 2px">How? <span class="dim small">· how the bot reads a coin: what it has learned, its predictions for the next minutes, the patterns behind them, its diagnostics, and the journal of every trade</span></h2>
+  <h2 style="margin:14px 0 2px">How? <span class="dim small">· how the bot reads a coin: what it has learned, its predictions for the next minutes, the patterns behind them, and its diagnostics</span></h2>
   <div class="small how-bar">Coin <select id="how-asset"></select></div>
   <details class="card trade" id="learning"><summary id="learn-sum">🧠 WHAT IT HAS LEARNED</summary><div id="learn-body" class="small dim">loading…</div></details>
   <h2>Prediction horizons <span class="dim small">model estimates for “UP = price in N minutes is above price now”</span></h2>
@@ -44,8 +44,6 @@
     <summary>Diagnostics</summary>
     <div id="diag-body" class="small">open to load…</div>
   </details>
-  <h2 style="margin:18px 0 2px">📓 Journal <span class="dim small">· PAPER TRADING: every trade of every trader, what it was for, what happened, and what it learned</span></h2>
-  <section class="card" id="jn-body"><span class="dim small">loading…</span></section>
   <p class="small dim foot">Trading is off unless you start a trader in the TRADERS tab (real-money stop-losses sell only what the bot bought). Model probabilities are estimates, not guarantees; see Diagnostics for validation results.</p>
 </main>
 <script src="/vendor/lightweight-charts.js"></script>
@@ -59,7 +57,6 @@
 <script type="module" src="/lifeline.js"></script>
 <script type="module" src="/learning.js"></script>
 <script type="module" src="/ml.js"></script>
-<script type="module" src="/journal.js"></script>
 <script type="module" src="/bots.js"></script>
 <script type="module" src="/key.js"></script>
 <script type="module" src="/fold.js"></script>

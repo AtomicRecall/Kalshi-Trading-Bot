@@ -65,8 +65,26 @@ function paintDlg() {
     if (k.keyId) $("#k-id").value = k.keyId;
     if (k.pem) $("#k-pem").value = k.pem;
     flash(k.pem && k.keyId ? "Key ID and private key filled in. Press Connect & verify." : k.pem ? "Private key filled in; no Key ID was found in that text, type it in." : k.keyId ? "Key ID filled in." : "Could not find a Key ID or a private key in that text.", !k.keyId && !k.pem);
+    return k;
   };
-  $("#k-file")?.addEventListener("change", async (e) => { const f = e.target.files[0]; if (f) fillKey(await f.text()); });
+  // a key chosen from a file connects and is verified at once: no button to press. The Key ID comes from the file, or from the file's name (Kalshi
+  // names a downloaded key after its Key ID); if neither has it, it connects the moment you type the Key ID in.
+  const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  let fromFile = false;
+  const ready = () => UUID.test($("#k-id").value.trim()) && /-----BEGIN[\s\S]+-----END/.test($("#k-pem").value);
+  $("#k-file")?.addEventListener("change", async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    fillKey(await f.text());
+    if (!UUID.test($("#k-id").value.trim())) {
+      const m = UUID.exec(f.name);
+      if (m) $("#k-id").value = m[0];
+    }
+    fromFile = true;
+    if (ready()) return connect();
+    if (/-----BEGIN/.test($("#k-pem").value)) flash("Private key read from the file. Type the Key ID: it connects as soon as you do.");
+  });
+  $("#k-id")?.addEventListener("input", () => { if (fromFile && ready()) connect(); });
   for (const id of ["#k-id", "#k-pem"]) {
     $(id)?.addEventListener("paste", (e) => {
       const text = e.clipboardData ? e.clipboardData.getData("text") : "";
@@ -74,7 +92,10 @@ function paintDlg() {
       if (/-----BEGIN/.test(text) && (/\S\s+-----BEGIN/.test(text) || /-----END[^-]*-----\s*\S/.test(text) || id === "#k-id")) { e.preventDefault(); fillKey(text); }
     });
   }
-  $("#k-connect")?.addEventListener("click", async () => {
+  let connecting = false;
+  async function connect() {
+    if (connecting) return;
+    connecting = true;
     flash("verifying…");
     try {
       await post("/api/trade/connect", { keyId: $("#k-id").value, privateKey: $("#k-pem").value, orderApi: $("#k-api").value });
@@ -82,8 +103,11 @@ function paintDlg() {
       flash("Connected.");
     } catch (e) {
       flash(e.message, true);
+    } finally {
+      connecting = false;
     }
-  });
+  }
+  $("#k-connect")?.addEventListener("click", connect);
 }
 
 btn?.addEventListener("click", async () => {

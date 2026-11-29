@@ -2,24 +2,27 @@ import { sniperCard } from "/sniper-card.js";
 import { copyBtn } from "/copy.js";
 import { snapSvg, snapCaption, SHARP_SD, BROAD_MIN } from "/snapchart.js";
 import { gateLine, gateRecent, gateState } from "/gate.js";
-// The journal, at the bottom of the HOW? tab (it was the JOURNAL tab): always reachable (also in Machine Learning mode). One list under PAPER TRADING that combines the journals of Paper, Sniper,
-// Sniper 2 and Spicy Sniper, newest first: what each trade was for, what it cost, what happened, and what to think about next time. Each finished trade also shows
-// its chart snapshot, which can be compared with the most similar past trades; the pattern check at the top looks at the late, high-price buys.
-const $ = (s) => document.querySelector(s);
+// Each trader's journal, in its own tab beside "What it is thinking" and "Every decision" (bots.js mounts it): only that trader's trades, newest first:
+// what each trade was for, what it cost, what happened, and what to think about next time. Each finished trade also shows its chart snapshot, which can
+// be compared with the most similar past trades; the pattern check looks at the late, high-price buys.
+//  - Default and Default Gambler: their journals of buys and reviews (/api/learning/state, ?which=gambler for the Gambler's own);
+//  - Sniper, Sniper 2, Spicy Sniper: their journals (/api/algo/journal).
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x) => (x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "$") + Math.abs(Number(x)).toFixed(2));
 const sgn = (x) => (x == null || !isFinite(x) ? "—" : (x < 0 ? "-$" : "+$") + Math.abs(Number(x)).toFixed(2));
 const cents = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
 const et = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
 
-let learn = null; // Paper trader: /api/learning/state
-let sn = { sniper: null, sniper2: null, spicy: null }; // /api/algo/journal?which=
 const SN = [["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"]];
-const whoName = (w) => (w === "paper" ? "Default" : (SN.find(([k]) => k === w) || [w, w])[1]);
+const whoName = (w) => (w === "paper" ? "Default" : w === "gambler" ? "Default Gambler" : (SN.find(([k]) => k === w) || [w, w])[1]);
+let who = (() => { try { return sessionStorage.getItem("hdWho") || "paper"; } catch { return "paper"; } })(); // whose journal
+let host = null; // where it is drawn
+let shown = false; // on screen (its tab is open)
+const learnBy = {}; // Default and Default Gambler: /api/learning/state (the Gambler's with ?which=gambler)
+let sn = {}; // Snipers: /api/algo/journal?which=
 let err = null;
 let last = "";
 let timer = 0;
-let filter = "all"; // all | paper | sniper | sniper2 | spicy | market
 // chart snapshots (they never change once taken), the "similar trades" panels that are open, and the pattern check
 const snaps = new Map();
 const snapMiss = new Map();
@@ -31,17 +34,17 @@ let showLosses = false;
 
 async function poll() {
   err = null;
+  const k = who;
   try {
-    const r = await fetch("/api/learning/state", { cache: "no-store" });
-    if (!r.ok) throw new Error(r.status === 404 ? "The running server is older than this version. Stop it (Ctrl+C) and run npm start again." : "HTTP " + r.status);
-    learn = await r.json();
-  } catch (e) { err = e.message; }
-  for (const [k] of SN) {
-    try {
+    if (k === "paper" || k === "gambler") {
+      const r = await fetch("/api/learning/state" + (k === "gambler" ? "?which=gambler" : ""), { cache: "no-store" });
+      if (!r.ok) throw new Error(r.status === 404 ? "The running server is older than this version. Stop it (Ctrl+C) and run npm start again." : "HTTP " + r.status);
+      learnBy[k] = await r.json();
+    } else {
       const r = await fetch("/api/algo/journal?which=" + k, { cache: "no-store" });
       if (r.ok) sn[k] = await r.json();
-    } catch {}
-  }
+    }
+  } catch (e) { err = e.message; }
   if (Date.now() - studyAt > 60_000) {
     studyAt = Date.now();
     try {
@@ -50,7 +53,7 @@ async function poll() {
       for (const s of (study && study.losses) || []) snaps.set(s.id, s);
     } catch {}
   }
-  render();
+  if (k === who) render();
 }
 
 /** Fetch the snapshots of these trades that are not loaded yet (one that is not taken yet is asked for again after 30 s). */
@@ -137,10 +140,10 @@ function paperCard(j) {
   const parts = [
     '<div class="small"><b>What it did:</b> ' + esc(en ? en.did : "Bought " + j.contracts + " " + j.side + " on " + j.asset) + "</div>",
     costBreakdown(j),
-    snapBlock(j.snapId || "paper:" + j.mode + ":" + j.ticker + ":" + j.at, !!st),
+    j.snapId ? snapBlock(j.snapId, !!st) : "",
     '<div class="small"><b>Why:</b></div>' + lines(en ? en.why : []),
   ];
-  parts.push(copyBtn({ who: "paper", mode: j.mode, ticker: j.ticker, side: j.side, contracts: j.contracts, at: j.at, closeMs: j.closeMs, asset: j.asset, price: j.avgPrice ?? j.price ?? j.entry }));
+  parts.push(copyBtn({ who, mode: j.mode, ticker: j.ticker, side: j.side, contracts: j.contracts, at: j.at, closeMs: j.closeMs, asset: j.asset, price: j.avgPrice ?? j.price ?? j.entry }));
   if (r) parts.push('<div class="small"><b>What happened:</b></div>' + lines(r.happened), '<div class="small"><b>What did not go as planned:</b></div>' + lines(r.notAsPlanned), '<div class="small"><b>Why:</b></div>' + lines(r.why), nextTime(j, en, r, st));
   const bad = s ? s.pnlUsd < 0 : st && !st.won;
   return '<div class="lesson kd ' + (st || s ? (bad ? "bad" : "") : "off") + '"><div class="kd-h">' + badge + " · <b>" + esc(j.asset) + " " + esc(j.side) + "</b> ×" + j.contracts + " @ " + cents(j.avgPrice) + ' <span class="dim small">' + et.format(new Date(j.at)) + " ET · " + (j.mode === "paper" ? "paper" : "real") + "</span></div>" + parts.join("") + "</div>";
@@ -156,7 +159,7 @@ function patternBox() {
   const sign = "⚠ right after a sharp move its way (" + SHARP_SD + "+ SD in 5 min) or " + BROAD_MIN + "+ other coins moving the same way";
   const table = (t) => '<table class="small tp-table pat-table"><tr><th></th><th class="num">positions</th><th class="num">won</th><th class="num">win rate</th><th class="num">needs</th><th class="num">profit</th></tr>' + row("all of them", t.all) + row(sign, t.sharp) + row("the rest", t.rest) + "</table>";
   const gates = study.gates || {};
-  const names = [["paper", "Default"], ...SN];
+  const names = [["paper", "Default"], ...SN, ["gambler", "Default Gambler"]].filter(([k]) => k === who);
   const gateHtml = '<div class="small" style="margin-top:6px"><b>⚠ Warning-sign rule (automatic, per trader)</b>: each trader skips these setups while they lose at the prices it pays, keeps watching every skipped one as if it had bought it, and buys them again once its record says they pay.</div><ul class="tight small">' +
     names.map(([k, n]) => (gates[k] ? "<li>" + gateLine(n, gates[k]) + (gates[k].recent && gates[k].recent.length ? '<details><summary class="dim">its last ' + gates[k].recent.length + " setups</summary>" + gateRecent(gates[k]) + "</details>" : "") + "</li>" : "")).join("") + "</ul>";
   const grid = showLosses ? '<div class="snap-grid">' + study.losses.map((s) => '<div class="snap-cell">' + snapSvg(s, { w: 240, h: 72, compact: true }) + snapCaption(s, { compact: true }) + '<div class="small dim">' + et.format(new Date(s.at)) + " ET · " + esc(whoName(s.who)) + "</div></div>").join("") + "</div>" : "";
@@ -171,62 +174,77 @@ let patOpen = false;
 const tag = (name) => '<div class="small dim" style="margin:10px 0 2px"><b>' + name + "</b></div>";
 
 function render() {
-  const el = $("#jn-body");
-  if (!el) return;
-  if (err && !learn) { el.innerHTML = '<div class="warnbox small">' + esc(err) + "</div>"; return; }
+  if (!host) return;
+  const learn = learnBy[who];
+  if (err && (who === "paper" || who === "gambler") && !learn) { host.innerHTML = '<div class="warnbox small">' + esc(err) + "</div>"; return; }
   const items = [];
   const ids = [];
-  if (learn) for (const j of learn.journal || []) {
-    items.push({ k: "paper", at: j.at, html: tag("PAPER") + paperCard(j) });
-    if (j.settled) ids.push(j.snapId || "paper:" + j.mode + ":" + j.ticker + ":" + j.at);
+  if ((who === "paper" || who === "gambler") && learn) for (const j of learn.journal || []) {
+    items.push({ at: j.at, html: paperCard(j) });
+    if (j.settled && j.snapId) ids.push(j.snapId);
   }
-  for (const [k, name] of SN) if (sn[k]) for (const e of sn[k].entries || []) {
-    const id = k + ":" + e.mode + ":" + e.ticker + ":" + e.at;
+  const name = (SN.find(([k]) => k === who) || [])[1];
+  if (name && sn[who]) for (const e of sn[who].entries || []) {
+    const id = who + ":" + e.mode + ":" + e.ticker + ":" + e.at;
     const closed = e.status !== "open";
-    items.push({ k, at: e.at, html: tag(name.toUpperCase()) + sniperCard(e, snapBlock(id, closed), k) });
+    items.push({ at: e.at, html: sniperCard(e, snapBlock(id, closed), who) });
     if (closed) ids.push(id);
   }
   items.sort((a, b) => b.at - a.at);
-  const shown = items.filter((x) => filter === "all" || x.k === filter);
-  const counts = { all: items.length, paper: items.filter((x) => x.k === "paper").length };
-  for (const [k] of SN) counts[k] = items.filter((x) => x.k === k).length;
-  const sum = (k) => (sn[k] ? sn[k].summary : null);
-  const par = (k) => (sn[k] ? sn[k].params : null);
-  const knobs = SN.map(([k, name]) => {
-    const s = sum(k);
-    const p = par(k);
-    // Spicy Sniper never asks the model for more than 95%
-    const minP = k === "spicy" ? Math.min(p ? p.minP : 1, 0.95) : p ? p.minP : 0;
-    return s && p ? '<div class="small"><b>' + name + "</b>: " + s.trades + " reviewed (" + s.wins + " good), net <b class=\"" + (s.netUsd >= 0 ? "up" : "down") + '">' + sgn(s.netUsd) + "</b> · needs model " + Math.round(minP * 100) + "%+, " + p.minFav.toFixed(2) + "× distance, stop width ×" + p.stopMult + "</div>" : "";
-  }).join("");
+  // a Sniper's own requirements and record so far
+  let knobs = "";
+  if (name && sn[who] && sn[who].summary && sn[who].params) {
+    const s = sn[who].summary;
+    const p = sn[who].params;
+    const minP = who === "spicy" ? Math.min(p.minP, 0.95) : p.minP; // Spicy Sniper never asks the model for more than 95%
+    knobs = '<div class="small">' + s.trades + " reviewed (" + s.wins + " good), net <b class=\"" + (s.netUsd >= 0 ? "up" : "down") + '">' + sgn(s.netUsd) + "</b> · needs the model " + Math.round(minP * 100) + "%+ sure</div>";
+  }
+  const loading = ((who === "paper" || who === "gambler") && !learn) || (name && !sn[who]);
   const html =
-    '<div class="t small dim">PAPER TRADING <span class="seg" style="margin-left:8px">' + [["all", "All"], ["paper", "Default"], ...SN].map(([k, l]) => '<button data-jf="' + k + '" class="' + (filter === k ? "on" : "") + '">' + l + " (" + counts[k] + ")</button>").join("") + "</span></div>" +
-    '<div class="hd-warn small">Every paper trade of Default, Sniper, Sniper 2 and Spicy Sniper in one list, newest first. Profit is what a trade ended for minus what it cost, after fees; a loss is the whole cost: contracts × price + Kalshi\'s fee. A trade sold early by its stop-loss or take-profit ends at that sale.</div>' +
-    patternBox() +
+    '<div class="hd-warn small">Every trade of this trader, newest first. Profit is what a trade ended for minus what it cost, after fees; a loss is the whole cost: contracts × price + fee.' + (who === "gambler" ? " Default Gambler keeps this journal on its own: it follows Default's lessons but never changes them." : "") + "</div>" +
+    (who === "gambler" ? "" : patternBox()) +
     knobs +
-    (shown.length ? shown.slice(0, 60).map((x) => x.html).join("") : '<div class="small dim" style="margin-top:8px">No trades yet. Start Default, Sniper, Sniper 2, Spicy Sniper or Amalgamation on FAKE MONEY and each trade appears here with what it cost, why it bought, what happened and what it learned.</div>') +
+    (items.length ? items.slice(0, 60).map((x) => x.html).join("") : '<div class="small dim" style="margin-top:8px">' + (loading ? "loading…" : "No trades yet. Start this trader (FAKE MONEY or REAL MONEY) and each trade appears here.") + "</div>") +
     (learn && learn.saved ? '<div class="small dim" style="margin-top:8px">💾 saved to data/' + esc(learn.saved.rulesFile || "learning.jsonl") + "</div>" : "");
-  if (html !== last) { last = html; el.innerHTML = html; }
+  if (html !== last) { last = html; host.innerHTML = html; }
   void loadSnaps(ids.slice(0, 120));
 }
 
-$("#jn-body").addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-jf]");
-  if (b) { filter = b.dataset.jf; last = ""; render(); return; }
-  const s = e.target.closest("button[data-sim]");
-  if (s) {
-    const id = s.dataset.sim;
-    if (openSim.has(id)) openSim.delete(id);
-    else { openSim.add(id); if (!sims.has(id)) void loadSimilar(id); }
-    last = "";
-    render();
-    return;
-  }
-  if (e.target.closest("button[data-losses]")) { showLosses = !showLosses; patOpen = true; last = ""; render(); }
-});
-$("#jn-body").addEventListener("toggle", (e) => { if (e.target.id === "jn-pattern") patOpen = e.target.open; }, true);
-window.addEventListener("tabchange", (e) => {
-  // the journal sits at the bottom of the HOW? tab: it refreshes while that tab is showing
-  if (e.detail === "how") { last = ""; poll(); if (!timer) timer = setInterval(() => !$("#view-how").hidden && poll(), 5000); }
-});
-if (["journal", "how"].includes(new URLSearchParams(location.search).get("tab"))) { poll(); timer = setInterval(() => !$("#view-how").hidden && poll(), 5000); }
+/** Draw the journal into `el`; bots.js says whose journal to show and whether its tab is open. */
+export function mountJournal(el) {
+  host = el;
+  host.addEventListener("click", (e) => {
+    const s = e.target.closest("button[data-sim]");
+    if (s) {
+      const id = s.dataset.sim;
+      if (openSim.has(id)) openSim.delete(id);
+      else { openSim.add(id); if (!sims.has(id)) void loadSimilar(id); }
+      last = "";
+      render();
+      return;
+    }
+    if (e.target.closest("button[data-losses]")) { showLosses = !showLosses; patOpen = true; last = ""; render(); }
+  });
+  host.addEventListener("toggle", (e) => { if (e.target.id === "jn-pattern") patOpen = e.target.open; }, true);
+  return {
+    setTrader(k) {
+      if (k === who) return;
+      who = k;
+      last = "";
+      render();
+      if (shown) void poll();
+    },
+    setShown(on) {
+      shown = on;
+      if (on) {
+        last = "";
+        render();
+        void poll();
+        if (!timer) timer = setInterval(() => { if (shown && !document.hidden) void poll(); }, 5000);
+      } else if (timer) {
+        clearInterval(timer);
+        timer = 0;
+      }
+    },
+  };
+}

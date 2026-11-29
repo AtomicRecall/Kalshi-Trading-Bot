@@ -7,6 +7,7 @@
 // trade.js says which trader is picked and whether this section is on screen with the "traderfocus" event.
 import { simpleHtml } from "/bots-simple.js";
 import { mountBotsChart } from "/bots-chart.js";
+import { mountJournal } from "/journal.js";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const usd = (x) => (x == null ? "—" : "$" + Number(x).toFixed(2));
 const cents = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
@@ -19,16 +20,16 @@ let picked = null; // the coin followed through the tree
 let timer = null;
 let lastHtml = "";
 let view = "simple";
-// the right-hand panel shows one of two things: what the trader is thinking right now, or every decision it made
+// the right-hand panel shows one of three things: what the trader is thinking right now, every decision it made, or its journal
 let pane = "think";
-try { if (localStorage.getItem("btPane") === "log") pane = "log"; } catch {}
+try { const p0 = localStorage.getItem("btPane"); if (p0 === "log" || p0 === "journal") pane = p0; } catch {}
 try {
   const v0 = localStorage.getItem("btView");
   view = v0 === "trees" || v0 === "chart" ? v0 : "simple";
 } catch {}
 
 const root = document.getElementById("hd-live");
-root.innerHTML = `<nav class="hd-tabs" id="bt-pane"><button data-pane="think">🧠 What it is thinking</button><button data-pane="log">📜 Every decision</button></nav>
+root.innerHTML = `<nav class="hd-tabs" id="bt-pane"><button data-pane="think">🧠 What it is thinking</button><button data-pane="log">📜 Every decision</button><button data-pane="journal">📓 Journal</button></nav>
   <div id="bt-think"><div id="bt-top" class="bt-head small"></div>
   <div id="bt-body"><span class="dim small">loading…</span></div>
   <div id="bt-chart-root" hidden></div></div>
@@ -42,12 +43,18 @@ root.innerHTML = `<nav class="hd-tabs" id="bt-pane"><button data-pane="think">�
     </div>
     <div class="dim small" style="margin:4px 0">Every time this trader's decision about a market changes, it is written here: the step of its tree that stopped it and why, or a buy, and then what came of each order. A decision that stays the same is one row (from its first second to its last). The newest 4,000 decisions are kept until the server restarts.</div>
     <div class="hd-scroll"><table class="small bt-log"><thead><tr><th>Time</th><th>Coin</th><th>Outcome</th><th>Step</th><th>Why</th></tr></thead><tbody id="bt-log-body"><tr><td colspan="5" class="dim">loading…</td></tr></tbody></table></div>
-  </section>`;
+  </section>
+  <div id="bt-journal" hidden></div>`;
 const $ = (s) => root.querySelector(s);
+// this trader's journal (journal.js): only refreshed while its tab is open
+const journal = mountJournal(root.querySelector("#bt-journal"));
+journal.setTrader(focus);
 function showPane() {
   root.querySelectorAll("#bt-pane button").forEach((b) => b.classList.toggle("on", b.dataset.pane === pane));
   $("#bt-think").hidden = pane !== "think";
   $("#bt-log-card").hidden = pane !== "log";
+  $("#bt-journal").hidden = pane !== "journal";
+  journal.setShown(shown && pane === "journal");
 }
 showPane();
 root.querySelector("#bt-pane").addEventListener("click", (e) => {
@@ -157,6 +164,7 @@ async function load() {
 }
 function setShown(on) {
   shown = on;
+  journal.setShown(on && pane === "journal");
   if (on && !timer) {
     load();
     timer = setInterval(() => { if (!document.hidden && shown) load(); }, 1500);
@@ -169,6 +177,7 @@ window.addEventListener("traderfocus", (e) => {
   const { who, on } = e.detail;
   if (who !== focus) {
     focus = who;
+    journal.setTrader(who);
     lastHtml = "";
     logHtml = "";
     // the chart shows only its own trader: build it again for the new one

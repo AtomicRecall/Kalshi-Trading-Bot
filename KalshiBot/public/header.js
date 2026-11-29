@@ -21,16 +21,19 @@ async function getJson(url) {
 const pollTrade = () => {};
 const pollAlgos = () => Promise.all(TRADERS.map(([k]) => getJson("/api/algo/state?which=" + k).then((j) => { state[k] = j; }).catch(() => {}))).then(() => { paint(); window.dispatchEvent(new CustomEvent("traderstates", { detail: state })); });
 
-// one position: the trader (it stands out), paper or real money (plain text), what it holds and what that cost; its color says whether it is winning
+// one position: the trader (it stands out), paper or real money (plain text), what it holds and what that cost; its color says whether it is profitable right now (sell price against buy price)
 function chip(key, p) {
   const tag = `<span class="fl-mode">${p.mode === "paper" ? "paper" : "real money"}</span>`;
   const n = Math.round(p.contracts * 100) / 100;
   const what = `<b>${esc(p.asset)}</b> <span class="${p.side === "YES" ? "up" : "down"}">${p.side === "YES" ? "▲" : "▼"}${p.side}</span> ×${n} @${cents(p.avgPrice)}${p.costUsd != null ? ` <span class="dim">(${usd(p.costUsd)})</span>` : ""}`;
   const who = `<i class="fl-who">${esc(LABEL[key])}</i>`;
-  // winning or not: the card is green while the coin is on its side of the target, red while it is not (hover for how far); no text, so three fit in a column
-  const s = p.standing;
-  const state = s ? (s.ahead ? "win" : "lose") : "";
-  const tip = s ? ` title="${s.ahead ? "Winning" : "Losing"} right now: the coin is ${usd(Math.abs(s.margin), Math.abs(s.margin) < 10 ? 2 : 0)} ${s.ahead ? "on its side of" : "on the wrong side of"} the target"` : "";
+  // profitable or not: green while selling it now (at the best bid for its side) would make money after Kalshi's fees, red while it would lose
+  // (a sell price at or below what was paid always loses once the fees are counted); no color while nobody is bidding for it. Hover for the prices.
+  const bn = p.bidNow;
+  const bid = bn && bn.bid != null ? bn.bid : null;
+  const net = bn && bn.ifSoldUsd != null ? bn.ifSoldUsd : bid != null ? (bid - p.avgPrice) * p.contracts : null;
+  const state = bid == null || net == null ? "" : net > 0 ? "win" : "lose";
+  const tip = bid == null ? ` title="Nobody is bidding for it right now"` : ` title="${state === "win" ? "Profitable" : "Not profitable"} right now: it sells at ${cents(bid)}, it was bought at ${cents(p.avgPrice)}; selling now: ${sgn(net)} after fees"`;
   return `<span class="fl-p open ${state}"${tip}>${who} ${tag} ${what}</span>`;
 }
 // the 15-minute window a position belongs to: when it closes (rounded to the window's boundary)

@@ -1,5 +1,5 @@
 // The top tabs: show one view at a time and tell the other scripts which one is showing ("tabchange").
-const VIEWS = ["traders", "how"]; // the journal is part of HOW?
+const VIEWS = ["traders", "how"]; // each trader's journal is in its own tab on TRADERS
 const tabs = document.querySelector("#tabs");
 
 export function showTab(name) {
@@ -18,7 +18,7 @@ tabs.addEventListener("click", (e) => {
 });
 
 const first0 = new URLSearchParams(location.search).get("tab");
-const first = first0 === "journal" ? "how" : first0; // old links to the JOURNAL tab open HOW?, where the journal is now
+const first = first0 === "journal" ? "traders" : first0; // old links to the journal open TRADERS: each trader has its own Journal tab
 if (first && VIEWS.includes(first)) showTab(first);
 
 // the tab bar never scrolls out of view: it sticks right under the header, whose height changes with what it shows

@@ -460,3 +460,9 @@ Header position cards no longer say ahead / behind: a card is green while its co
 The paper starting balance is set in the trader tab, next to the FAKE MONEY / REAL MONEY buttons, instead of the header (it still applies to every trader's paper account).
 
 Header positions: the POSITIONS title row is gone (each window box shows its count), so four positions fit per column.
+
+Key dialog: choosing a key file connects and verifies at once (Key ID from the file, or from the file name; otherwise it connects as soon as the Key ID is typed). The paper starting balance is hidden while the picked trader runs on real money.
+
+Each trader has a Journal tab next to What it is thinking / Every decision, showing only its own trades; the journal is gone from HOW?. Default Gambler keeps its own journal (data/learning-gambler.jsonl): every buy and, once its window settles, the same review Default gets; it is never read for lessons (the Gambler still follows Default's lessons, read only).
+
+Header position colors now follow profit, not the coin vs the target: green while selling now (at the best bid) would make money after fees, red while it would lose; hover shows the sell price, the buy price and what selling now brings.

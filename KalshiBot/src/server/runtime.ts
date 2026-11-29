@@ -81,6 +81,8 @@ export class Runtime {
   /** Default Gambler: Default exactly, except that it bets big on its UP / DOWN call at any price under 99¢ instead of only buying contracts priced right. */
   gambler: Trader;
   gamblerLedger: Ledger;
+  /** Default Gambler's journal: every buy and, once its window settles, what happened and what to think about next time. */
+  gamblerJournal: Learner;
   /** Machine Learning mode: paper only; the aim is lessons, not profit. */
   ml: boolean;
   private mlFile: string;
@@ -128,6 +130,8 @@ export class Runtime {
 
     // Self-correction: learns from Kalshi's actual settlement of every window and from this bot's own trades.
     this.learner = new Learner({ path: join(o.dataDir, "learning.jsonl") });
+    // Default Gambler's own journal: its buys and their reviews, in the same form as Default's (it is never used for lessons: the Gambler follows Default's)
+    this.gamblerJournal = new Learner({ path: join(o.dataDir, "learning-gambler.jsonl") });
     for (const rt of this.rts.values()) rt.engine.calibrate = (p, mid) => this.learner.calibrate(rt.symbol, p, mid);
 
     this.resets = new PaperResets(o.dataDir);
@@ -166,7 +170,7 @@ export class Runtime {
     this.gamblerLedger.paperSince = () => this.resets.gambler;
     this.gamblerLedger.liveSince = () => this.resets.live.gambler;
     // Default exactly (its checks, take-profit and stop-loss), but it bets big on its UP / DOWN call at any price under 99¢; it follows Default's lessons (read only)
-    this.gambler = new Trader({ ...common(), gamble: true, takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-gambler.json"), lessons: this.learner, paperSince: () => this.resets.gambler, paperAccount: () => this.gamblerLedger.account("paper"), liveAccount: () => this.gamblerLedger.account("live"), logPath: join(o.dataDir, "trades-gambler.jsonl"), settingsPath: join(o.dataDir, "gambler-settings.json"), warnGatePath: join(o.dataDir, "warngate-gambler.json") });
+    this.gambler = new Trader({ ...common(), gamble: true, journal: this.gamblerJournal, takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-gambler.json"), lessons: this.learner, paperSince: () => this.resets.gambler, paperAccount: () => this.gamblerLedger.account("paper"), liveAccount: () => this.gamblerLedger.account("live"), logPath: join(o.dataDir, "trades-gambler.jsonl"), settingsPath: join(o.dataDir, "gambler-settings.json"), warnGatePath: join(o.dataDir, "warngate-gambler.json") });
     // the same take-profit as Default: until it has buys of its own, it starts from the targets Default has learned (after that it learns from its own)
     if (this.gambler.tp && this.trader.tp && !this.gambler.tp.entries.length && JSON.stringify(this.gambler.tp.params) !== JSON.stringify(this.trader.tp.params)) {
       this.gambler.tp.params = { ...this.trader.tp.params };
@@ -186,6 +190,7 @@ export class Runtime {
       rt.collector.on("state", () => rt.clients.forEach((c) => send(c, "snapshot", this.snapshot(rt))));
       rt.collector.on("market", (m: { ticker: string; openTime: string; closeTime: string; strike: number | null }) => {
         if (m?.ticker) rt.engine.noteMarket(m.ticker);
+        if (m?.ticker) this.gamblerJournal.registerWindow({ asset: rt.symbol, ticker: m.ticker, openMs: Date.parse(m.openTime), closeMs: Date.parse(m.closeTime), strikeOfficial: m.strike });
         if (m?.ticker) this.learner.registerWindow({ asset: rt.symbol, ticker: m.ticker, openMs: Date.parse(m.openTime), closeMs: Date.parse(m.closeTime), strikeOfficial: m.strike });
         rt.engine.recompute();
         rt.clients.forEach((c) => send(c, "snapshot", this.snapshot(rt)));
@@ -583,7 +588,7 @@ export class Runtime {
     const sym = ticker.match(/^KX([A-Z0-9]+?)15M-/)?.[1];
     const rt = sym ? this.rts.get(sym) : undefined;
     if (!rt) return;
-    void rt.collector.client.market(ticker).then((m) => this.learner.registerWindow({ asset: rt.symbol, ticker, openMs: Date.parse(m.openTime), closeMs: Date.parse(m.closeTime), strikeOfficial: m.strike })).catch(() => {});
+    void rt.collector.client.market(ticker).then((m) => { for (const L of [this.learner, this.gamblerJournal]) L.registerWindow({ asset: rt.symbol, ticker, openMs: Date.parse(m.openTime), closeMs: Date.parse(m.closeTime), strikeOfficial: m.strike }); }).catch(() => {});
   }
 
   /** Save a snapshot of every window's call at a few checkpoints, and score closed windows against Kalshi's real result. */
@@ -599,7 +604,8 @@ export class Runtime {
     const now = Date.now();
     if (now - this.lastResolve < 10_000) return;
     this.lastResolve = now;
-    void this.learner.resolve(
+    // Default's learning record and Default Gambler's journal settle the same windows the same way
+    for (const L of [this.learner, this.gamblerJournal]) void L.resolve(
       async (asset, ticker) => {
         const m = await this.rts.get(asset)?.collector.client.market(ticker);
         return m?.result === "yes" || m?.result === "no" ? m.result : null;
@@ -760,8 +766,10 @@ export class Runtime {
       return true;
     }
     if (p === "/api/learning/state") {
-      const sm = this.learner.summary();
-      const led = new Map(this.ledger.entries().map((e) => [e.id, e] as const));
+      // Default's learning record, or (?which=gambler) Default Gambler's journal
+      const gj = url.searchParams.get("which") === "gambler";
+      const sm = (gj ? this.gamblerJournal : this.learner).summary();
+      const led = new Map((gj ? this.gamblerLedger : this.ledger).entries().map((e) => [e.id, e] as const));
       const c2 = (x: number) => `${Math.round(x * 100)}¢`;
       const m2 = (x: number) => `${x < 0 ? "-" : "+"}$${Math.abs(x).toFixed(2)}`;
       // each Paper journal entry also carries the stop-loss / take-profit lesson of the same buy, and the sale when one closed it early:
@@ -774,9 +782,9 @@ export class Runtime {
           const what = sold.kind === "stop-loss" ? "The stop-loss" : sold.kind === "take-profit" ? "The take-profit" : "An early sale";
           review = { ...review, happened: [`${what} sold it at ${c2(sold.price)}: ${m2(sold.pnlUsd)} after fees. The window then settled ${String(j.settled.result).toUpperCase()}: held to the end, your ${j.side} position would have ${j.settled.won ? "won" : "lost"} ${m2(j.settled.pnlUsd)}.`, ...review.happened.slice(1)] };
         }
-        return { ...j, review, sold, snapId: snapId("paper", j.mode, j.ticker, j.at), lesson: this.trader.tp?.lessonFor(j.at, j.ticker) ?? null };
+        return { ...j, review, sold, snapId: gj ? null : snapId("paper", j.mode, j.ticker, j.at), lesson: (gj ? this.gambler : this.trader).tp?.lessonFor(j.at, j.ticker) ?? null };
       });
-      return json({ ...sm, journal, saved: this.savedInfo() }), true;
+      return json({ ...sm, journal, saved: gj ? { file: "learning-gambler.jsonl", rulesFile: "learning-gambler.jsonl" } : this.savedInfo() }), true;
     }
     if (p === "/api/snapshots") {
       const ids = (url.searchParams.get("ids") ?? "").split(",").filter(Boolean).slice(0, 80);

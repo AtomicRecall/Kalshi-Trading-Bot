@@ -346,6 +346,9 @@ function render() {
   setHtml($("#hd-about"), `<div class="hd-about-body">${ABOUT[who] || ""}<p class="dim">${ABOUT_ALL}</p></div>`);
   // only the picked trader's FAKE MONEY / REAL MONEY buttons
   document.querySelectorAll("#hd-buttons .btn-pair").forEach((el) => (el.hidden = el.dataset.k !== who));
+  // the paper starting balance only matters on paper: hidden while the picked trader runs on real money
+  const balBox = document.querySelector("#hd-buttons .hd-bal");
+  if (balBox) balBox.hidden = m(who) === "live";
   // the TRADERS tab: which trader its account, positions, results and orders show
   setHtml($("#hd-who"), ORDER.map((k) => `<button data-w="${k}" class="${who === k ? "on" : ""}">${NAMES[k]} ${modeLabel(m(k))}</button>`).join("") + `<span class="small dim"> ← pick a trader to see its account, next orders, positions and results</span>`);
 
