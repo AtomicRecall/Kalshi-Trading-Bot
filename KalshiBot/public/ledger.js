@@ -18,7 +18,7 @@ const ICON = { paper: "📝", sniper: "🎯", sniper2: "🎯", spicy: "🌶️",
 const box = document.createElement("section");
 box.className = "card trade";
 box.id = "tr-ledger";
-box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class="seg" id="lgc-panel"><button data-panel="graph">P&amp;L graph</button><button data-panel="table">Balances and trades</button></span> <span class="dim small" id="lgc-env"></span></div>
+box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class="seg" id="lgc-panel"><button data-panel="graph">P&amp;L graph</button><button data-panel="table">Balances and trades</button></span> <span class="dim small" id="lgc-env"></span><div id="lgc-total" class="lgc-total"></div></div>
   <div id="lgc-graphview">
     <div class="lgc-bar small" style="border-top:0;margin-top:0;padding-top:0">
       <label>Environment <select id="lgc-genv"><option value="demo">DEMO</option><option value="prod">REAL</option></select></label>
@@ -26,7 +26,7 @@ box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class
       <span class="dim">running profit / loss of each trader's settled trades, after fees (since its last P&amp;L reset)</span>
     </div>
     <div id="lgc-legend" class="lgc-legend small"></div>
-    <div class="lgc-row"><div id="lgc-chart"></div><div id="lgc-total" class="lgc-total"></div></div>
+    <div id="lgc-chart"></div>
   </div>
   <div id="lgc-tableview" hidden>
   <div id="lgc-table"><span class="dim small">loading…</span></div>
@@ -92,6 +92,9 @@ function paintControls() {
   $("#lgc-gmode").value = view.gmode;
   for (const b of document.querySelectorAll("#lgc-panel button")) b.classList.toggle("on", b.dataset.panel === view.panel);
   $("#lgc-graphview").hidden = view.panel !== "graph";
+  // the overall total belongs to the graph: shown with it, in the header's right-hand side
+  box.classList.toggle("lgc-on-graph", view.panel === "graph");
+  $("#lgc-total").hidden = view.panel !== "graph";
   $("#lgc-tableview").hidden = view.panel !== "table";
   $("#lgc-csv").href = `/api/ledger.csv?env=${view.env || "prod"}&mode=${view.mode}&who=${view.who}`;
 }
@@ -248,9 +251,11 @@ async function loadGraph() {
     ? `<div class="lgc-tsplit"><span>📝 paper <b class="${cls(tot.paper)}">${sgn(tot.paper)}</b></span><span>💵 real money <b class="${cls(tot.live)}">${sgn(tot.live)}</b></span></div>`
     : "";
   const what = view.gmode === "paper" ? "paper trades" : view.gmode === "live" ? "real-money trades" : view.gmode === "all" ? "paper and real trades" : "trades as in each trader's tab";
-  $("#lgc-total").innerHTML = tot.lines
-    ? `<div class="dim small">Overall, all traders</div><div class="lgc-tword ${cls(tot.all)}">${word}</div><div class="lgc-tval ${cls(tot.all)}">${sgn(tot.all)}</div><div class="dim small">${tot.trades} trades · ${tot.wins}W–${tot.losses}L</div>${split}<div class="dim small lgc-tnote">sum of the ${tot.lines} line${tot.lines === 1 ? "" : "s"} on the graph (${what}), after fees</div>`
-    : `<div class="dim small">Overall, all traders</div><div class="lgc-tval dim">—</div><div class="dim small">no settled trades yet</div>`;
+  const tEl = $("#lgc-total");
+  tEl.title = tot.lines ? `The sum of the ${tot.lines} line${tot.lines === 1 ? "" : "s"} on the graph (${what}), after fees` : "";
+  tEl.innerHTML = tot.lines
+    ? `<div class="lgc-tmain ${cls(tot.all)}"><span class="lgc-tword">${word}</span><span class="lgc-tval">${sgn(tot.all)}</span></div><div class="lgc-tside"><div class="lgc-tlabel">Overall, all traders</div><div class="dim">${tot.trades} trades · ${tot.wins}W–${tot.losses}L</div>${split}</div>`
+    : `<div class="lgc-tmain dim"><span class="lgc-tval">—</span></div><div class="lgc-tside"><div class="lgc-tlabel">Overall, all traders</div><div class="dim">no settled trades yet</div></div>`;
   if (chart) chart.timeScale().fitContent();
 }
 setInterval(loadGraph, 15000);
