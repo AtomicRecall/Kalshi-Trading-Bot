@@ -666,3 +666,13 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .hd-bal-share { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; padding-right: 6px; cursor: pointer; }
 .hd-own #c-own-left { white-space: nowrap; padding-right: 6px; }
 #hd-buttons .hd-own { margin-left: 4px; align-self: center; }
+
+/* P&L graph: the overall up / down figure on the right of the chart */
+.lgc-row { display: flex; gap: 12px; align-items: stretch; }
+.lgc-row #lgc-chart { flex: 1 1 auto; min-width: 0; }
+.lgc-total { flex: 0 0 170px; display: flex; flex-direction: column; justify-content: center; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card2); text-align: center; }
+.lgc-tword { font-size: 13px; font-weight: 800; letter-spacing: 0.12em; }
+.lgc-tval { font-size: 26px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.lgc-tsplit { display: flex; flex-direction: column; gap: 2px; font-size: 12px; margin-top: 4px; }
+.lgc-tnote { margin-top: 4px; font-size: 10.5px; }
+@media (max-width: 700px) { .lgc-row { flex-direction: column; } .lgc-total { flex-basis: auto; } }

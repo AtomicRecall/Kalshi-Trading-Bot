@@ -26,7 +26,7 @@ box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class
       <span class="dim">running profit / loss of each trader's settled trades, after fees (since its last P&amp;L reset)</span>
     </div>
     <div id="lgc-legend" class="lgc-legend small"></div>
-    <div id="lgc-chart"></div>
+    <div class="lgc-row"><div id="lgc-chart"></div><div id="lgc-total" class="lgc-total"></div></div>
   </div>
   <div id="lgc-tableview" hidden>
   <div id="lgc-table"><span class="dim small">loading…</span></div>
@@ -212,6 +212,8 @@ async function loadGraph() {
   lastGraph = key;
   ensureChart();
   let any = false;
+  // the overall figure on the right: every line's last value added up (so it is exactly what the graph shows), split into paper and real money
+  const tot = { all: 0, paper: 0, live: 0, trades: 0, wins: 0, losses: 0, lines: 0, kinds: new Set() };
   const legend = Object.keys(WHO).map((k, i) => {
     const s = got[i];
     const curve = s ? s.curve : [];
@@ -227,10 +229,28 @@ async function loadGraph() {
     if (lines[k]) lines[k].setData(pts);
     if (pts.length) any = true;
     const end = pts.length ? pts[pts.length - 1].value : null;
+    if (end != null) {
+      tot.all += end;
+      tot.lines++;
+      tot.trades += s.summary.trades || 0;
+      tot.wins += s.summary.wins || 0;
+      tot.losses += s.summary.losses || 0;
+      const kd = modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all";
+      tot.kinds.add(kd);
+      if (kd !== "all") tot[kd] += end;
+    }
     const kind = view.gmode === "tab" ? ` <span class="dim">(${modes[i] === "live" ? "real money" : "paper"})</span>` : "";
     return `<span class="lgc-key"><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]}${kind} ${end == null ? '<span class="dim">no settled trades</span>' : `<b class="${cls(end)}">${sgn(end)}</b> <span class="dim">${s.summary.trades} trades</span>`}</span>`;
   }).join("");
   $("#lgc-legend").innerHTML = legend + (any ? "" : ' <span class="dim">· the lines appear once trades have settled</span>');
+  const word = tot.all > 0.004 ? "UP" : tot.all < -0.004 ? "DOWN" : "EVEN";
+  const split = tot.kinds.has("paper") && tot.kinds.has("live") && !tot.kinds.has("all")
+    ? `<div class="lgc-tsplit"><span>📝 paper <b class="${cls(tot.paper)}">${sgn(tot.paper)}</b></span><span>💵 real money <b class="${cls(tot.live)}">${sgn(tot.live)}</b></span></div>`
+    : "";
+  const what = view.gmode === "paper" ? "paper trades" : view.gmode === "live" ? "real-money trades" : view.gmode === "all" ? "paper and real trades" : "trades as in each trader's tab";
+  $("#lgc-total").innerHTML = tot.lines
+    ? `<div class="dim small">Overall, all traders</div><div class="lgc-tword ${cls(tot.all)}">${word}</div><div class="lgc-tval ${cls(tot.all)}">${sgn(tot.all)}</div><div class="dim small">${tot.trades} trades · ${tot.wins}W–${tot.losses}L</div>${split}<div class="dim small lgc-tnote">sum of the ${tot.lines} line${tot.lines === 1 ? "" : "s"} on the graph (${what}), after fees</div>`
+    : `<div class="dim small">Overall, all traders</div><div class="lgc-tval dim">—</div><div class="dim small">no settled trades yet</div>`;
   if (chart) chart.timeScale().fitContent();
 }
 setInterval(loadGraph, 15000);
