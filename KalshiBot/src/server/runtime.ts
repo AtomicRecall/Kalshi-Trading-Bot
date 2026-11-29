@@ -9,6 +9,7 @@ import type { TrainerPool } from "./pool.ts";
 import { downsample } from "./api.ts";
 import { selectAssets, seriesFor } from "../assets.ts";
 import { Trader, SPICY_CONF, spicyLimits, type TraderDeps } from "../trading/trader.ts";
+import { OrderLatency } from "../trading/latency.ts";
 import { RISK_PRESETS } from "../trading/strategy.ts";
 import { TREES } from "../trading/trees.ts";
 import { createTradeHandler } from "./tradeRoutes.ts";
@@ -68,6 +69,7 @@ export class Runtime {
   resets: PaperResets;
   /** What every paper account starts with: the amount you typed (default $1,000). */
   // usd: what a paper account starts with. shared: every trader's paper trades draw on ONE paper account of that amount (off: each trader has its own)
+  orderLatency!: OrderLatency;
   paperStart: { usd: number; shared: boolean } = { usd: 1000, shared: false };
   private paperStartFile: string;
   /** "Sniper": last minutes, contracts hovering at 87-98¢, every projection line agreeing. Paper or real money, own account. */
@@ -147,7 +149,9 @@ export class Runtime {
     this.ledger.liveSince = () => this.resets.live.house;
 
     // The traders. Real money buys (and stop-loss sells of what it bought); each starts OFF; the API key lives in memory only and belongs to THIS environment.
-    const common = (): TraderDeps => ({ learning: () => this.ml, paperStartUsd: () => this.paperStart.usd, tradeSize: TRADE_SIZE, windowClock: true, dipGuard: true, windowInfo: (t) => this.learner.windows.get(t), ensureWindow: (t) => this.ensureWindow(t), officialResult: (t) => this.officialResult(t), localResolve: (w) => this.localResolve(w), getAsset: (sym) => this.rts.get(sym), listAssets: () => [...this.rts.keys()], env: o.envName, logPath: "" });
+    // how long real orders take (every trader's): paper buys wait as long and fill against the prices of that moment
+    this.orderLatency = new OrderLatency(join(o.dataDir, "order-latency.json"));
+    const common = (): TraderDeps => ({ orderLatency: this.orderLatency, learning: () => this.ml, paperStartUsd: () => this.paperStart.usd, tradeSize: TRADE_SIZE, windowClock: true, dipGuard: true, windowInfo: (t) => this.learner.windows.get(t), ensureWindow: (t) => this.ensureWindow(t), officialResult: (t) => this.officialResult(t), localResolve: (w) => this.localResolve(w), getAsset: (sym) => this.rts.get(sym), listAssets: () => [...this.rts.keys()], env: o.envName, logPath: "" });
     // PAPER trader (regular logic)
     this.trader = new Trader({ ...common(), takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit.json"), paperSince: () => this.resets.house, paperAccount: () => this.paperAcct(this.ledger), liveAccount: () => this.ledger.account("live"), learner: this.learner, logPath: join(o.dataDir, "trades.jsonl"), settingsPath: join(o.dataDir, "trader-settings.json"), warnGatePath: join(o.dataDir, "warngate-paper.json") });
     this.sniperLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-sniper.jsonl", "ledger-results-sniper.json");

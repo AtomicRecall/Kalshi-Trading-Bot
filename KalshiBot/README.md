@@ -475,3 +475,9 @@ P&L graph: by default (Trades: as in each trader's tab) each trader's line uses 
 
 - Paper: tick "Shared by all traders" next to the paper starting balance and every trader's paper trades draw on ONE paper account of that amount. Off (the default): each trader has its own paper account of that amount.
 - Real money: type an amount in "Own real balance $" next to a trader's REAL MONEY button. That trader then sizes its bets from that amount plus what its own real trades made or lost, and never has more than that at work. "Share" (or an empty box) goes back to sharing the Kalshi account with the other real-money traders. Each trader keeps its own setting.
+
+### Paper buys take the same steps (and the same time) as real ones
+
+- A paper buy now goes through the same checks as a real order (price still under the limit, never buying the side opposite to what the trader holds), then "travels" as long as a real order does: the typical (median) time of your last 40 real orders, 350 ms until real orders have been timed (kept in order-latency.json).
+- Halfway through that wait it is matched against a brand-new order book, what is for sale when a real order would reach Kalshi. It buys only what is still there at or under its limit, so it can come back partly filled or with nothing, like a real order.
+- Every buy, paper or real, says how long the order took and how old the price was when it went out.

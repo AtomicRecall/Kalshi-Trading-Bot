@@ -128,6 +128,8 @@ export interface TraderDeps {
   gamble?: boolean;
   /** Where the Sniper journal (each Sniper trade, why, what happened, what to think next time) is kept. */
   sniperJournalPath?: string;
+  /** How long a real order takes to reach Kalshi and come back (shared by every trader, measured on real orders). Paper buys wait this long and fill only against what is for sale when they "arrive". Unset (tests): paper fills at once. */
+  orderLatency?: { typicalMs(): number; note(ms: number): void; readonly measured: number };
   /** Where this trader's warning-sign gate keeps its record (see warngate.ts). */
   warnGatePath?: string;
   now?: () => number;
@@ -273,6 +275,7 @@ export const COPY_MIN_SECS = 10;
 export const COPY_BOOK_MAX_AGE_MS = 3000;
 /** A buy (paper or real) is priced and filled from an order book at most this old; an older one is fetched again first. */
 export const FRESH_BOOK_MS = 3000;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export const CHART_BACK = 0.15;
 export const CHART_AGAINST = -0.03;
 /** The longest the chart check holds off one stop, and how far under the stop the bid may go before it sells anyway. */
@@ -731,6 +734,21 @@ export class Trader {
    * The order book a buy is priced and filled from, no older than FRESH_BOOK_MS: an older one is fetched again first. Paper and real money use the same
    * fresh book, so a paper buy is never filled at a price that was already gone (which a real order could not get either).
    */
+  /** A paper order arriving at Kalshi: a brand-new order book (waiting briefly for one already on its way rather than using an older one). */
+  private async arrivalBook(asset: string, ticker: string, book: NonNullable<ReturnType<Collector["bookFor"]>>) {
+    const col = this.deps.getAsset(asset)?.collector as (Collector & { refreshBook?: () => Promise<boolean> }) | undefined;
+    if (!col || !col.refreshBook) return book;
+    const asked = Date.now();
+    for (let i = 0; i < 5; i++) {
+      if (await col.refreshBook().catch(() => false)) break;
+      const nb = col.bookFor(ticker);
+      if (nb && nb.fetchedAt >= asked) break;
+      await sleep(60);
+    }
+    const b = col.bookFor(ticker);
+    return b && b.fetchedAt >= book.fetchedAt ? b : book;
+  }
+
   private async freshBook(asset: string, ticker: string, book: NonNullable<ReturnType<Collector["bookFor"]>>) {
     const col = this.deps.getAsset(asset)?.collector as (Collector & { refreshBook?: () => Promise<unknown> }) | undefined;
     if (!col || this.now() - book.fetchedAt <= FRESH_BOOK_MS) return book;
@@ -1431,9 +1449,31 @@ export class Trader {
         this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "blocked", note: ask0 === undefined ? `nobody was selling ${d.side} any more when the order went out: not bought` : `price moved from about ${centsFine(d.expectedAvg ?? d.limitPrice)} to ${centsFine(ask0)} before the order went out (limit ${centsFine(d.limitPrice)}): not chasing it` });
         return;
       }
+      // the same account check as a real order: never buy the side opposite to what this trader holds here (Kalshi cannot hold both sides of one market)
+      const ownHeld = this.ledger.get(`paper:${ticker}`);
+      const soldHere = ownHeld ? this.sells.filter((s) => s.mode === "paper" && s.ticker === ticker).reduce((a, s) => a + s.contracts, 0) : 0;
+      if (ownHeld && ownHeld.side !== d.side && ownHeld.contracts - soldHere > 0.004) {
+        this.record({ ...base, filled: 0, avgPrice: null, feeUsd: null, orderId: null, status: "blocked", note: `account holds ${ownHeld.side} here; buying ${d.side} would reduce it (selling), so skipped` });
+        return;
+      }
+      // Then the order travels as long as a real one does (the typical time of the recent real orders): halfway there it is matched against a
+      // brand-new order book, what is for sale when a real order would reach Kalshi, and the answer comes back after the other half. So a paper buy
+      // is as late as a real one, and buys nothing when the price moved away while it was on its way.
+      const waitMs = this.deps.orderLatency ? this.deps.orderLatency.typicalMs() : 0;
+      if (waitMs > 0) {
+        const bookAgeS = Math.max(0, this.now() - book.fetchedAt) / 1000;
+        const t0 = Date.now();
+        await sleep(waitMs / 2);
+        book = await this.arrivalBook(asset, ticker, book);
+        const rest = waitMs - (Date.now() - t0);
+        if (rest > 0) await sleep(rest);
+        const how = this.deps.orderLatency!.measured ? `the typical time of your last ${this.deps.orderLatency!.measured} real orders` : "a typical real order's time, until real orders have been timed";
+        reason = `${reason} (order took ${Math.round(Date.now() - t0)} ms, ${how}; price was ${bookAgeS.toFixed(1)} s old when it went out)`;
+      }
       const lad = askLadder(book, d.side).filter((l) => l.price <= d.limitPrice + 1e-9);
       const f0 = fillCost(lad, d.contracts);
       const f = { ...f0, filled: Math.round(f0.filled * 100) / 100 }; // no floating-point dust in the contract count
+      if (waitMs > 0 && f.filled <= 0) reason = `nothing was for sale at or under ${Math.round(d.limitPrice * 1000) / 10}¢ any more when the order arrived (the price moved while it was on its way, as happens to real orders): ${reason}`;
       // a stop-loss under every held buy, when the stop-loss option is on
       // a trader with a take-profit also sets one (Paper: buys in the first 5 minutes; Spicy Sniper: every buy, never above 99¢) and watches every buy to learn the best target
       const track = !!this.tp && f.filled > 0 && f.avgPrice !== null;
@@ -1478,7 +1518,17 @@ export class Trader {
       }
       // exactly the paper order goes out, whatever the balance. Only when Kalshi refuses it for lack of cash is it sent once more at the size the cash
       // covers, counted the way Kalshi counts it (every contract at the full limit price, plus the fee)
-      const send = (k: number) => client.placeBuy({ ticker, side: d.side, contracts: k, limitPrice, clientOrderId: randomUUID() });
+      // every real order is timed: how long it took is written on it, and paper orders wait the typical time
+      const timing = { ms: -1, bookAgeS: Math.max(0, this.now() - book.fetchedAt) / 1000 };
+      const send = async (k: number) => {
+        const t0 = Date.now();
+        try {
+          return await client.placeBuy({ ticker, side: d.side, contracts: k, limitPrice, clientOrderId: randomUUID() });
+        } finally {
+          timing.ms = Date.now() - t0;
+          this.deps.orderLatency?.note(timing.ms);
+        }
+      };
       let n = d.contracts;
       let r!: Awaited<ReturnType<typeof send>>; // set by the first send, the send after a move, or the cash-sized retry
       try {
@@ -1522,6 +1572,7 @@ export class Trader {
         r = await send(n);
       }
       }
+      if (timing.ms >= 0) reason = `${reason} (order took ${timing.ms} ms; price was ${timing.bookAgeS.toFixed(1)} s old when it went out)`;
       // a real stop-loss under every held buy when the stop-loss option is on: it is sold if the stop is hit
       const track = !!this.tp && r.filled > 0 && r.avgPrice !== null;
       const tpLevel = this.tp ? this.tp.levelCents() : 0;
