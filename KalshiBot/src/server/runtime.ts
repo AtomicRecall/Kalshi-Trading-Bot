@@ -11,6 +11,7 @@ import { selectAssets, seriesFor } from "../assets.ts";
 import { Trader, SPICY_CONF, spicyLimits, type TraderDeps } from "../trading/trader.ts";
 import { OrderLatency } from "../trading/latency.ts";
 import { LookerBrain } from "../trading/looker.ts";
+import type { BuyRec, PeerView } from "../learning/insights.ts";
 import { RISK_PRESETS } from "../trading/strategy.ts";
 import { TREES } from "../trading/trees.ts";
 import { createTradeHandler } from "./tradeRoutes.ts";
@@ -70,6 +71,7 @@ export class Runtime {
   resets: PaperResets;
   /** How long real orders take (every trader's); paper buys wait as long. */
   orderLatency!: OrderLatency;
+  private delayTimer: ReturnType<typeof setInterval> | null = null;
   // What paper accounts start with. usd: what the shared paper account starts with (and any trader without its own amount). shared: every trader's paper trades draw on ONE paper
   // account of that amount. per: each trader's own starting amount while not shared (by trader name: paper, sniper, sniper2, spicy, gambler, looker)
   paperStart: { usd: number; shared: boolean; per: Record<string, number> } = { usd: 1000, shared: false, per: {} };
@@ -162,19 +164,19 @@ export class Runtime {
     this.orderLatency = new OrderLatency(join(o.dataDir, "order-latency.json"));
     const common = (): TraderDeps => ({ freshStart: true, orderLatency: this.orderLatency, learning: () => this.ml, paperStartUsd: () => this.paperStart.usd, tradeSize: TRADE_SIZE, windowClock: true, dipGuard: true, windowInfo: (t) => this.learner.windows.get(t), ensureWindow: (t) => this.ensureWindow(t), officialResult: (t) => this.officialResult(t), localResolve: (w) => this.localResolve(w), getAsset: (sym) => this.rts.get(sym), listAssets: () => [...this.rts.keys()], env: o.envName, logPath: "" });
     // PAPER trader (regular logic)
-    this.trader = new Trader({ ...common(), paperStartUsd: () => this.startFor("paper"), takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit.json"), paperSince: () => this.resets.house, paperAccount: () => this.paperAcct(this.ledger), liveAccount: () => this.ledger.account("live"), learner: this.learner, logPath: join(o.dataDir, "trades.jsonl"), settingsPath: join(o.dataDir, "trader-settings.json"), warnGatePath: join(o.dataDir, "warngate-paper.json") });
+    this.trader = new Trader({ ...common(), paperStartUsd: () => this.startFor("paper"), insightsPath: join(o.dataDir, "insights-paper.json"), insightsName: "paper", peers: () => this.peerList(), takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit.json"), paperSince: () => this.resets.house, paperAccount: () => this.paperAcct(this.ledger), liveAccount: () => this.ledger.account("live"), learner: this.learner, logPath: join(o.dataDir, "trades.jsonl"), settingsPath: join(o.dataDir, "trader-settings.json"), warnGatePath: join(o.dataDir, "warngate-paper.json") });
     this.sniperLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-sniper.jsonl", "ledger-results-sniper.json");
     this.sniperLedger.paperSince = () => this.resets.sniper;
     this.sniperLedger.liveSince = () => this.resets.live.sniper;
-    this.sniper = new Trader({ ...common(), paperStartUsd: () => this.startFor("sniper"), paperSince: () => this.resets.sniper, sniper: "sniper", paperAccount: () => this.paperAcct(this.sniperLedger), liveAccount: () => this.sniperLedger.account("live"), logPath: join(o.dataDir, "trades-sniper.jsonl"), settingsPath: join(o.dataDir, "sniper-settings.json"), sniperJournalPath: join(o.dataDir, "sniperjournal.json"), warnGatePath: join(o.dataDir, "warngate-sniper.json") });
+    this.sniper = new Trader({ ...common(), paperStartUsd: () => this.startFor("sniper"), insightsPath: join(o.dataDir, "insights-sniper.json"), insightsName: "sniper", peers: () => this.peerList(), paperSince: () => this.resets.sniper, sniper: "sniper", paperAccount: () => this.paperAcct(this.sniperLedger), liveAccount: () => this.sniperLedger.account("live"), logPath: join(o.dataDir, "trades-sniper.jsonl"), settingsPath: join(o.dataDir, "sniper-settings.json"), sniperJournalPath: join(o.dataDir, "sniperjournal.json"), warnGatePath: join(o.dataDir, "warngate-sniper.json") });
     this.sniper2Ledger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-sniper2.jsonl", "ledger-results-sniper2.json");
     this.sniper2Ledger.paperSince = () => this.resets.sniper2;
     this.sniper2Ledger.liveSince = () => this.resets.live.sniper2;
-    this.sniper2 = new Trader({ ...common(), paperStartUsd: () => this.startFor("sniper2"), paperSince: () => this.resets.sniper2, sniper: "sniper2", paperAccount: () => this.paperAcct(this.sniper2Ledger), liveAccount: () => this.sniper2Ledger.account("live"), logPath: join(o.dataDir, "trades-sniper2.jsonl"), settingsPath: join(o.dataDir, "sniper2-settings.json"), sniperJournalPath: join(o.dataDir, "sniper2journal.json"), warnGatePath: join(o.dataDir, "warngate-sniper2.json") });
+    this.sniper2 = new Trader({ ...common(), paperStartUsd: () => this.startFor("sniper2"), insightsPath: join(o.dataDir, "insights-sniper2.json"), insightsName: "sniper2", peers: () => this.peerList(), paperSince: () => this.resets.sniper2, sniper: "sniper2", paperAccount: () => this.paperAcct(this.sniper2Ledger), liveAccount: () => this.sniper2Ledger.account("live"), logPath: join(o.dataDir, "trades-sniper2.jsonl"), settingsPath: join(o.dataDir, "sniper2-settings.json"), sniperJournalPath: join(o.dataDir, "sniper2journal.json"), warnGatePath: join(o.dataDir, "warngate-sniper2.json") });
     this.spicyLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-spicy.jsonl", "ledger-results-spicy.json");
     this.spicyLedger.paperSince = () => this.resets.spicy;
     this.spicyLedger.liveSince = () => this.resets.live.spicy;
-    this.spicy = new Trader({ ...common(), paperStartUsd: () => this.startFor("spicy"), paperSince: () => this.resets.spicy, sniper: "spicy", takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-spicy.json"), paperAccount: () => this.paperAcct(this.spicyLedger), liveAccount: () => this.spicyLedger.account("live"), logPath: join(o.dataDir, "trades-spicy.jsonl"), settingsPath: join(o.dataDir, "spicy-settings.json"), sniperJournalPath: join(o.dataDir, "spicyjournal.json"), warnGatePath: join(o.dataDir, "warngate-spicy.json") });
+    this.spicy = new Trader({ ...common(), paperStartUsd: () => this.startFor("spicy"), insightsPath: join(o.dataDir, "insights-spicy.json"), insightsName: "spicy", peers: () => this.peerList(), paperSince: () => this.resets.spicy, sniper: "spicy", takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-spicy.json"), paperAccount: () => this.paperAcct(this.spicyLedger), liveAccount: () => this.spicyLedger.account("live"), logPath: join(o.dataDir, "trades-spicy.jsonl"), settingsPath: join(o.dataDir, "spicy-settings.json"), sniperJournalPath: join(o.dataDir, "spicyjournal.json"), warnGatePath: join(o.dataDir, "warngate-spicy.json") });
     // the same brain: until it has trades of its own, Spicy Sniper starts from what Sniper has learned (after that it learns from its own)
     if (!this.spicy.snj.entries.length && JSON.stringify(this.spicy.snj.params) !== JSON.stringify(this.sniper.snj.params)) {
       this.spicy.snj.params = { ...this.sniper.snj.params };
@@ -184,7 +186,7 @@ export class Runtime {
     this.gamblerLedger.paperSince = () => this.resets.gambler;
     this.gamblerLedger.liveSince = () => this.resets.live.gambler;
     // Default exactly (its checks, take-profit and stop-loss), but it bets big on its UP / DOWN call at any price under 99¢; it follows Default's lessons (read only)
-    this.gambler = new Trader({ ...common(), paperStartUsd: () => this.startFor("gambler"), gamble: true, journal: this.gamblerJournal, takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-gambler.json"), lessons: this.learner, paperSince: () => this.resets.gambler, paperAccount: () => this.paperAcct(this.gamblerLedger), liveAccount: () => this.gamblerLedger.account("live"), logPath: join(o.dataDir, "trades-gambler.jsonl"), settingsPath: join(o.dataDir, "gambler-settings.json"), warnGatePath: join(o.dataDir, "warngate-gambler.json") });
+    this.gambler = new Trader({ ...common(), paperStartUsd: () => this.startFor("gambler"), insightsPath: join(o.dataDir, "insights-gambler.json"), insightsName: "gambler", peers: () => this.peerList(), gamble: true, journal: this.gamblerJournal, takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-gambler.json"), lessons: this.learner, paperSince: () => this.resets.gambler, paperAccount: () => this.paperAcct(this.gamblerLedger), liveAccount: () => this.gamblerLedger.account("live"), logPath: join(o.dataDir, "trades-gambler.jsonl"), settingsPath: join(o.dataDir, "gambler-settings.json"), warnGatePath: join(o.dataDir, "warngate-gambler.json") });
     // the same take-profit as Default: until it has buys of its own, it starts from the targets Default has learned (after that it learns from its own)
     if (this.gambler.tp && this.trader.tp && !this.gambler.tp.entries.length && JSON.stringify(this.gambler.tp.params) !== JSON.stringify(this.trader.tp.params)) {
       this.gambler.tp.params = { ...this.trader.tp.params };
@@ -199,11 +201,17 @@ export class Runtime {
     this.lookerBrain.seed(this.snaps.all());
     const lookerSettings = join(o.dataDir, "looker-settings.json");
     const lookerNew = !existsSync(lookerSettings);
-    this.looker = new Trader({ ...common(), paperStartUsd: () => this.startFor("looker"), dipGuard: false, sniper: "looker", looker: this.lookerBrain, paperSince: () => this.resets.looker, paperAccount: () => this.paperAcct(this.lookerLedger), liveAccount: () => this.lookerLedger.account("live"), logPath: join(o.dataDir, "trades-looker.jsonl"), settingsPath: lookerSettings, sniperJournalPath: join(o.dataDir, "lookerjournal.json"), warnGatePath: join(o.dataDir, "warngate-looker.json") });
+    this.looker = new Trader({ ...common(), paperStartUsd: () => this.startFor("looker"), insightsPath: join(o.dataDir, "insights-looker.json"), insightsName: "looker", peers: () => this.peerList(), dipGuard: false, sniper: "looker", looker: this.lookerBrain, paperSince: () => this.resets.looker, paperAccount: () => this.paperAcct(this.lookerLedger), liveAccount: () => this.lookerLedger.account("live"), logPath: join(o.dataDir, "trades-looker.jsonl"), settingsPath: lookerSettings, sniperJournalPath: join(o.dataDir, "lookerjournal.json"), warnGatePath: join(o.dataDir, "warngate-looker.json") });
     // its bets are cheap and meant to be held to the end: no stop-loss unless you switch it on
     if (lookerNew) this.looker.setStopLoss(false);
     // every trader's P&L settles a window from the bot's own price feed the moment it closes; Kalshi's official result replaces it when published
     for (const L of [this.ledger, this.sniperLedger, this.sniper2Ledger, this.spicyLedger, this.gamblerLedger, this.lookerLedger]) L.estimate = (t, closeMs) => this.estimateResult(t, closeMs);
+    // more ways to learn from each bet: the other traders' names for the words, the past bets to start from, and the entry-timing replays
+    for (const p of this.peerList()) if (p.trader.insights) p.trader.insights.names = Object.fromEntries(this.peerList().map((x) => [x.name, x.label]));
+    try {
+      this.seedInsights();
+    } catch {}
+    this.learnDelays();
     this.syncSettings();
     this.handleTrade = createTradeHandler({ trader: this.trader, env: o.envName, tradeApi: env("TRADE_API", o.apiBase), onConfig: () => this.syncSettings() });
 
@@ -270,6 +278,72 @@ export class Runtime {
       sum.pending += a.pending;
     }
     return sum;
+  }
+
+  /** Every trader, by name, for the traders that learn from each other (insights.ts). */
+  peerList(): { name: string; label: string; trader: Trader; ledger: Ledger }[] {
+    const all: [string, string, Trader | undefined, Ledger | undefined][] = [["paper", "Default", this.trader, this.ledger], ["sniper", "Sniper", this.sniper, this.sniperLedger], ["sniper2", "Sniper 2", this.sniper2, this.sniper2Ledger], ["spicy", "Spicy Sniper", this.spicy, this.spicyLedger], ["gambler", "Default Gambler", this.gambler, this.gamblerLedger], ["looker", "The Looker", this.looker, this.lookerLedger]];
+    return all.filter((x) => x[2] && x[3]).map(([name, label, trader, ledger]) => ({ name, label, trader: trader!, ledger: ledger! }));
+  }
+
+  /**
+   * Each trader's learning starts from its own settled past bets, with what the other traders BOUGHT in the same windows (what they thought at the
+   * time was not saved, so a peer that was running then and did not buy that market counts as having refused it, reason unknown). Done once.
+   */
+  private seedInsights() {
+    const peers = this.peerList();
+    const idx = new Map<string, { sides: Map<string, Set<string>>; windows: Set<number> }>();
+    for (const p of peers) {
+      const sides = new Map<string, Set<string>>();
+      const windows = new Set<number>();
+      for (const e of p.ledger.entries()) {
+        (sides.get(e.ticker) ?? sides.set(e.ticker, new Set()).get(e.ticker)!).add(e.side);
+        windows.add(e.windowCloseMs ?? (Math.floor(e.at / 900_000) + 1) * 900_000);
+      }
+      idx.set(p.name, { sides, windows });
+    }
+    const hourOf = (t: number) => Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hour12: false }).format(new Date(t))) % 24;
+    for (const me of peers) {
+      const I = me.trader.insights;
+      if (!I || I.seeded) continue;
+      const rows: { at: number; mode: "paper" | "live"; asset: string; ticker: string; side: "YES" | "NO"; price: number; contracts: number; closeMs: number; p: number; secs: number; fav: number | null; agree: number | null; won: boolean | undefined }[] = [];
+      if (me.name === "paper" || me.name === "gambler") {
+        const L = me.name === "paper" ? this.learner : this.gamblerJournal;
+        for (const t of L.trades) rows.push({ at: t.at, mode: t.mode, asset: t.asset, ticker: t.ticker, side: t.side, price: t.avgPrice, contracts: t.contracts, closeMs: t.closeMs, p: t.winCal, secs: t.secs, fav: t.favSigma, agree: t.agree, won: t.settled ? t.settled.won : undefined });
+      } else {
+        for (const e of me.trader.snj.entries) rows.push({ at: e.at, mode: e.mode, asset: e.asset, ticker: e.ticker, side: e.side, price: e.entry, contracts: e.contracts, closeMs: e.closeMs, p: e.pSide, secs: e.secsLeft, fav: e.favSigma, agree: null, won: e.outcome ? (e.outcome === "yes") === (e.side === "YES") : undefined });
+      }
+      const buys: BuyRec[] = rows
+        .filter((r) => r.price > 0 && r.price < 1)
+        .map((r) => {
+          const views: PeerView[] = [];
+          for (const p of peers) {
+            if (p.name === me.name) continue;
+            const ix = idx.get(p.name)!;
+            const s = ix.sides.get(r.ticker);
+            const on = ix.windows.has(r.closeMs) || !!s;
+            if (!on) continue; // not running then: says nothing
+            const agree = !!s && s.has(r.side);
+            const opposite = !!s && !agree && s.size > 0;
+            views.push({ peer: p.name, agree, opposite, step: null, reason: agree ? "it bought it too" : opposite ? "it bought the other side" : "it did not buy this market (from the trade history)" });
+          }
+          return { id: `${r.mode}:${r.ticker}:${r.at}`, at: r.at, mode: r.mode, asset: r.asset, ticker: r.ticker, side: r.side, price: r.price, contracts: r.contracts, closeMs: r.closeMs, feats: { p: r.p, price: r.price, secs: r.secs, fav: r.fav, agree: r.agree, hour: hourOf(r.at) }, peers: views, won: r.won, source: "history" as const };
+        });
+      I.seed(buys);
+    }
+  }
+
+  /** 3: when to enter, replayed on the chart snapshots of each trader's past buys (Default Gambler and The Looker borrow Default's charts). */
+  learnDelays() {
+    const who: Record<string, string> = { paper: "paper", gambler: "paper", sniper: "sniper", sniper2: "sniper2", spicy: "spicy" };
+    const all = this.snaps.all();
+    for (const p of this.peerList()) {
+      const w = who[p.name];
+      if (!w || !p.trader.insights) continue;
+      try {
+        p.trader.insights.learnDelays(all.filter((s) => s.who === w));
+      } catch {}
+    }
   }
 
   /** What a trader's paper account starts with: the shared amount while the balance is shared, else its own (the shared amount until you set one). */
@@ -368,6 +442,7 @@ export class Runtime {
     }, 6_000);
     this.backups();
     this.hb = setInterval(() => this.heartbeat(), 1000);
+    this.delayTimer = setInterval(() => this.learnDelays(), 15 * 60_000);
     // Start collectors a few at a time (each backfills ~48 requests).
     const queue = [...this.rts.values()];
     const worker = async () => {
@@ -394,6 +469,7 @@ export class Runtime {
   stop(): void {
     this.stopped = true;
     if (this.hb) clearInterval(this.hb);
+    if (this.delayTimer) clearInterval(this.delayTimer);
     this.trader.mode = "off";
     this.sniper.mode = "off";
     this.sniper2.mode = "off";
@@ -741,6 +817,12 @@ export class Runtime {
       };
       const entries = tp ? sj.entries.map(withLesson) : sj.entries;
       return json({ ...sj, entries, env: this.envName, mode: a.trader.mode }), true;
+    }
+    if (p === "/api/insights") {
+      const a = this.algo(url.searchParams.get("which") ?? "paper");
+      if (!a) return json({ error: "unknown trader" }, 404), true;
+      if (!a.trader.insights) return json({ none: true, why: "The Looker learns with its own scorecards (its sign records), not these." }), true;
+      return json(a.trader.insights.status()), true;
     }
     if (p === "/api/algo/state") {
       const name = url.searchParams.get("which") ?? "paper";

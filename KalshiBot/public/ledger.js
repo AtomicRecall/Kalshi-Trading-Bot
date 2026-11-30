@@ -247,7 +247,10 @@ async function loadGraph() {
     const s = got[i];
     const c = s && s.curve && s.curve.length ? s.curve : null;
     const end = c ? [...c].sort((a, b) => a.t - b.t)[c.length - 1].cum : null;
-    return { k, end, kind: modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all", trades: s ? s.summary.trades || 0 : 0, wins: s ? s.summary.wins || 0 : 0, losses: s ? s.summary.losses || 0 : 0 };
+    // its positions that finished in the last 30 minutes (held to the end): counted once their "finished" pop-up has shown (the same id as header.js)
+    const recent = Date.now() - 1800_000;
+    const fresh = s && Array.isArray(s.entries) ? s.entries.filter((e) => e.pnlUsd != null && !e.sold && (e.status === "won" || e.status === "lost") && (e.windowCloseMs ?? e.closeMs ?? 0) >= recent).map((e) => ({ id: `${k}:${e.mode}:${e.ticker}:${e.side}`, pnl: e.pnlUsd, won: e.status === "won" })) : [];
+    return { k, end, fresh, kind: modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all", trades: s ? s.summary.trades || 0 : 0, wins: s ? s.summary.wins || 0 : 0, losses: s ? s.summary.losses || 0 : 0 };
   });
   const tk = JSON.stringify([rows, view.gmode]);
   if (tk !== totKey) {
@@ -286,9 +289,26 @@ let totRows = [];
 let totKey = "";
 let excluded = new Set();
 try { excluded = new Set(JSON.parse(localStorage.getItem("lgcExcluded") || "[]").filter((k) => k in WHO)); } catch {}
+/** Each trader's figures without the just-finished positions whose pop-up has not shown yet (header.js), so the total changes together with it. */
+function shownRows() {
+  const shown = window.__finShown;
+  if (!shown || !window.__finReady) return totRows;
+  return totRows.map((r) => {
+    if (r.end == null || !r.fresh || !r.fresh.length) return r;
+    let end = r.end, wins = r.wins, losses = r.losses;
+    for (const e of r.fresh) {
+      if (shown.has(e.id)) continue;
+      end -= e.pnl;
+      if (e.won) wins--;
+      else losses--;
+    }
+    return { ...r, end, wins: Math.max(0, wins), losses: Math.max(0, losses) };
+  });
+}
 function renderTotal() {
   const tot = { all: 0, paper: 0, live: 0, trades: 0, wins: 0, losses: 0, lines: 0, kinds: new Set() };
-  for (const r of totRows) {
+  const rowsNow = shownRows();
+  for (const r of rowsNow) {
     if (excluded.has(r.k) || r.end == null) continue;
     tot.all += r.end;
     tot.lines++;
@@ -313,7 +333,7 @@ function renderTotal() {
   $("#lgc-total").title = tot.lines ? `Every trader's P&L added up: the sum of ${tot.lines} line${tot.lines === 1 ? "" : "s"} of the P&L graph (${what}), after fees. Click the figure to open the graph${n < keys.length ? `; left out: ${keys.filter((k) => excluded.has(k)).map((k) => WHO[k]).join(", ")}` : ""}` : "";
   // the dropdown: one switch per trader, with what its line stands at
   const body = $("#lgc-tpick-body");
-  const byK = Object.fromEntries(totRows.map((r) => [r.k, r]));
+  const byK = Object.fromEntries(rowsNow.map((r) => [r.k, r]));
   body.innerHTML =
     `<div class="lgc-tpick-head"><b>Count in the overall figure</b><span><button type="button" class="btn sm" data-tp="all">All</button><button type="button" class="btn sm" data-tp="none">None</button></span></div>` +
     keys.map((k) => {
@@ -322,6 +342,12 @@ function renderTotal() {
       return `<label class="lgc-tpick-row"><input type="checkbox" data-k="${k}" ${excluded.has(k) ? "" : "checked"}><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]}<span class="lgc-tpick-v">${v}</span></label>`;
     }).join("");
 }
+// a finished position's pop-up just showed: count it now, and fetch the latest figures straight away
+window.addEventListener("positionfinished", () => {
+  renderTotal();
+  totKey = "";
+  loadGraph();
+});
 function saveExcluded() {
   try { localStorage.setItem("lgcExcluded", JSON.stringify([...excluded])); } catch {}
 }

@@ -15,6 +15,7 @@ import { WarnGate, LATE_SECS, HIGH_PRICE, judge } from "./warngate.ts";
 import { signAt, minuteMove, SHARP_SD, BROAD_MIN } from "../analysis/snapshots.ts";
 import { windowGate } from "../windowclock.ts";
 import { LookerBrain, SIGNS, LOOK_SECS, MIN_SECS, FAV_MIN, FAV_MAX, OPP_MAX, lookerFeatures, type SignId } from "./looker.ts";
+import { Insights, STRUCTURAL, type Feats, type PeerView } from "../learning/insights.ts";
 import { feePerContract, type EntryNote, type Learner, type PatternNote, type WindowInfo } from "../learning/learner.ts";
 import type { LocalResolution } from "../learning/localResolve.ts";
 
@@ -122,6 +123,10 @@ export interface TraderDeps {
    *  "spicy" is Spicy Sniper: Sniper's brain, but 95% sure is enough for it and it bets 2.5x as much (SPICY_CONF, spicyLimits).
    */
   sniper?: "sniper" | "sniper2" | "spicy" | "looker";
+  /** More ways to learn from its own bets (insights.ts): where they are kept, and the other traders it learns from (on in the server). */
+  insightsPath?: string;
+  insightsName?: string;
+  peers?: () => { name: string; trader: Trader }[];
   /** Default's flow: after being switched on, do not buy what was already a buy at that moment; wait for a fresh setup (on in the server). */
   freshStart?: boolean;
   /** THE LOOKER's brain (with sniper: "looker"): its signs of a turn and their scorecards (looker.ts). */
@@ -375,6 +380,10 @@ export class Trader {
   private inflight = false;
   /** Default's flow, just switched on: the markets that were already a buy at that moment (not chased; see tick). */
   private armPending = false;
+  /** More ways it learns from its own bets (not The Looker, which has its own scorecards). */
+  insights: Insights | null = null;
+  /** When each market (and side) became a buy without a break, for the learned wait before entering. */
+  private buySince = new Map<string, number>();
   private heldBack = new Set<string>();
   private refreshing = false;
   private deps: TraderDeps;
@@ -385,6 +394,10 @@ export class Trader {
     this.tp = deps.takeProfit && tpRules ? new TakeProfit(deps.takeProfitPath ?? null, () => this.now(), tpRules) : null;
     this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : deps.sniper === "looker" ? "looker" : "sniper");
     if (deps.sniper === "spicy") this.snj.capP = SPICY_CONF;
+    if (deps.insightsPath && deps.sniper !== "looker") {
+      this.insights = new Insights(deps.insightsPath, deps.insightsName ?? "trader", () => this.now());
+      this.insights.loosen = (step) => this.loosenCheck(step);
+    }
     this.gate = new WarnGate(deps.warnGatePath ?? null, () => this.now());
     this.loadLog();
     this.loadSettings();
@@ -677,6 +690,171 @@ export class Trader {
     const stake = spicy ? ` Stake $${spend.toFixed(2)}, ${Math.round((spend / acct.equityUsd) * 100)}% of its account (up to ${Math.round(lim.perMarket * 100)}% in one market, 2.5x Sniper's).` : "";
     const reason = `${spicy ? "SPICY SNIPER" : "SNIPER"}: ${Math.round(secs)}s left, ${side} at ${Math.round(ask * 100)}¢ (${tier.name}). Every projection line stays on the ${side} side of the line at ${strike.toFixed(2)} (typical ${d2(mg.med)}, band ${d2(mg.band)}, extreme edge ${d2(mg.extreme)}), ${obv.toFixed(2)} SD clear (needs ${reqObv.toFixed(2)} at this time), model ${(pSide * 100).toFixed(1)}% sure${easier ? `, and 95% is enough for it${easier}` : ""}.${stake} ${this.cfg.stopLoss ? `${this.stopWords(stopBid, true)}, or sooner if the price crosses the line` : "No stop-loss (switched off): held to the end"}`;
     this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid, strike, tightest, fav: sig.favSigma ?? null });
+  }
+
+  // ---------------------------------------------------------------- more ways to learn from its own bets (insights.ts)
+
+  /** What this trader thinks of a market right now, for another trader learning from it: would it buy that side, the other one, or refuse it (and where). */
+  viewOf(asset: string, ticker: string, side: Side): Omit<PeerView, "peer"> {
+    const held = this.heldSide(ticker);
+    if (held) return { agree: held === side, opposite: held !== side, step: null, reason: `it holds ${held} here` };
+    const r = this.plan.find((x) => x.asset === asset);
+    if (!r || r.ticker !== ticker) return { agree: false, opposite: false, step: null, reason: "it is not looking at this market" };
+    const buying = r.state === "will-buy" || r.state === "ordering" || r.state === "cooling";
+    if (buying && r.side === side) return { agree: true, opposite: false, step: null, reason: "it would buy it too" };
+    if (buying && r.side && r.side !== side) return { agree: false, opposite: true, step: r.step ?? null, reason: `it would buy ${r.side}` };
+    return { agree: false, opposite: false, step: r.step ?? null, reason: r.reason };
+  }
+  /** The side this trader holds in a market (paper or real money), if any. */
+  heldSide(ticker: string): Side | null {
+    for (const m of ["paper", "live"]) {
+      const h = this.ledger.get(`${m}:${ticker}`);
+      if (h && h.contracts > 0) return h.side;
+    }
+    return null;
+  }
+  private peerViews(q: { symbol: string; ticker: string; row: PlanRow }): PeerView[] {
+    const side = q.row.side;
+    if (!side) return [];
+    return (this.deps.peers?.() ?? []).filter((p) => p.trader !== this).map((p) => ({ peer: p.name, ...p.trader.viewOf(q.symbol, q.ticker, side) }));
+  }
+  private static nyHour = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hour12: false });
+  private featsOf(q: { c: { winProb: number }; ctx: TradeCtx; plan: { expectedAvg?: number; limitPrice: number } }): Feats {
+    const h = Number(Trader.nyHour.format(new Date(this.now()))) % 24;
+    return { p: q.c.winProb ?? q.ctx.winCal, price: q.plan.expectedAvg ?? q.plan.limitPrice, secs: q.ctx.secs, fav: q.ctx.favSigma, agree: this.deps.sniper ? null : q.ctx.agree, hour: Number.isFinite(h) ? h : 12 };
+  }
+
+  /**
+   * Before buying: (6) a check borrowed from another trader that refuses this market, (2) its own model giving the bet less than the price needs,
+   * (3) a new setup that has not held as long as waiting has paid in the past, or (5) the stake its record at this confidence calls for.
+   */
+  private applyInsights(queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx }[], acct: AccountView) {
+    const I = this.insights!;
+    const now = this.now();
+    const key = (q: { ticker: string; row: PlanRow }) => q.ticker + ":" + q.row.side;
+    const keys = new Set(queue.map(key));
+    for (const k of [...this.buySince.keys()]) if (!keys.has(k)) this.buySince.delete(k);
+    for (const k of keys) if (!this.buySince.has(k)) this.buySince.set(k, now);
+    const units = [...I.borrowed];
+    const peers = this.deps.peers?.() ?? [];
+    const c2 = (x: number) => `${(x * 100).toFixed(1)}%`;
+    for (let i = queue.length - 1; i >= 0; i--) {
+      const q = queue[i];
+      const side = q.row.side;
+      if (!side) continue;
+      const price = q.plan.expectedAvg ?? q.plan.limitPrice;
+      const feats = this.featsOf(q);
+      const block = (step: string, reason: string, record: boolean) => {
+        q.row.state = "blocked";
+        q.row.step = step.startsWith("peer:") ? "peer" : step;
+        q.row.reason = reason;
+        if (record) I.addBlock({ at: now, asset: q.symbol, ticker: q.ticker, side, price, step, closeMs: q.ctx.closeMs, source: "live" });
+        queue.splice(i, 1);
+      };
+      // 6: a check borrowed from another trader
+      let hit: string | null = null;
+      for (const u of units) {
+        const [peer, step] = u.split(":");
+        const pt = peers.find((p) => p.name === peer)?.trader;
+        if (!pt || pt === this) continue;
+        const v = pt.viewOf(q.symbol, q.ticker, side);
+        const refuses = step === "any" ? !v.agree : step === "opposite" ? v.opposite : !v.agree && v.step === step;
+        if (refuses) {
+          hit = u;
+          block("peer:" + u, `learned from ${I.peerName(peer)}: ${I.unitWords(u)} (on this trader's own bets that has been saving money). ${I.peerName(peer)}: ${v.reason.slice(0, 160)}`, true);
+          break;
+        }
+      }
+      if (hit) continue;
+      // 2: its own model
+      const mv = I.modelVeto(feats, price);
+      if (mv) {
+        block("model", `its own record model gives bets like this ${c2(mv.p)}, and at this price it needs ${c2(mv.need)}: skipped (learned from ${I.model.n} of its settled bets)`, true);
+        continue;
+      }
+      // 3: wait for a new setup to hold, where waiting has paid
+      const sliceOf = (a: string) => {
+        const sr = this.deps.getAsset(a)?.collector.series;
+        return sr ? (from: number, to: number) => sr.slice(from, to) : null;
+      };
+      const lf = lookerFeatures(sliceOf, this.deps.listAssets(), q.symbol, side, now, q.ctx.closeMs - 900_000);
+      const bucket = Insights.bucketOf(lf?.favNow ?? null, lf?.own5m ?? null);
+      const d = I.delayFor(bucket);
+      const since = this.buySince.get(key(q)) ?? now;
+      if (d > 0 && now - since < d * 1000) {
+        q.row.state = "cooling";
+        q.row.step = "confirm";
+        q.row.reason = `waits for this setup to hold ${d} s before buying (${Math.ceil(d - (now - since) / 1000)} s more): on its past buys ${bucket === "sharp" ? "after a sharp move its way" : bucket === "close" ? "close to the line" : "clear of the line"}, waiting that long paid more`;
+        queue.splice(i, 1);
+        continue;
+      }
+      // 5: how much to bet, from its record at this confidence
+      const sm = I.stakeMult(feats.p);
+      if (sm.m !== 1) {
+        const step0 = qtyStep(this.cfg.partial);
+        const maxN = roundQty(Math.max(0, acct.cashUsd) / Math.max(0.01, q.plan.limitPrice + 0.01), this.cfg.partial);
+        const n = Math.min(roundQty(q.plan.contracts * sm.m, this.cfg.partial), maxN);
+        if (n >= step0 && Math.abs(n - q.plan.contracts) > 1e-9) {
+          const note = ` · stake ×${sm.m} (learned: at ${Math.round(sm.lo * 100)}-${Math.min(100, Math.round(sm.hi * 100))}% sure its bets made ${(sm.mean * 100).toFixed(1)}¢ per dollar over ${sm.n})`;
+          q.plan.contracts = n;
+          q.plan.costUsd = n * price;
+          q.row.contracts = n;
+          q.row.costUsd = q.plan.costUsd;
+          q.c.reason += note;
+          q.row.reason += note;
+        }
+      }
+    }
+  }
+
+  /** 1: every market one of its own checks refused (with a side), scored later as if it had been bought at the price then. */
+  private noteRefusals(rows: PlanRow[]) {
+    const I = this.insights!;
+    for (const r of rows) {
+      if (!r.side || !r.step || (r.state !== "blocked" && r.state !== "no-call")) continue;
+      if (STRUCTURAL.has(r.step) || r.step === "peer" || r.step === "model" || r.step === "gate") continue;
+      const rt = this.deps.getAsset(r.asset);
+      const m = rt?.engine.contract?.market;
+      if (!rt || !m || m.ticker !== r.ticker) continue;
+      const book = rt.collector.bookFor(r.ticker);
+      if (!book) continue;
+      const q = this.quotes(book);
+      const ask = r.side === "YES" ? q.askYes : q.askNo;
+      if (ask === null || ask >= 0.995) continue;
+      I.addBlock({ at: this.now(), asset: r.asset, ticker: r.ticker, side: r.side, price: ask, step: r.step, closeMs: Date.parse(m.closeTime), source: "live" });
+    }
+  }
+
+  /** 1: loosen one of its own checks that keeps refusing winners, where it has a setting (the Snipers' required chance and distance). */
+  private loosenCheck(step: string): string | null {
+    const s = this.deps.sniper;
+    const p = this.snj.params;
+    const pc = (x: number) => `${(x * 100).toFixed(1)}%`;
+    if ((s === "sniper" || s === "spicy") && step === "sure") {
+      const to = Math.max(0.9, Math.round((p.minP - 0.005) * 1000) / 1000);
+      if (to >= p.minP) return null;
+      const was = p.minP;
+      p.minP = to;
+      this.snj.save();
+      return `required chance ${pc(was)} → ${pc(to)}`;
+    }
+    if ((s === "sniper" || s === "spicy") && step === "obvious") {
+      const to = Math.max(0.5, Math.round((p.minFav - 0.1) * 100) / 100);
+      if (to >= p.minFav) return null;
+      const was = p.minFav;
+      p.minFav = to;
+      this.snj.save();
+      return `required distance from the line ${was} → ${to} SD`;
+    }
+    if (s === "sniper2" && step === "sure") {
+      const to = Math.max(0.5, Math.round((p.minP - 0.02) * 100) / 100);
+      if (to >= p.minP) return null;
+      const was = p.minP;
+      p.minP = to;
+      this.snj.save();
+      return `required chance ${pc(was)} → ${pc(to)}`;
+    }
+    return null;
   }
 
   /**
@@ -1335,6 +1513,7 @@ export class Trader {
     this.tp?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     if (this.deps.sniper) this.snj.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     this.deps.looker?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
+    this.insights?.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     this.gate.tick(this.now(), (t) => this.deps.officialResult?.(t) ?? null);
     const mode = this.mode;
     // Keep the account fresh whenever a key is connected, so even the OFF preview reflects your real cash and orders.
@@ -1500,10 +1679,12 @@ export class Trader {
         }
       }
     }
+    if (this.insights && queue.length) this.applyInsights(queue, acct);
     this.applyGate(queue, mode);
     const order: Record<PlanRow["state"], number> = { ordering: 0, "will-buy": 0, cooling: 0, "at-target": 1, blocked: 2, "no-call": 3, waiting: 4 };
     rows.sort((a, b) => order[a.state] - order[b.state] || (b.costUsd ?? 0) - (a.costUsd ?? 0));
     this.plan = rows;
+    if (this.insights) this.noteRefusals(rows);
     this.noteDecisions(rows);
     this.lastDecision = {};
     for (const r of rows) this.lastDecision[r.asset] = r.reason;
@@ -1524,10 +1705,18 @@ export class Trader {
       if (!fast) this.cooldown.set(cdKey, this.now() + 2000);
       this.inflight = true;
       q.row.state = "ordering";
+      // what the other traders think of this market right now, and the numbers it decided on: kept with the buy, scored when it settles
+      const last0 = this.log[this.log.length - 1];
+      const peersNow = this.insights ? this.peerViews(q) : [];
+      const feats = this.insights ? this.featsOf(q) : null;
       try {
         await this.execute(mode, q.symbol, q.ticker, q.plan, q.c.tier, q.c.reason, q.book, q.ctx, q.sn);
       } finally {
         this.inflight = false;
+      }
+      const done = this.log[this.log.length - 1];
+      if (this.insights && feats && done && done !== last0 && done.ticker === q.ticker && done.filled > 0 && done.avgPrice !== null) {
+        this.insights.addBuy({ id: `${done.mode}:${done.ticker}:${done.at}`, at: done.at, mode: done.mode, asset: done.asset, ticker: done.ticker, side: done.side, price: done.avgPrice, contracts: done.filled, closeMs: q.ctx.closeMs, feats: { ...feats, price: done.avgPrice }, peers: peersNow, source: "live" });
       }
       if (!fast) return; // one order per tick keeps the Paper trader easy to follow; the rest go out on following ticks
       cash -= q.row.costUsd ?? 0;

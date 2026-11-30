@@ -174,7 +174,18 @@ function showToast(r, ms) {
 }
 
 /** A position held to the end of its window: clearly WON or LOST, and what it made or lost after fees. */
+// finished positions whose pop-up has shown (or that had finished before the page opened): the overall P&L in the header counts a just-finished
+// position only once it is in here, so the figure changes together with the pop-up (ledger.js)
+const finShownIds = new Set();
+window.__finShown = finShownIds;
+window.__finReady = false;
+/** A finished position's pop-up is showing (or folded into one): the overall P&L counts it from now on. */
+function finShown(rows) {
+  for (const r of rows) finShownIds.add(r.id);
+  window.dispatchEvent(new CustomEvent("positionfinished", { detail: rows }));
+}
 function showFinished(r, ms) {
+  finShown([r]);
   const real = r.mode !== "paper";
   const el = document.createElement("div");
   el.className = `toast fin ${r.won ? "won" : "lost"}${real ? " real" : ""}`;
@@ -204,6 +215,7 @@ function showFold(rows, ms) {
   for (const r of rows) by[r.bot] = (by[r.bot] || 0) + 1;
   const buys = rows.filter((r) => r.kind === "buy").length;
   const fins = rows.filter((r) => r.kind === "finished");
+  if (fins.length) finShown(fins);
   const sells = rows.length - buys - fins.length;
   const wonN = fins.filter((r) => r.won).length;
   const net = fins.reduce((a, r) => a + r.pnlUsd, 0);
@@ -245,11 +257,11 @@ const pollFinished = () => getJson("/api/positions/finished").then((j) => {
   for (const r of j.rows || []) {
     const before = finSeen.get(r.id);
     finSeen.set(r.id, r.won);
-    if (!finReady) continue;
+    if (!finReady) { finShownIds.add(r.id); continue; } // finished before the page opened: no pop-up, counted as it is
     if (before === undefined) enqueue({ ...r, kind: "finished" });
     else if (before !== r.won && !r.estimated) enqueue({ ...r, kind: "finished", corrected: true });
   }
-  finReady = true;
+  if (!finReady) { finReady = true; window.__finReady = true; window.dispatchEvent(new CustomEvent("positionfinished", { detail: [] })); }
   if (finSeen.size > 2000) finSeen.clear();
 }).catch(() => {});
 pollFinished();

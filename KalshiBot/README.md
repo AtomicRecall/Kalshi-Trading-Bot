@@ -492,3 +492,12 @@ P&L graph: by default (Trades: as in each trader's tab) each trader's line uses 
 ### P&L right after the close
 
 - When a window closes, every trader's P&L settles its trades from the bot's own copy of the price feed within a few seconds (marked "estimated"), when the result is clear. Kalshi's official result replaces it when it is published. Too close to call: it waits for Kalshi.
+
+### How each trader learns from its bets (insights-<trader>.json, the "How it learns" panel)
+
+- From the other traders: every buy records what each other trader thought of the same market at that moment (would buy it too, would bet the other side, or refused it and at which check). A refusal that has clearly been saving money on THIS trader's bets (12+ of them, under 60% of them, t > 1.5) is borrowed: it no longer buys what that trader refuses for that reason. A borrowed check keeps being scored on the bets it blocks and is dropped if they would have paid. History seeds it from what the other traders bought in the same windows.
+- From the bets it refused: every market one of its checks refused is scored as if bought. A check that keeps refusing winners is loosened where it has a setting (the Snipers' required chance and distance).
+- Its own model: a small logistic model of its own settled bets. It vetoes a bet only when it predicts better than a flat win rate AND the bets it would have skipped lost money, both on bets it was not fitted on.
+- When to enter: replays waiting 30/60/120 s on the chart of each past buy; where waiting clearly paid, a new setup must hold that long first.
+- How much to bet: the stake at each confidence level follows its record there (x0.25 to x1.5, a short record barely moves it).
+- The Looker keeps its own sign scorecards instead.

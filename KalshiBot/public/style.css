@@ -736,3 +736,11 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .hd-btnrow { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
 .hd-rightstack > .meta { justify-content: flex-end; font-weight: 400; font-size: 13px; }
 @media (max-width: 640px) { .hd-rightstack { align-items: flex-start; } .hd-btnrow, .hd-rightstack > .meta { justify-content: flex-start; } }
+
+/* a trader's "How it learns" panel */
+.bt-learn { display: grid; gap: 12px; }
+.ln-sec h4 { margin: 4px 0 2px; font-size: 14px; }
+.ln-t { width: 100%; border-collapse: collapse; margin-top: 6px; }
+.ln-t th, .ln-t td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.ln-t tr.on td { background: var(--card2); }
+.ln-log { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 3px; }
