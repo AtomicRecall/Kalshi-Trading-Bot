@@ -160,7 +160,7 @@ export class Runtime {
     // The traders. Real money buys (and stop-loss sells of what it bought); each starts OFF; the API key lives in memory only and belongs to THIS environment.
     // how long real orders take (every trader's): paper buys wait as long and fill against the prices of that moment
     this.orderLatency = new OrderLatency(join(o.dataDir, "order-latency.json"));
-    const common = (): TraderDeps => ({ orderLatency: this.orderLatency, learning: () => this.ml, paperStartUsd: () => this.paperStart.usd, tradeSize: TRADE_SIZE, windowClock: true, dipGuard: true, windowInfo: (t) => this.learner.windows.get(t), ensureWindow: (t) => this.ensureWindow(t), officialResult: (t) => this.officialResult(t), localResolve: (w) => this.localResolve(w), getAsset: (sym) => this.rts.get(sym), listAssets: () => [...this.rts.keys()], env: o.envName, logPath: "" });
+    const common = (): TraderDeps => ({ freshStart: true, orderLatency: this.orderLatency, learning: () => this.ml, paperStartUsd: () => this.paperStart.usd, tradeSize: TRADE_SIZE, windowClock: true, dipGuard: true, windowInfo: (t) => this.learner.windows.get(t), ensureWindow: (t) => this.ensureWindow(t), officialResult: (t) => this.officialResult(t), localResolve: (w) => this.localResolve(w), getAsset: (sym) => this.rts.get(sym), listAssets: () => [...this.rts.keys()], env: o.envName, logPath: "" });
     // PAPER trader (regular logic)
     this.trader = new Trader({ ...common(), paperStartUsd: () => this.startFor("paper"), takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit.json"), paperSince: () => this.resets.house, paperAccount: () => this.paperAcct(this.ledger), liveAccount: () => this.ledger.account("live"), learner: this.learner, logPath: join(o.dataDir, "trades.jsonl"), settingsPath: join(o.dataDir, "trader-settings.json"), warnGatePath: join(o.dataDir, "warngate-paper.json") });
     this.sniperLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-sniper.jsonl", "ledger-results-sniper.json");
@@ -754,6 +754,32 @@ export class Runtime {
     if (p === "/api/ml/state") return json(this.mlState()), true;
     // the BOTS tab's decision log: every decision of every trader (bought, or the step that stopped it and why), and every order it sent, newest first
     // the trade pop-ups: every filled buy and every sale of every trader since `since` (ms), oldest first
+    // the "position finished" pop-ups: every position held to the end of its window that finished in the last `within` ms (30 min by default), one
+    // per trader, market and side (top-ups of the same market add up), with its result: won or lost, and what it made after fees
+    if (p === "/api/positions/finished") {
+      const now = Date.now();
+      const within = Math.min(6 * 3600_000, Math.max(60_000, Number(url.searchParams.get("within")) || 1800_000));
+      const out = new Map<string, { id: string; bot: string; botName: string; mode: string; asset: string; ticker: string; side: string; contracts: number; costUsd: number; pnlUsd: number; won: boolean; result: string | null; estimated: boolean; closeMs: number }>();
+      for (const [key, name] of [["paper", "Default"], ["sniper", "Sniper"], ["sniper2", "Sniper 2"], ["spicy", "Spicy Sniper"], ["gambler", "Default Gambler"], ["looker", "The Looker"]] as const) {
+        const a = this.algo(key);
+        if (!a) continue;
+        for (const e of a.ledger.entries(now)) {
+          if (e.sold || e.pnlUsd === null || (e.status !== "won" && e.status !== "lost")) continue;
+          const close = e.windowCloseMs ?? e.closeMs ?? e.at;
+          if (close < now - within || close > now) continue;
+          const id = `${key}:${e.mode}:${e.ticker}:${e.side}`;
+          const p0 = out.get(id);
+          if (p0) {
+            p0.contracts += e.contracts;
+            p0.costUsd += e.costUsd + e.feeUsd;
+            p0.pnlUsd += e.pnlUsd;
+            p0.estimated = p0.estimated || !!e.estimated;
+          } else out.set(id, { id, bot: key, botName: name, mode: e.mode, asset: e.asset, ticker: e.ticker, side: e.side, contracts: e.contracts, costUsd: e.costUsd + e.feeUsd, pnlUsd: e.pnlUsd, won: e.status === "won", result: e.result, estimated: !!e.estimated, closeMs: close });
+        }
+      }
+      const rows = [...out.values()].map((r) => ({ ...r, contracts: Math.round(r.contracts * 100) / 100 })).sort((x, y) => x.closeMs - y.closeMs);
+      return json({ at: now, rows }), true;
+    }
     if (p === "/api/trades/recent") {
       const since = Number(url.searchParams.get("since")) || Date.now() - 60_000;
       const traders = [

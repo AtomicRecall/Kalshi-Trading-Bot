@@ -48,6 +48,7 @@ export const TREES: Record<string, TreeStep[]> = {
     { id: "gate", label: "Warning-sign rule allows it" },
     { id: "size", label: "Order can be sized from the book" },
     { id: "cash", label: "Account limit and cash" },
+    { id: "fresh", label: "A fresh setup (not one already there when switched on)" },
     { id: "buy", label: "BUY" },
   ],
   sniper: SNIPER,

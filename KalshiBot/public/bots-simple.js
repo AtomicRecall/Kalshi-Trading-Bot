@@ -95,6 +95,8 @@ export function nextStep(bot, r) {
       return "Needs more cash or room in the account (its money is at work elsewhere).";
     case "profit":
       return "The price is too high to make money after the fee: waits for a cheaper price or a surer call.";
+    case "fresh":
+      return "It was already a buy when you switched this trader on: it waits for a fresh setup in this market, or the next window, instead of buying it partway through.";
     case "gate":
       return "A late, high-price buy right after a sharp move: it waits until such buys have been paying again.";
     case "call":

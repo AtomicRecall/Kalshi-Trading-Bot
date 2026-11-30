@@ -98,3 +98,39 @@ test("the order time is the median of the recent real orders, kept across restar
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("just switched on, Default does not buy what was already a buy; it waits for a fresh setup or the next window", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fresh-"));
+  try {
+    const t = 1_700_000_000_000;
+    let ticker = "T-BTC";
+    let bk = book([[0.56, 500]], t); // YES for sale at 44¢: a buy
+    const edge = assessEdge(0.8, bk, "YES", 5, 300);
+    const asset = {
+      engine: { signal: { lean: "UP", side: "YES", p: 0.8, headline: "UP / YES", detail: [], secondsToClose: 300, edge, edgeNote: edge.note }, contract: { market: { get ticker() { return ticker; } } } },
+      collector: { bookFor: (x: string) => (x === ticker ? bk : null) },
+    } as any;
+    const tr = new Trader({ getAsset: () => asset, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, "f.jsonl"), now: () => t, freshStart: true });
+    await tr.tick(); // planning while off: it would buy
+    tr.setMode("paper");
+    await tr.tick();
+    assert.equal(tr.log.length, 0); // already a buy when switched on: not bought
+    assert.equal(tr.plan[0].step, "fresh");
+    // the setup goes away (nobody sells YES), then comes back: a fresh setup, bought
+    bk = book([], t);
+    await tr.tick();
+    bk = book([[0.56, 500]], t);
+    await tr.tick();
+    assert.equal(tr.log.length, 1);
+    // switched off and on again, then the next window's market: bought at once (only what was there at the switch waits)
+    tr.setMode("off");
+    tr.setMode("paper");
+    await tr.tick();
+    assert.equal(tr.log.length, 1);
+    ticker = "T-BTC-NEXT";
+    await tr.tick();
+    assert.equal(tr.log.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -157,6 +157,7 @@ function toast(r) {
 
 function showToast(r, ms) {
   if (r.kind === "fold") return showFold(r.rows, ms);
+  if (r.kind === "finished") return showFinished(r, ms);
   const real = r.mode !== "paper";
   const sell = r.kind === "sell";
   const el = document.createElement("div");
@@ -173,6 +174,27 @@ function showToast(r, ms) {
   setTimeout(close, ms);
 }
 
+/** A position held to the end of its window: clearly WON or LOST, and what it made or lost after fees. */
+function showFinished(r, ms) {
+  const real = r.mode !== "paper";
+  const el = document.createElement("div");
+  el.className = `toast fin ${r.won ? "won" : "lost"}${real ? " real" : ""}`;
+  el.title = "Click to close";
+  const who = esc(LABEL[r.bot] || r.botName);
+  const fix = r.corrected ? `<div class="small"><b>Corrected:</b> Kalshi's official result differs from the bot's own reading shown earlier.</div>` : "";
+  el.innerHTML =
+    `<div class="fin-h"><span class="fin-badge">${r.won ? "✅ WON" : "❌ LOST"}</span><b class="fin-pnl ${cls(r.pnlUsd)}">${sgn(r.pnlUsd)}</b></div>` +
+    `<div class="toast-h"><i class="fl-t ${real ? "live" : "paper"}">${real ? "REAL" : "PAPER"}</i> <b>${who}</b> · position finished</div>` +
+    `<div><b>${esc(r.asset)}</b> <span class="${r.side === "YES" ? "up" : "down"}">${esc(r.side)}</span> ×${r.contracts} · cost ${sgn(-r.costUsd).replace("-", "")} · the window ended ${r.result ? esc(String(r.result).toUpperCase()) : "?"}</div>` +
+    fix +
+    `<div class="dim small">${r.estimated ? "from the bot's own price feed; Kalshi's official result follows in a few minutes · " : ""}${new Date(r.closeMs).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} window</div>`;
+  const close = () => { el.classList.add("out"); setTimeout(() => el.remove(), 300); };
+  el.addEventListener("click", close);
+  box.prepend(el);
+  while (box.children.length > 6) box.lastElementChild.remove();
+  setTimeout(close, Math.max(ms, 10_000)); // a result stays a little longer than a fill
+}
+
 /** One pop-up for the rest of a burst: how many fills and sales, by whom. */
 function showFold(rows, ms) {
   const el = document.createElement("div");
@@ -182,8 +204,11 @@ function showFold(rows, ms) {
   const by = {};
   for (const r of rows) by[r.bot] = (by[r.bot] || 0) + 1;
   const buys = rows.filter((r) => r.kind === "buy").length;
-  const sells = rows.length - buys;
-  const what = [buys ? `${buys} more fill${buys === 1 ? "" : "s"}` : "", sells ? `${sells} more sale${sells === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ");
+  const fins = rows.filter((r) => r.kind === "finished");
+  const sells = rows.length - buys - fins.length;
+  const wonN = fins.filter((r) => r.won).length;
+  const net = fins.reduce((a, r) => a + r.pnlUsd, 0);
+  const what = [buys ? `${buys} more fill${buys === 1 ? "" : "s"}` : "", sells ? `${sells} more sale${sells === 1 ? "" : "s"}` : "", fins.length ? `${fins.length} more finished (${wonN} won, ${fins.length - wonN} lost, ${sgn(net)})` : ""].filter(Boolean).join(" and ");
   el.innerHTML = `<div class="toast-h"><b>… and ${what}</b></div><div class="dim small">${Object.entries(by).map(([k, n]) => `${esc(LABEL[k] || k)} ${n}`).join(" · ")}</div><div class="dim small">every trade is in each trader's tab and journal</div>`;
   const close = () => { el.classList.add("out"); setTimeout(() => el.remove(), 300); };
   el.addEventListener("click", close);
@@ -209,14 +234,20 @@ function dPump() {
   const many = dqueue.length > 3;
   const rows = many ? dqueue.splice(0) : [dqueue.shift()];
   try {
-    if (rows.length === 1) {
+    if (rows.length === 1 && rows[0].kind === "finished") {
+      const r = rows[0];
+      const who = (LABEL[r.bot] || r.botName || "").replace(/^\S+\s/, "");
+      new Notification(`${r.won ? "✅ WON" : "❌ LOST"} ${sgn(r.pnlUsd)} · ${who}${r.mode !== "paper" ? " (REAL)" : ""}`, { body: `${r.asset} ${r.side} ×${r.contracts}: the window ended ${String(r.result || "?").toUpperCase()}`, tag: "fin-" + r.id });
+    } else if (rows.length === 1) {
       const r = rows[0];
       const who = (LABEL[r.bot] || r.botName || "").replace(/^\S+\s/, "");
       new Notification(`${who} ${r.kind === "sell" ? "sold" : "filled a buy"}${r.mode !== "paper" ? " (REAL)" : ""}`, { body: `${r.asset} ${r.side} ×${r.contracts} @ ${cents(r.price)}${r.kind === "sell" && r.pnlUsd != null ? " · " + sgn(r.pnlUsd) : ""}`, tag: "fill-" + r.at, silent: false });
     } else {
       const by = {};
       for (const r of rows) by[r.bot] = (by[r.bot] || 0) + 1;
-      new Notification(`${rows.length} trades just filled`, { body: Object.entries(by).map(([k, n]) => `${(LABEL[k] || k).replace(/^\S+\s/, "")} ${n}`).join(" · "), tag: "fill-burst" });
+      const fins = rows.filter((r) => r.kind === "finished");
+      const net = fins.reduce((a, r) => a + r.pnlUsd, 0);
+      new Notification(fins.length === rows.length ? `${fins.length} positions finished: ${fins.filter((r) => r.won).length} won, ${fins.filter((r) => !r.won).length} lost (${sgn(net)})` : `${rows.length} trades just filled or finished`, { body: Object.entries(by).map(([k, n]) => `${(LABEL[k] || k).replace(/^\S+\s/, "")} ${n}`).join(" · "), tag: "fill-burst" });
     }
   } catch {}
   if (dqueue.length) dTimer = setTimeout(dPump, D_GAP_MS);
@@ -268,6 +299,24 @@ const pollTrades = () => getJson("/api/trades/recent?since=" + (since ?? Date.no
   }
   if (seen.size > 500) seen.clear();
 }).catch(() => {});
+
+// finished positions: each one pops up once, when its result is known (the bot's own reading right after the close, or Kalshi's); one already
+// finished when the page opened does not. If Kalshi's official result later differs from the bot's own reading, a correction pops up.
+const finSeen = new Map(); // id -> won
+let finReady = false;
+const pollFinished = () => getJson("/api/positions/finished").then((j) => {
+  for (const r of j.rows || []) {
+    const before = finSeen.get(r.id);
+    finSeen.set(r.id, r.won);
+    if (!finReady) continue;
+    if (before === undefined) { const x = { ...r, kind: "finished" }; enqueue(x); desktop(x); }
+    else if (before !== r.won && !r.estimated) { const x = { ...r, kind: "finished", corrected: true }; enqueue(x); desktop(x); }
+  }
+  finReady = true;
+  if (finSeen.size > 2000) finSeen.clear();
+}).catch(() => {});
+pollFinished();
+setInterval(pollFinished, 3000);
 
 pollTrade();
 pollAlgos();

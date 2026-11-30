@@ -41,6 +41,17 @@ box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class
   </div>`;
 const top = $("#traders-top");
 top.parentNode.insertBefore(box, top);
+// the overall figure of every trader sits in the page header, on the right next to the window clock (kept up to date on every tab)
+{
+  const tEl = box.querySelector("#lgc-total");
+  const head = document.querySelector("header.top");
+  if (tEl && head) head.insertBefore(tEl, head.querySelector(".brand"));
+  // a click on the figure (not its dropdown) opens the P&L graph in the TRADERS tab
+  tEl?.querySelector("#lgc-tmain")?.addEventListener("click", () => {
+    document.querySelector('#tabs button[data-tab="traders"]')?.click();
+    document.getElementById("tr-ledger")?.scrollIntoView({ behavior: "smooth" });
+  });
+}
 
 // panel: "graph" (the default: every trader's running P&L on one chart) or "table" (balances, P&L figures and the trade lists)
 // gmode: the graph's trades. "tab" (the default) draws each trader from the same trades its tab's trades section shows: paper, or real money while it runs on it
@@ -92,9 +103,6 @@ function paintControls() {
   $("#lgc-gmode").value = view.gmode;
   for (const b of document.querySelectorAll("#lgc-panel button")) b.classList.toggle("on", b.dataset.panel === view.panel);
   $("#lgc-graphview").hidden = view.panel !== "graph";
-  // the overall total belongs to the graph: shown with it, in the header's right-hand side
-  box.classList.toggle("lgc-on-graph", view.panel === "graph");
-  $("#lgc-total").hidden = view.panel !== "graph";
   $("#lgc-tableview").hidden = view.panel !== "table";
   $("#lgc-csv").href = `/api/ledger.csv?env=${view.env || "prod"}&mode=${view.mode}&who=${view.who}`;
 }
@@ -188,7 +196,7 @@ $("#lgc-list").addEventListener("click", async (e) => {
     alert("Reset: " + err.message);
   }
 });
-window.addEventListener("tabchange", (e) => { if (e.detail === "traders") { loadList(); loadGraph(); } });
+window.addEventListener("tabchange", (e) => { if (e.detail === "traders") { loadList(); lastGraph = ""; loadGraph(); } });
 window.addEventListener("envchange", () => { view.env = null; lastList = ""; });
 
 // ---- the P&L graph: every trader's running profit and loss on one chart (settled trades, after fees)
@@ -205,7 +213,9 @@ function ensureChart() {
   lines.paper.createPriceLine({ price: 0, color: "rgba(135,147,160,.6)", lineWidth: 1, lineStyle: LW.LineStyle.Dashed, axisLabelVisible: false, title: "" });
 }
 async function loadGraph() {
-  if (view.panel !== "graph" || !view.env || $("#view-traders").hidden || document.hidden) return;
+  if (!view.env || document.hidden) return;
+  // the graph is drawn only while it is on screen; the overall figure in the page header is kept up to date on every tab
+  const drawing = view.panel === "graph" && !$("#view-traders").hidden;
   // each trader's trades: as its tab's trades section shows them (paper, or real money), or the picked kind for all of them
   const modeOf = (k) => (view.gmode === "tab" ? (window.__traderSection ? window.__traderSection(k) : "paper") : view.gmode);
   const modes = Object.keys(WHO).map(modeOf);
@@ -213,12 +223,23 @@ async function loadGraph() {
   const got = await Promise.all(Object.keys(WHO).map((k, i) => fetch(`/api/ledger?env=${view.env}&mode=${modes[i]}&who=${k}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null)));
   if (JSON.stringify([view.env, view.gmode, Object.keys(WHO).map(modeOf)]) !== asked) return; // the pick changed while loading
   const key = JSON.stringify([modes, got.map((s) => (s ? s.curve : null))]);
-  if (key === lastGraph) return;
+  // the overall figure: every trader's line where it ends now
+  const rows = Object.keys(WHO).map((k, i) => {
+    const s = got[i];
+    const c = s && s.curve && s.curve.length ? s.curve : null;
+    const end = c ? [...c].sort((a, b) => a.t - b.t)[c.length - 1].cum : null;
+    return { k, end, kind: modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all", trades: s ? s.summary.trades || 0 : 0, wins: s ? s.summary.wins || 0 : 0, losses: s ? s.summary.losses || 0 : 0 };
+  });
+  const tk = JSON.stringify([rows, view.gmode]);
+  if (tk !== totKey) {
+    totKey = tk;
+    totRows = rows;
+    renderTotal();
+  }
+  if (!drawing || key === lastGraph) return;
   lastGraph = key;
   ensureChart();
   let any = false;
-  // the overall figure on the right: every line's last value added up (so it is exactly what the graph shows), split into paper and real money
-  const rows = [];
   const legend = Object.keys(WHO).map((k, i) => {
     const s = got[i];
     const curve = s ? s.curve : [];
@@ -234,18 +255,16 @@ async function loadGraph() {
     if (lines[k]) lines[k].setData(pts);
     if (pts.length) any = true;
     const end = pts.length ? pts[pts.length - 1].value : null;
-    rows.push({ k, end, kind: modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all", trades: s ? s.summary.trades || 0 : 0, wins: s ? s.summary.wins || 0 : 0, losses: s ? s.summary.losses || 0 : 0 });
     const kind = view.gmode === "tab" ? ` <span class="dim">(${modes[i] === "live" ? "real money" : "paper"})</span>` : "";
     return `<span class="lgc-key"><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]}${kind} ${end == null ? '<span class="dim">no settled trades</span>' : `<b class="${cls(end)}">${sgn(end)}</b> <span class="dim">${s.summary.trades} trades</span>`}</span>`;
   }).join("");
   $("#lgc-legend").innerHTML = legend + (any ? "" : ' <span class="dim">· the lines appear once trades have settled</span>');
-  totRows = rows;
-  renderTotal();
   if (chart) chart.timeScale().fitContent();
 }
 
 // ---- the overall figure: every included trader's line added up (so it is exactly what the graph shows); the dropdown picks which traders count
 let totRows = [];
+let totKey = "";
 let excluded = new Set();
 try { excluded = new Set(JSON.parse(localStorage.getItem("lgcExcluded") || "[]").filter((k) => k in WHO)); } catch {}
 function renderTotal() {
@@ -272,7 +291,7 @@ function renderTotal() {
     : "";
   $("#lgc-tstats").innerHTML = tot.lines ? `<div>${tot.trades} trades · ${tot.wins}W–${tot.losses}L</div>${split}` : `<div>${n === 0 ? "no trader picked" : "no settled trades yet"}</div>`;
   const what = view.gmode === "paper" ? "paper trades" : view.gmode === "live" ? "real-money trades" : view.gmode === "all" ? "paper and real trades" : "trades as in each trader's tab";
-  $("#lgc-total").title = tot.lines ? `The sum of ${tot.lines} line${tot.lines === 1 ? "" : "s"} on the graph (${what}), after fees${n < keys.length ? `; left out: ${keys.filter((k) => excluded.has(k)).map((k) => WHO[k]).join(", ")}` : ""}` : "";
+  $("#lgc-total").title = tot.lines ? `Every trader's P&L added up: the sum of ${tot.lines} line${tot.lines === 1 ? "" : "s"} of the P&L graph (${what}), after fees. Click the figure to open the graph${n < keys.length ? `; left out: ${keys.filter((k) => excluded.has(k)).map((k) => WHO[k]).join(", ")}` : ""}` : "";
   // the dropdown: one switch per trader, with what its line stands at
   const body = $("#lgc-tpick-body");
   const byK = Object.fromEntries(totRows.map((r) => [r.k, r]));

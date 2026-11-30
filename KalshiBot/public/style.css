@@ -669,9 +669,8 @@ html.waiting, html.waiting * { cursor: progress !important; }
 
 /* P&L graph: the overall up / down figure, in the header's right-hand side (next to the title, the pickers and the line keys) */
 #tr-ledger { position: relative; }
-.lgc-total { position: absolute; top: 12px; right: 14px; width: 330px; display: flex; align-items: center; gap: 14px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--card2); }
+.lgc-total { width: 330px; display: flex; align-items: center; gap: 14px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--card2); }
 .lgc-total[hidden] { display: none; }
-#tr-ledger.lgc-on-graph .lgc-h, #tr-ledger.lgc-on-graph .lgc-bar, #tr-ledger.lgc-on-graph .lgc-legend { padding-right: 356px; }
 .lgc-tmain { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.05; }
 .lgc-tword { font-size: 12px; font-weight: 800; letter-spacing: 0.14em; }
 .lgc-tval { font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -680,8 +679,6 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .lgc-tlabel { font-weight: 700; color: var(--fg, inherit); }
 .lgc-tsplit { display: flex; flex-direction: column; gap: 1px; font-size: 11.5px; }
 @media (max-width: 900px) {
-  .lgc-total { position: static; width: auto; margin: 4px 0 8px; flex-basis: 100%; }
-  #tr-ledger.lgc-on-graph .lgc-h, #tr-ledger.lgc-on-graph .lgc-bar, #tr-ledger.lgc-on-graph .lgc-legend { padding-right: 0; }
 }
 
 /* header: the countdown to the end of the current 15-minute window, on the right next to DEMO / REAL */
@@ -717,3 +714,31 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .toast.fold { border-left-color: var(--dim); }
 .notify-btn { margin: 0; white-space: nowrap; font-size: 11px; padding: 3px 8px; align-self: center; }
 .notify-btn.on { border-color: var(--blue); }
+
+/* the overall P&L of every trader, in the page header: a column of its own between the positions and the buttons on the right */
+.top { grid-template-columns: minmax(0, 1fr) auto auto; }
+.top > .lgc-total { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-weight: 400; }
+.top > .brand, .top > .meta { grid-column: 3; }
+.top > .lgc-total #lgc-tmain { cursor: pointer; }
+@media (max-width: 900px) {
+  .top { grid-template-columns: minmax(0, 1fr) auto; }
+  .top > .lgc-total { grid-column: 1 / span 2; grid-row: 3; width: auto; justify-self: stretch; }
+  .top > .brand, .top > .meta { grid-column: 2; }
+}
+@media (max-width: 640px) {
+  .top { grid-template-columns: 1fr; }
+  .top > .lgc-total { grid-column: 1; grid-row: auto; }
+  .top > .brand, .top > .meta { grid-column: 1; }
+}
+
+/* a finished position: clearly WON (green) or LOST (red) */
+.toast.fin { border-left-width: 6px; }
+.toast.fin.won { border-left-color: var(--green); background: color-mix(in srgb, var(--green) 9%, var(--card)); }
+.toast.fin.lost { border-left-color: var(--red); background: color-mix(in srgb, var(--red) 9%, var(--card)); }
+.toast.fin .fin-h { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.toast.fin .fin-badge { font-size: 16px; font-weight: 800; letter-spacing: 0.04em; }
+.toast.fin.won .fin-badge { color: var(--green); }
+.toast.fin.lost .fin-badge { color: var(--red); }
+.toast.fin .fin-pnl { font-size: 16px; font-variant-numeric: tabular-nums; }
+.toast.fin.won { border-color: var(--green); }
+.toast.fin.lost { border-color: var(--red); }

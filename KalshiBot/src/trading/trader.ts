@@ -122,6 +122,8 @@ export interface TraderDeps {
    *  "spicy" is Spicy Sniper: Sniper's brain, but 95% sure is enough for it and it bets 2.5x as much (SPICY_CONF, spicyLimits).
    */
   sniper?: "sniper" | "sniper2" | "spicy" | "looker";
+  /** Default's flow: after being switched on, do not buy what was already a buy at that moment; wait for a fresh setup (on in the server). */
+  freshStart?: boolean;
   /** THE LOOKER's brain (with sniper: "looker"): its signs of a turn and their scorecards (looker.ts). */
   looker?: LookerBrain;
   /**
@@ -371,6 +373,9 @@ export class Trader {
   /** The take-profit and what it has learned: Paper's (first-5-minute buys), Spicy Sniper's (every buy, never above 99¢); null on the other traders. */
   tp: TakeProfit | null;
   private inflight = false;
+  /** Default's flow, just switched on: the markets that were already a buy at that moment (not chased; see tick). */
+  private armPending = false;
+  private heldBack = new Set<string>();
   private refreshing = false;
   private deps: TraderDeps;
 
@@ -1204,6 +1209,12 @@ export class Trader {
   setMode(m: TradeMode) {
     if (m === "live" && this.deps.learning?.()) throw new Error("Machine Learning mode is on: real-money trading is disabled until you turn it off");
     if (m === "live" && !this.client) throw new Error("connect an API key first");
+    // switched on (or from paper to real money): the next plan notes what is already a buy, so it is not all bought at once
+    if (m !== "off" && m !== this.mode) this.armPending = true;
+    if (m === "off") {
+      this.armPending = false;
+      this.heldBack.clear();
+    }
     this.mode = m;
     this.lastDecision = {};
   }
@@ -1468,6 +1479,27 @@ export class Trader {
     }
     for (const x of cands) if (!planned.has(x.symbol)) rows.push({ step: "cash", asset: x.symbol, ticker: x.ticker, state: "blocked", side: x.c.side, reason: "wants to buy but the account-wide limit or cash is used up", secondsToClose: x.secs, winProb: x.c.winProb });
 
+    // Just switched on: what was already a buy at that moment is not chased. Otherwise every such market is bought within the first minute, partway
+    // through its window at prices that already moved (it planned all along while off). It waits for a fresh setup there: the market stops being a
+    // buy and becomes one again, or the next window (a new market). Default and Default Gambler only: the Snipers act on the last moments anyway.
+    if (this.deps.freshStart && !this.deps.sniper && mode !== "off") {
+      if (this.armPending) {
+        this.armPending = false;
+        this.heldBack = new Set(queue.map((q) => q.ticker));
+      }
+      if (this.heldBack.size) {
+        const inQueue = new Set(queue.map((q) => q.ticker));
+        for (const t of [...this.heldBack]) if (!inQueue.has(t)) this.heldBack.delete(t); // no longer a buy: the next time it is one is a fresh setup
+        for (let i = queue.length - 1; i >= 0; i--) {
+          const q = queue[i];
+          if (!this.heldBack.has(q.ticker)) continue;
+          q.row.state = "cooling";
+          q.row.step = "fresh";
+          q.row.reason = "it was already a buy when this trader was switched on: it waits for a fresh setup here (or the next window) instead of buying it partway through";
+          queue.splice(i, 1);
+        }
+      }
+    }
     this.applyGate(queue, mode);
     const order: Record<PlanRow["state"], number> = { ordering: 0, "will-buy": 0, cooling: 0, "at-target": 1, blocked: 2, "no-call": 3, waiting: 4 };
     rows.sort((a, b) => order[a.state] - order[b.state] || (b.costUsd ?? 0) - (a.costUsd ?? 0));
