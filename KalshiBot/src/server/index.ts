@@ -214,7 +214,7 @@ const server = createServer(async (req, res) => {
       if (bad) return json(403, { error: bad });
       const body = await readJson(req);
       try {
-        current.setPaperStart(Number(body.usd));
+        current.setPaperStart(Number(body.usd), typeof body.which === "string" ? body.which : undefined);
       } catch (e) {
         return json(400, { error: e instanceof Error ? e.message : String(e) });
       }

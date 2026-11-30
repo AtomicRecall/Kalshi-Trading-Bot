@@ -712,3 +712,8 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .lgc-tpick-row:hover { background: var(--card2); }
 .lgc-tpick-row i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; }
 .lgc-tpick-v { margin-left: auto; padding-left: 12px; font-variant-numeric: tabular-nums; }
+
+/* the rest of a burst of trades in one pop-up; the header's fill-alerts button */
+.toast.fold { border-left-color: var(--dim); }
+.notify-btn { margin: 0; white-space: nowrap; font-size: 11px; padding: 3px 8px; align-self: center; }
+.notify-btn.on { border-color: var(--blue); }

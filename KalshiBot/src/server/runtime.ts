@@ -68,10 +68,11 @@ export class Runtime {
   /** This environment's ledger (order log + Kalshi's results); also the source of the paper account's profit and loss. */
   ledger: Ledger;
   resets: PaperResets;
-  /** What every paper account starts with: the amount you typed (default $1,000). */
-  // usd: what a paper account starts with. shared: every trader's paper trades draw on ONE paper account of that amount (off: each trader has its own)
+  /** How long real orders take (every trader's); paper buys wait as long. */
   orderLatency!: OrderLatency;
-  paperStart: { usd: number; shared: boolean } = { usd: 1000, shared: false };
+  // What paper accounts start with. usd: what the shared paper account starts with (and any trader without its own amount). shared: every trader's paper trades draw on ONE paper
+  // account of that amount. per: each trader's own starting amount while not shared (by trader name: paper, sniper, sniper2, spicy, gambler, looker)
+  paperStart: { usd: number; shared: boolean; per: Record<string, number> } = { usd: 1000, shared: false, per: {} };
   private paperStartFile: string;
   /** "Sniper": last minutes, contracts hovering at 87-98¢, every projection line agreeing. Paper or real money, own account. */
   sniper: Trader;
@@ -143,8 +144,12 @@ export class Runtime {
 
     this.resets = new PaperResets(o.dataDir);
     this.paperStartFile = join(o.dataDir, "paper-start.json");
-    const ps = readJsonSafe<{ usd?: number; shared?: boolean }>(this.paperStartFile)?.value;
-    if (ps && Number(ps.usd) > 0) this.paperStart = { usd: Number(ps.usd), shared: !!ps.shared };
+    const ps = readJsonSafe<{ usd?: number; shared?: boolean; per?: Record<string, number> }>(this.paperStartFile)?.value;
+    if (ps && Number(ps.usd) > 0) {
+      const per: Record<string, number> = {};
+      for (const [k, v] of Object.entries(ps.per ?? {})) if (Number(v) > 0) per[k] = Number(v);
+      this.paperStart = { usd: Number(ps.usd), shared: !!ps.shared, per };
+    }
     this.mlFile = join(o.dataDir, "ml.json");
     this.ml = !!readJsonSafe<{ on?: boolean }>(this.mlFile)?.value.on;
     this.ledger = new Ledger(o.envName, o.dataDir, o.apiBase);
@@ -157,19 +162,19 @@ export class Runtime {
     this.orderLatency = new OrderLatency(join(o.dataDir, "order-latency.json"));
     const common = (): TraderDeps => ({ orderLatency: this.orderLatency, learning: () => this.ml, paperStartUsd: () => this.paperStart.usd, tradeSize: TRADE_SIZE, windowClock: true, dipGuard: true, windowInfo: (t) => this.learner.windows.get(t), ensureWindow: (t) => this.ensureWindow(t), officialResult: (t) => this.officialResult(t), localResolve: (w) => this.localResolve(w), getAsset: (sym) => this.rts.get(sym), listAssets: () => [...this.rts.keys()], env: o.envName, logPath: "" });
     // PAPER trader (regular logic)
-    this.trader = new Trader({ ...common(), takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit.json"), paperSince: () => this.resets.house, paperAccount: () => this.paperAcct(this.ledger), liveAccount: () => this.ledger.account("live"), learner: this.learner, logPath: join(o.dataDir, "trades.jsonl"), settingsPath: join(o.dataDir, "trader-settings.json"), warnGatePath: join(o.dataDir, "warngate-paper.json") });
+    this.trader = new Trader({ ...common(), paperStartUsd: () => this.startFor("paper"), takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit.json"), paperSince: () => this.resets.house, paperAccount: () => this.paperAcct(this.ledger), liveAccount: () => this.ledger.account("live"), learner: this.learner, logPath: join(o.dataDir, "trades.jsonl"), settingsPath: join(o.dataDir, "trader-settings.json"), warnGatePath: join(o.dataDir, "warngate-paper.json") });
     this.sniperLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-sniper.jsonl", "ledger-results-sniper.json");
     this.sniperLedger.paperSince = () => this.resets.sniper;
     this.sniperLedger.liveSince = () => this.resets.live.sniper;
-    this.sniper = new Trader({ ...common(), paperSince: () => this.resets.sniper, sniper: "sniper", paperAccount: () => this.paperAcct(this.sniperLedger), liveAccount: () => this.sniperLedger.account("live"), logPath: join(o.dataDir, "trades-sniper.jsonl"), settingsPath: join(o.dataDir, "sniper-settings.json"), sniperJournalPath: join(o.dataDir, "sniperjournal.json"), warnGatePath: join(o.dataDir, "warngate-sniper.json") });
+    this.sniper = new Trader({ ...common(), paperStartUsd: () => this.startFor("sniper"), paperSince: () => this.resets.sniper, sniper: "sniper", paperAccount: () => this.paperAcct(this.sniperLedger), liveAccount: () => this.sniperLedger.account("live"), logPath: join(o.dataDir, "trades-sniper.jsonl"), settingsPath: join(o.dataDir, "sniper-settings.json"), sniperJournalPath: join(o.dataDir, "sniperjournal.json"), warnGatePath: join(o.dataDir, "warngate-sniper.json") });
     this.sniper2Ledger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-sniper2.jsonl", "ledger-results-sniper2.json");
     this.sniper2Ledger.paperSince = () => this.resets.sniper2;
     this.sniper2Ledger.liveSince = () => this.resets.live.sniper2;
-    this.sniper2 = new Trader({ ...common(), paperSince: () => this.resets.sniper2, sniper: "sniper2", paperAccount: () => this.paperAcct(this.sniper2Ledger), liveAccount: () => this.sniper2Ledger.account("live"), logPath: join(o.dataDir, "trades-sniper2.jsonl"), settingsPath: join(o.dataDir, "sniper2-settings.json"), sniperJournalPath: join(o.dataDir, "sniper2journal.json"), warnGatePath: join(o.dataDir, "warngate-sniper2.json") });
+    this.sniper2 = new Trader({ ...common(), paperStartUsd: () => this.startFor("sniper2"), paperSince: () => this.resets.sniper2, sniper: "sniper2", paperAccount: () => this.paperAcct(this.sniper2Ledger), liveAccount: () => this.sniper2Ledger.account("live"), logPath: join(o.dataDir, "trades-sniper2.jsonl"), settingsPath: join(o.dataDir, "sniper2-settings.json"), sniperJournalPath: join(o.dataDir, "sniper2journal.json"), warnGatePath: join(o.dataDir, "warngate-sniper2.json") });
     this.spicyLedger = new Ledger(o.envName, o.dataDir, o.apiBase, undefined, "trades-spicy.jsonl", "ledger-results-spicy.json");
     this.spicyLedger.paperSince = () => this.resets.spicy;
     this.spicyLedger.liveSince = () => this.resets.live.spicy;
-    this.spicy = new Trader({ ...common(), paperSince: () => this.resets.spicy, sniper: "spicy", takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-spicy.json"), paperAccount: () => this.paperAcct(this.spicyLedger), liveAccount: () => this.spicyLedger.account("live"), logPath: join(o.dataDir, "trades-spicy.jsonl"), settingsPath: join(o.dataDir, "spicy-settings.json"), sniperJournalPath: join(o.dataDir, "spicyjournal.json"), warnGatePath: join(o.dataDir, "warngate-spicy.json") });
+    this.spicy = new Trader({ ...common(), paperStartUsd: () => this.startFor("spicy"), paperSince: () => this.resets.spicy, sniper: "spicy", takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-spicy.json"), paperAccount: () => this.paperAcct(this.spicyLedger), liveAccount: () => this.spicyLedger.account("live"), logPath: join(o.dataDir, "trades-spicy.jsonl"), settingsPath: join(o.dataDir, "spicy-settings.json"), sniperJournalPath: join(o.dataDir, "spicyjournal.json"), warnGatePath: join(o.dataDir, "warngate-spicy.json") });
     // the same brain: until it has trades of its own, Spicy Sniper starts from what Sniper has learned (after that it learns from its own)
     if (!this.spicy.snj.entries.length && JSON.stringify(this.spicy.snj.params) !== JSON.stringify(this.sniper.snj.params)) {
       this.spicy.snj.params = { ...this.sniper.snj.params };
@@ -179,7 +184,7 @@ export class Runtime {
     this.gamblerLedger.paperSince = () => this.resets.gambler;
     this.gamblerLedger.liveSince = () => this.resets.live.gambler;
     // Default exactly (its checks, take-profit and stop-loss), but it bets big on its UP / DOWN call at any price under 99¢; it follows Default's lessons (read only)
-    this.gambler = new Trader({ ...common(), gamble: true, journal: this.gamblerJournal, takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-gambler.json"), lessons: this.learner, paperSince: () => this.resets.gambler, paperAccount: () => this.paperAcct(this.gamblerLedger), liveAccount: () => this.gamblerLedger.account("live"), logPath: join(o.dataDir, "trades-gambler.jsonl"), settingsPath: join(o.dataDir, "gambler-settings.json"), warnGatePath: join(o.dataDir, "warngate-gambler.json") });
+    this.gambler = new Trader({ ...common(), paperStartUsd: () => this.startFor("gambler"), gamble: true, journal: this.gamblerJournal, takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-gambler.json"), lessons: this.learner, paperSince: () => this.resets.gambler, paperAccount: () => this.paperAcct(this.gamblerLedger), liveAccount: () => this.gamblerLedger.account("live"), logPath: join(o.dataDir, "trades-gambler.jsonl"), settingsPath: join(o.dataDir, "gambler-settings.json"), warnGatePath: join(o.dataDir, "warngate-gambler.json") });
     // the same take-profit as Default: until it has buys of its own, it starts from the targets Default has learned (after that it learns from its own)
     if (this.gambler.tp && this.trader.tp && !this.gambler.tp.entries.length && JSON.stringify(this.gambler.tp.params) !== JSON.stringify(this.trader.tp.params)) {
       this.gambler.tp.params = { ...this.trader.tp.params };
@@ -194,7 +199,7 @@ export class Runtime {
     this.lookerBrain.seed(this.snaps.all());
     const lookerSettings = join(o.dataDir, "looker-settings.json");
     const lookerNew = !existsSync(lookerSettings);
-    this.looker = new Trader({ ...common(), dipGuard: false, sniper: "looker", looker: this.lookerBrain, paperSince: () => this.resets.looker, paperAccount: () => this.paperAcct(this.lookerLedger), liveAccount: () => this.lookerLedger.account("live"), logPath: join(o.dataDir, "trades-looker.jsonl"), settingsPath: lookerSettings, sniperJournalPath: join(o.dataDir, "lookerjournal.json"), warnGatePath: join(o.dataDir, "warngate-looker.json") });
+    this.looker = new Trader({ ...common(), paperStartUsd: () => this.startFor("looker"), dipGuard: false, sniper: "looker", looker: this.lookerBrain, paperSince: () => this.resets.looker, paperAccount: () => this.paperAcct(this.lookerLedger), liveAccount: () => this.lookerLedger.account("live"), logPath: join(o.dataDir, "trades-looker.jsonl"), settingsPath: lookerSettings, sniperJournalPath: join(o.dataDir, "lookerjournal.json"), warnGatePath: join(o.dataDir, "warngate-looker.json") });
     // its bets are cheap and meant to be held to the end: no stop-loss unless you switch it on
     if (lookerNew) this.looker.setStopLoss(false);
     // every trader's P&L settles a window from the bot's own price feed the moment it closes; Kalshi's official result replaces it when published
@@ -267,6 +272,11 @@ export class Runtime {
     return sum;
   }
 
+  /** What a trader's paper account starts with: the shared amount while the balance is shared, else its own (the shared amount until you set one). */
+  startFor(name: string): number {
+    return this.paperStart.shared ? this.paperStart.usd : this.paperStart.per[name] ?? this.paperStart.usd;
+  }
+
   /** One paper balance shared by every trader (true), or one each (false). */
   setPaperShared(b: boolean) {
     this.paperStart = { ...this.paperStart, shared: !!b };
@@ -276,9 +286,14 @@ export class Runtime {
   }
 
   /** Every paper account starts with this amount (you type it). */
-  setPaperStart(usd: number) {
+  /** Set a paper starting amount: the picked trader's own (`name`), or the shared one while the balance is shared (or with no trader named). */
+  setPaperStart(usd: number, name?: string) {
     if (!(usd >= 1 && usd <= 100_000_000)) throw new Error("the paper balance must be between $1 and $100,000,000");
-    this.paperStart = { ...this.paperStart, usd: Math.round(usd * 100) / 100 };
+    const v = Math.round(usd * 100) / 100;
+    if (name && !this.paperStart.shared) {
+      if (!this.algo(name)) throw new Error("unknown trader");
+      this.paperStart = { ...this.paperStart, per: { ...this.paperStart.per, [name]: v } };
+    } else this.paperStart = { ...this.paperStart, usd: v };
     try {
       writeAtomic(this.paperStartFile, JSON.stringify(this.paperStart));
     } catch {}

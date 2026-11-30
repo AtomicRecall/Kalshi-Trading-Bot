@@ -107,7 +107,39 @@ $("#fl").addEventListener("click", () => {
   document.getElementById("tr-ledger")?.scrollIntoView({ behavior: "smooth" });
 });
 
-// --- trade pop-ups, top right: one for every buy and every sale, by any trader ---
+// --- trade pop-ups, top right: one for every fill (buy) and every sale, by any trader ---
+// They come a few at a time: at most 3 on screen, a new one every 1.2 s, each for 8 s (shorter while more are waiting). When a burst piles up
+// (a Sniper buying several coins at once), whatever is still waiting beyond 6 is folded into one "and N more" pop-up.
+const MAX_ON = 3;
+const GAP_MS = 1200;
+const SHOW_MS = 8000;
+const FOLD_AFTER = 6;
+const queue = [];
+let lastShown = 0;
+let pumpTimer = null;
+function pump() {
+  pumpTimer = null;
+  if (!queue.length) return;
+  const on = box.querySelectorAll(".toast:not(.out)").length;
+  const wait = Math.max(0, lastShown + GAP_MS - Date.now());
+  if (on >= MAX_ON || wait > 0) {
+    pumpTimer = setTimeout(pump, on >= MAX_ON ? 400 : wait);
+    return;
+  }
+  if (queue.length > FOLD_AFTER) {
+    // too many waiting: the oldest few still show one by one, the rest become one summary
+    const rest = queue.splice(FOLD_AFTER - 1);
+    queue.push({ kind: "fold", rows: rest });
+  }
+  const r = queue.shift();
+  lastShown = Date.now();
+  showToast(r, queue.length > 2 ? SHOW_MS / 2 : SHOW_MS);
+  if (queue.length) pumpTimer = setTimeout(pump, GAP_MS);
+}
+function enqueue(r) {
+  queue.push(r);
+  if (!pumpTimer) pump();
+}
 const box = document.createElement("div");
 box.id = "toasts";
 box.setAttribute("aria-live", "polite");
@@ -119,12 +151,18 @@ function toast(r) {
   const id = [r.bot, r.kind, r.at, r.ticker, r.side, r.contracts].join("|");
   if (seen.has(id)) return;
   seen.add(id);
+  enqueue(r);
+  desktop(r);
+}
+
+function showToast(r, ms) {
+  if (r.kind === "fold") return showFold(r.rows, ms);
   const real = r.mode !== "paper";
   const sell = r.kind === "sell";
   const el = document.createElement("div");
   el.className = `toast ${sell ? "sell" : "buy"}${real ? " real" : ""}`;
   el.title = "Click to close";
-  const head = `<div class="toast-h"><i class="fl-t ${real ? "live" : "paper"}">${real ? "REAL" : "PAPER"}</i> <b>${esc(LABEL[r.bot] || r.botName)}</b> ${sell ? "sold" : "bought"}</div>`;
+  const head = `<div class="toast-h"><i class="fl-t ${real ? "live" : "paper"}">${real ? "REAL" : "PAPER"}</i> <b>${esc(LABEL[r.bot] || r.botName)}</b> ${sell ? "sold" : "filled a buy"}</div>`;
   const body = `<div><b>${esc(r.asset)}</b> <span class="${r.side === "YES" ? "up" : "down"}">${esc(r.side)}</span> ×${r.contracts} @ ${cents(r.price)}${sell && r.pnlUsd != null ? ` · <b class="${cls(r.pnlUsd)}">${sgn(r.pnlUsd)}</b>` : ""}</div>`;
   const why = sell && r.reason ? `<div class="dim small">${esc(r.reason)}</div>` : "";
   el.innerHTML = head + body + why + `<div class="dim small mono">${new Date(r.at).toLocaleTimeString()}</div>`;
@@ -132,7 +170,81 @@ function toast(r) {
   el.addEventListener("click", close);
   box.prepend(el);
   while (box.children.length > 6) box.lastElementChild.remove();
-  setTimeout(close, 10_000);
+  setTimeout(close, ms);
+}
+
+/** One pop-up for the rest of a burst: how many fills and sales, by whom. */
+function showFold(rows, ms) {
+  const el = document.createElement("div");
+  const real = rows.some((r) => r.mode !== "paper");
+  el.className = "toast fold" + (real ? " real" : "");
+  el.title = "Click to close";
+  const by = {};
+  for (const r of rows) by[r.bot] = (by[r.bot] || 0) + 1;
+  const buys = rows.filter((r) => r.kind === "buy").length;
+  const sells = rows.length - buys;
+  const what = [buys ? `${buys} more fill${buys === 1 ? "" : "s"}` : "", sells ? `${sells} more sale${sells === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ");
+  el.innerHTML = `<div class="toast-h"><b>… and ${what}</b></div><div class="dim small">${Object.entries(by).map(([k, n]) => `${esc(LABEL[k] || k)} ${n}`).join(" · ")}</div><div class="dim small">every trade is in each trader's tab and journal</div>`;
+  const close = () => { el.classList.add("out"); setTimeout(() => el.remove(), 300); };
+  el.addEventListener("click", close);
+  box.prepend(el);
+  setTimeout(close, ms);
+}
+
+// --- desktop notifications (optional, the 🔔 button in the header): only while this tab is in the background, paced the same way ---
+let notifyOn = false;
+try { notifyOn = localStorage.getItem("fillNotify") === "1"; } catch {}
+const canNotify = () => typeof Notification !== "undefined" && Notification.permission === "granted";
+const dqueue = [];
+let dTimer = null;
+const D_GAP_MS = 4000;
+function desktop(r) {
+  if (!notifyOn || !canNotify() || !document.hidden) return;
+  dqueue.push(r);
+  if (!dTimer) dPump();
+}
+function dPump() {
+  dTimer = null;
+  if (!dqueue.length) return;
+  const many = dqueue.length > 3;
+  const rows = many ? dqueue.splice(0) : [dqueue.shift()];
+  try {
+    if (rows.length === 1) {
+      const r = rows[0];
+      const who = (LABEL[r.bot] || r.botName || "").replace(/^\S+\s/, "");
+      new Notification(`${who} ${r.kind === "sell" ? "sold" : "filled a buy"}${r.mode !== "paper" ? " (REAL)" : ""}`, { body: `${r.asset} ${r.side} ×${r.contracts} @ ${cents(r.price)}${r.kind === "sell" && r.pnlUsd != null ? " · " + sgn(r.pnlUsd) : ""}`, tag: "fill-" + r.at, silent: false });
+    } else {
+      const by = {};
+      for (const r of rows) by[r.bot] = (by[r.bot] || 0) + 1;
+      new Notification(`${rows.length} trades just filled`, { body: Object.entries(by).map(([k, n]) => `${(LABEL[k] || k).replace(/^\S+\s/, "")} ${n}`).join(" · "), tag: "fill-burst" });
+    }
+  } catch {}
+  if (dqueue.length) dTimer = setTimeout(dPump, D_GAP_MS);
+  else dTimer = setTimeout(() => { dTimer = null; if (dqueue.length) dPump(); }, D_GAP_MS);
+}
+// the 🔔 button: turns desktop notifications on (asking the browser's permission the first time) or off
+{
+  const b = document.createElement("button");
+  b.id = "notify-btn";
+  b.className = "btn sm notify-btn";
+  const paint = () => {
+    const on = notifyOn && canNotify();
+    b.textContent = on ? "🔔 Fill alerts on" : "🔕 Fill alerts off";
+    b.classList.toggle("on", on);
+    b.title = typeof Notification === "undefined" ? "This browser cannot show desktop notifications" : Notification.permission === "denied" ? "Notifications are blocked for this page in your browser's site settings" : on ? "A desktop notification for every fill and sale while this tab is in the background (a few at a time). Click to turn off." : "Get a desktop notification for every fill and sale while this tab is in the background (a few at a time)";
+  };
+  b.addEventListener("click", async () => {
+    if (typeof Notification === "undefined") return paint();
+    if (!notifyOn && Notification.permission === "default") {
+      try { await Notification.requestPermission(); } catch {}
+    }
+    notifyOn = !notifyOn && Notification.permission === "granted";
+    try { localStorage.setItem("fillNotify", notifyOn ? "1" : "0"); } catch {}
+    paint();
+  });
+  paint();
+  const brand = document.querySelector(".top > .brand");
+  if (brand) brand.prepend(b);
 }
 
 // the page title: the latest contract bought and who bought it

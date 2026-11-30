@@ -53,3 +53,31 @@ test("paper: with the shared balance on, every trader's paper account is all the
   assert.equal(all.atWorkUsd, 6);
   assert.equal(all.open, 3);
 });
+
+test("paper starting balance: setting it changes only the picked trader's; while shared, it is the one shared amount", () => {
+  const dir = mkdtempSync(join(tmpdir(), "perstart-"));
+  try {
+    const self: any = { paperStart: { usd: 1000, shared: false, per: {} }, paperStartFile: join(dir, "paper-start.json"), algo: (n: string) => (["paper", "sniper", "spicy"].includes(n) ? {} : null) };
+    const set = (Runtime.prototype as any).setPaperStart.bind(self);
+    const startFor = (Runtime.prototype as any).startFor.bind(self);
+    set(250, "sniper");
+    assert.equal(startFor("sniper"), 250);
+    assert.equal(startFor("paper"), 1000); // the others keep theirs
+    assert.equal(startFor("spicy"), 1000);
+    set(400, "paper");
+    assert.equal(startFor("paper"), 400);
+    assert.equal(startFor("sniper"), 250);
+    assert.throws(() => set(100, "nobody"));
+    // shared: one amount for all; setting it with a trader picked changes the shared amount, not that trader's own
+    self.paperStart.shared = true;
+    set(5000, "sniper");
+    assert.equal(startFor("sniper"), 5000);
+    assert.equal(startFor("paper"), 5000);
+    self.paperStart.shared = false;
+    assert.equal(startFor("sniper"), 250); // back to their own
+    assert.equal(startFor("paper"), 400);
+    assert.equal(startFor("spicy"), 5000); // no amount of its own: the shared one
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

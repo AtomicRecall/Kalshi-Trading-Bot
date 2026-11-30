@@ -120,10 +120,10 @@ $("#traders-body").innerHTML = `
   stopAll.title = "Stops every trader at once (real-money stop-losses keep protecting what the bot bought while your key is connected)";
   // Stop all and the shared options sit next to the trader picker
   $("#tr-global").append(stopAll, house.querySelector(".hd-opts"));
-  // the paper balance sits in the trader tab, next to its FAKE MONEY / REAL MONEY buttons (it is the starting amount of every trader's paper account)
+  // the paper balance sits in the trader tab, next to its FAKE MONEY / REAL MONEY buttons: the picked trader's own starting amount (or, while the
+  // balance is shared, the one shared paper account's)
   const bal = document.createElement("span");
   bal.className = "hd-bal small";
-  bal.title = "The amount every trader's paper (FAKE MONEY) account starts with. Changing it does not delete trades; use Reset to start the P&L over.";
   const lab = house.querySelector("#c-bal").closest("label");
   lab.firstChild.textContent = "📝 Paper starting balance $ ";
   bal.append(lab, house.querySelector("#c-bal-set"));
@@ -371,7 +371,20 @@ function render() {
   const partEl = $("#c-partial");
   if (partEl !== document.activeElement) partEl.value = st.savedCfg.partial ? "partial" : "whole";
   const bal = $("#c-bal");
-  if (bal !== document.activeElement && paperInfo && paperInfo.start) bal.value = String(paperInfo.start.usd);
+  // the picked trader's own paper starting amount, or the shared one while the balance is shared
+  if (paperInfo && paperInfo.start) {
+    const ps = paperInfo.start;
+    const mine = ps.shared ? ps.usd : (ps.per && ps.per[who]) || ps.usd;
+    const tag = who + ":" + mine + ":" + !!ps.shared;
+    if (bal !== document.activeElement && bal.dataset.tag !== tag) {
+      bal.value = String(mine);
+      bal.dataset.tag = tag;
+    }
+    const labTxt = lab0();
+    if (labTxt) labTxt.textContent = ps.shared ? "📝 Shared paper balance $ " : `📝 ${NAMES[who]}'s paper starting balance $ `;
+    const box = bal.closest(".hd-bal");
+    if (box) box.title = ps.shared ? "The one paper (FAKE MONEY) account every trader shares starts with this amount. Changing it does not delete trades; use Reset to start the P&L over." : `What ${NAMES[who]}'s paper (FAKE MONEY) account starts with; every other trader keeps its own. Changing it does not delete trades; use Reset to start the P&L over.`;
+  }
   const shEl = $("#c-bal-shared");
   if (shEl && shEl !== document.activeElement && paperInfo && paperInfo.start) shEl.checked = !!paperInfo.start.shared;
   const spl = S.spicy && S.spicy.spicy;
@@ -656,8 +669,14 @@ $("#c-risk").addEventListener("change", async (e) => { try { st = await api("/ap
 $("#c-bal-set").addEventListener("click", async () => {
   const usdv = Number($("#c-bal").value);
   if (!(usdv > 0)) return say("Type the amount of paper money you want, for example 250.");
-  try { await postJson("/api/paper/start", { usd: usdv }); say(""); await pollAll(); } catch (e) { say(e.message); }
+  // only the picked trader's paper balance (or the shared one while the balance is shared)
+  try { await postJson("/api/paper/start", { usd: usdv, which: who }); say(""); $("#c-bal").dataset.tag = ""; await pollAll(); } catch (e) { say(e.message); }
 });
+// the label of the paper balance box (its text node), named after the picked trader
+function lab0() {
+  const l = $("#c-bal") && $("#c-bal").closest("label");
+  return l && l.firstChild && l.firstChild.nodeType === 3 ? l.firstChild : null;
+}
 $("#c-bal").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#c-bal-set").click(); });
 $("#c-bal-shared").addEventListener("change", async (e) => {
   try { await postJson("/api/paper/shared", { shared: e.target.checked }); say(""); await pollAll(); } catch (err) { say(err.message); }
