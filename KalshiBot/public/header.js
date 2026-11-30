@@ -152,7 +152,6 @@ function toast(r) {
   if (seen.has(id)) return;
   seen.add(id);
   enqueue(r);
-  desktop(r);
 }
 
 function showToast(r, ms) {
@@ -216,68 +215,6 @@ function showFold(rows, ms) {
   setTimeout(close, ms);
 }
 
-// --- desktop notifications (optional, the 🔔 button in the header): only while this tab is in the background, paced the same way ---
-let notifyOn = false;
-try { notifyOn = localStorage.getItem("fillNotify") === "1"; } catch {}
-const canNotify = () => typeof Notification !== "undefined" && Notification.permission === "granted";
-const dqueue = [];
-let dTimer = null;
-const D_GAP_MS = 4000;
-function desktop(r) {
-  if (!notifyOn || !canNotify() || !document.hidden) return;
-  dqueue.push(r);
-  if (!dTimer) dPump();
-}
-function dPump() {
-  dTimer = null;
-  if (!dqueue.length) return;
-  const many = dqueue.length > 3;
-  const rows = many ? dqueue.splice(0) : [dqueue.shift()];
-  try {
-    if (rows.length === 1 && rows[0].kind === "finished") {
-      const r = rows[0];
-      const who = (LABEL[r.bot] || r.botName || "").replace(/^\S+\s/, "");
-      new Notification(`${r.won ? "✅ WON" : "❌ LOST"} ${sgn(r.pnlUsd)} · ${who}${r.mode !== "paper" ? " (REAL)" : ""}`, { body: `${r.asset} ${r.side} ×${r.contracts}: the window ended ${String(r.result || "?").toUpperCase()}`, tag: "fin-" + r.id });
-    } else if (rows.length === 1) {
-      const r = rows[0];
-      const who = (LABEL[r.bot] || r.botName || "").replace(/^\S+\s/, "");
-      new Notification(`${who} ${r.kind === "sell" ? "sold" : "filled a buy"}${r.mode !== "paper" ? " (REAL)" : ""}`, { body: `${r.asset} ${r.side} ×${r.contracts} @ ${cents(r.price)}${r.kind === "sell" && r.pnlUsd != null ? " · " + sgn(r.pnlUsd) : ""}`, tag: "fill-" + r.at, silent: false });
-    } else {
-      const by = {};
-      for (const r of rows) by[r.bot] = (by[r.bot] || 0) + 1;
-      const fins = rows.filter((r) => r.kind === "finished");
-      const net = fins.reduce((a, r) => a + r.pnlUsd, 0);
-      new Notification(fins.length === rows.length ? `${fins.length} positions finished: ${fins.filter((r) => r.won).length} won, ${fins.filter((r) => !r.won).length} lost (${sgn(net)})` : `${rows.length} trades just filled or finished`, { body: Object.entries(by).map(([k, n]) => `${(LABEL[k] || k).replace(/^\S+\s/, "")} ${n}`).join(" · "), tag: "fill-burst" });
-    }
-  } catch {}
-  if (dqueue.length) dTimer = setTimeout(dPump, D_GAP_MS);
-  else dTimer = setTimeout(() => { dTimer = null; if (dqueue.length) dPump(); }, D_GAP_MS);
-}
-// the 🔔 button: turns desktop notifications on (asking the browser's permission the first time) or off
-{
-  const b = document.createElement("button");
-  b.id = "notify-btn";
-  b.className = "btn sm notify-btn";
-  const paint = () => {
-    const on = notifyOn && canNotify();
-    b.textContent = on ? "🔔 Fill alerts on" : "🔕 Fill alerts off";
-    b.classList.toggle("on", on);
-    b.title = typeof Notification === "undefined" ? "This browser cannot show desktop notifications" : Notification.permission === "denied" ? "Notifications are blocked for this page in your browser's site settings" : on ? "A desktop notification for every fill and sale while this tab is in the background (a few at a time). Click to turn off." : "Get a desktop notification for every fill and sale while this tab is in the background (a few at a time)";
-  };
-  b.addEventListener("click", async () => {
-    if (typeof Notification === "undefined") return paint();
-    if (!notifyOn && Notification.permission === "default") {
-      try { await Notification.requestPermission(); } catch {}
-    }
-    notifyOn = !notifyOn && Notification.permission === "granted";
-    try { localStorage.setItem("fillNotify", notifyOn ? "1" : "0"); } catch {}
-    paint();
-  });
-  paint();
-  const brand = document.querySelector(".top > .brand");
-  if (brand) brand.prepend(b);
-}
-
 // the page title: the latest contract bought and who bought it
 function titleFor(r) {
   const who = LABEL[r.bot] ? LABEL[r.bot].replace(/^\S+\s/, "") : r.botName; // without the emoji
@@ -309,8 +246,8 @@ const pollFinished = () => getJson("/api/positions/finished").then((j) => {
     const before = finSeen.get(r.id);
     finSeen.set(r.id, r.won);
     if (!finReady) continue;
-    if (before === undefined) { const x = { ...r, kind: "finished" }; enqueue(x); desktop(x); }
-    else if (before !== r.won && !r.estimated) { const x = { ...r, kind: "finished", corrected: true }; enqueue(x); desktop(x); }
+    if (before === undefined) enqueue({ ...r, kind: "finished" });
+    else if (before !== r.won && !r.estimated) enqueue({ ...r, kind: "finished", corrected: true });
   }
   finReady = true;
   if (finSeen.size > 2000) finSeen.clear();

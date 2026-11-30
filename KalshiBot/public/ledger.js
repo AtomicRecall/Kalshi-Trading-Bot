@@ -41,11 +41,30 @@ box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class
   </div>`;
 const top = $("#traders-top");
 top.parentNode.insertBefore(box, top);
-// the overall figure of every trader sits in the page header, on the right next to the window clock (kept up to date on every tab)
+// the overall figure of every trader sits in the page header, under the window clock (kept up to date on every tab)
 {
   const tEl = box.querySelector("#lgc-total");
   const head = document.querySelector("header.top");
-  if (tEl && head) head.insertBefore(tEl, head.querySelector(".brand"));
+  // one column in the header: the window clock on top, the overall figure under it
+  const clock = document.getElementById("win-timer");
+  if (tEl && clock) {
+    const col = document.createElement("div");
+    col.className = "hd-clockcol";
+    clock.parentNode.insertBefore(col, clock);
+    col.append(clock, tEl);
+    // the rest of the right side beside it: the DEMO / REAL, Machine Learning and key buttons, with the live status line under them
+    const brand = col.parentElement;
+    const meta = head && head.querySelector(":scope > .meta");
+    if (brand && meta) {
+      const stack = document.createElement("div");
+      stack.className = "hd-rightstack";
+      const row = document.createElement("div");
+      row.className = "hd-btnrow";
+      for (const el of [...brand.children]) if (el !== col) row.append(el);
+      stack.append(row, meta);
+      brand.append(stack);
+    }
+  } else if (tEl && head) head.insertBefore(tEl, head.querySelector(".brand"));
   // a click on the figure (not its dropdown) opens the P&L graph in the TRADERS tab
   tEl?.querySelector("#lgc-tmain")?.addEventListener("click", () => {
     document.querySelector('#tabs button[data-tab="traders"]')?.click();

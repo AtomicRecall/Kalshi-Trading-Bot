@@ -710,26 +710,9 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .lgc-tpick-row i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; }
 .lgc-tpick-v { margin-left: auto; padding-left: 12px; font-variant-numeric: tabular-nums; }
 
-/* the rest of a burst of trades in one pop-up; the header's fill-alerts button */
+/* the rest of a burst of trades in one pop-up */
 .toast.fold { border-left-color: var(--dim); }
-.notify-btn { margin: 0; white-space: nowrap; font-size: 11px; padding: 3px 8px; align-self: center; }
-.notify-btn.on { border-color: var(--blue); }
 
-/* the overall P&L of every trader, in the page header: a column of its own between the positions and the buttons on the right */
-.top { grid-template-columns: minmax(0, 1fr) auto auto; }
-.top > .lgc-total { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-weight: 400; }
-.top > .brand, .top > .meta { grid-column: 3; }
-.top > .lgc-total #lgc-tmain { cursor: pointer; }
-@media (max-width: 900px) {
-  .top { grid-template-columns: minmax(0, 1fr) auto; }
-  .top > .lgc-total { grid-column: 1 / span 2; grid-row: 3; width: auto; justify-self: stretch; }
-  .top > .brand, .top > .meta { grid-column: 2; }
-}
-@media (max-width: 640px) {
-  .top { grid-template-columns: 1fr; }
-  .top > .lgc-total { grid-column: 1; grid-row: auto; }
-  .top > .brand, .top > .meta { grid-column: 1; }
-}
 
 /* a finished position: clearly WON (green) or LOST (red) */
 .toast.fin { border-left-width: 6px; }
@@ -742,3 +725,14 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .toast.fin .fin-pnl { font-size: 16px; font-variant-numeric: tabular-nums; }
 .toast.fin.won { border-color: var(--green); }
 .toast.fin.lost { border-color: var(--red); }
+
+/* header: the window clock with every trader's overall P&L under it, one column */
+.hd-clockcol { display: flex; flex-direction: column; align-items: stretch; gap: 6px; font-weight: 400; }
+.hd-clockcol .win-timer { min-width: 0; }
+.hd-clockcol .lgc-total #lgc-tmain { cursor: pointer; }
+@media (max-width: 640px) { .hd-clockcol { width: 100%; } .hd-clockcol .lgc-total { width: auto; } }
+.top > .brand { align-items: flex-start; }
+.hd-rightstack { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
+.hd-btnrow { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
+.hd-rightstack > .meta { justify-content: flex-end; font-weight: 400; font-size: 13px; }
+@media (max-width: 640px) { .hd-rightstack { align-items: flex-start; } .hd-btnrow, .hd-rightstack > .meta { justify-content: flex-start; } }
