@@ -15,7 +15,7 @@ import { WarnGate, LATE_SECS, HIGH_PRICE, judge } from "./warngate.ts";
 import { signAt, minuteMove, SHARP_SD, BROAD_MIN } from "../analysis/snapshots.ts";
 import { windowGate } from "../windowclock.ts";
 import { LookerBrain, SIGNS, LOOK_SECS, MIN_SECS, FAV_MIN, FAV_MAX, OPP_MAX, lookerFeatures, type SignId } from "./looker.ts";
-import { Insights, STRUCTURAL, type Feats, type PeerView } from "../learning/insights.ts";
+import { Insights, STRUCTURAL, type Feats } from "../learning/insights.ts";
 import { feePerContract, type EntryNote, type Learner, type PatternNote, type WindowInfo } from "../learning/learner.ts";
 import type { LocalResolution } from "../learning/localResolve.ts";
 
@@ -123,10 +123,9 @@ export interface TraderDeps {
    *  "spicy" is Spicy Sniper: Sniper's brain, but 95% sure is enough for it and it bets 2.5x as much (SPICY_CONF, spicyLimits).
    */
   sniper?: "sniper" | "sniper2" | "spicy" | "looker";
-  /** More ways to learn from its own bets (insights.ts): where they are kept, and the other traders it learns from (on in the server). */
+  /** More ways to learn from its own bets (insights.ts): where they are kept (on in the server). */
   insightsPath?: string;
   insightsName?: string;
-  peers?: () => { name: string; trader: Trader }[];
   /** Default's flow: after being switched on, do not buy what was already a buy at that moment; wait for a fresh setup (on in the server). */
   freshStart?: boolean;
   /** THE LOOKER's brain (with sniper: "looker"): its signs of a turn and their scorecards (looker.ts). */
@@ -694,30 +693,6 @@ export class Trader {
 
   // ---------------------------------------------------------------- more ways to learn from its own bets (insights.ts)
 
-  /** What this trader thinks of a market right now, for another trader learning from it: would it buy that side, the other one, or refuse it (and where). */
-  viewOf(asset: string, ticker: string, side: Side): Omit<PeerView, "peer"> {
-    const held = this.heldSide(ticker);
-    if (held) return { agree: held === side, opposite: held !== side, step: null, reason: `it holds ${held} here` };
-    const r = this.plan.find((x) => x.asset === asset);
-    if (!r || r.ticker !== ticker) return { agree: false, opposite: false, step: null, reason: "it is not looking at this market" };
-    const buying = r.state === "will-buy" || r.state === "ordering" || r.state === "cooling";
-    if (buying && r.side === side) return { agree: true, opposite: false, step: null, reason: "it would buy it too" };
-    if (buying && r.side && r.side !== side) return { agree: false, opposite: true, step: r.step ?? null, reason: `it would buy ${r.side}` };
-    return { agree: false, opposite: false, step: r.step ?? null, reason: r.reason };
-  }
-  /** The side this trader holds in a market (paper or real money), if any. */
-  heldSide(ticker: string): Side | null {
-    for (const m of ["paper", "live"]) {
-      const h = this.ledger.get(`${m}:${ticker}`);
-      if (h && h.contracts > 0) return h.side;
-    }
-    return null;
-  }
-  private peerViews(q: { symbol: string; ticker: string; row: PlanRow }): PeerView[] {
-    const side = q.row.side;
-    if (!side) return [];
-    return (this.deps.peers?.() ?? []).filter((p) => p.trader !== this).map((p) => ({ peer: p.name, ...p.trader.viewOf(q.symbol, q.ticker, side) }));
-  }
   private static nyHour = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hour12: false });
   private featsOf(q: { c: { winProb: number }; ctx: TradeCtx; plan: { expectedAvg?: number; limitPrice: number } }): Feats {
     const h = Number(Trader.nyHour.format(new Date(this.now()))) % 24;
@@ -725,8 +700,8 @@ export class Trader {
   }
 
   /**
-   * Before buying: (6) a check borrowed from another trader that refuses this market, (2) its own model giving the bet less than the price needs,
-   * (3) a new setup that has not held as long as waiting has paid in the past, or (5) the stake its record at this confidence calls for.
+   * Before buying: (2) its own model giving the bet less than the price needs, (3) a new setup that has not held as long as waiting has paid in
+   * the past, or (5) the stake its record at this confidence calls for.
    */
   private applyInsights(queue: { row: PlanRow; ticker: string; symbol: string; c: Extract<Candidate, { ok: true }>; plan: Extract<BuyPlan, { action: "buy" }>; ctx: TradeCtx }[], acct: AccountView) {
     const I = this.insights!;
@@ -735,8 +710,6 @@ export class Trader {
     const keys = new Set(queue.map(key));
     for (const k of [...this.buySince.keys()]) if (!keys.has(k)) this.buySince.delete(k);
     for (const k of keys) if (!this.buySince.has(k)) this.buySince.set(k, now);
-    const units = [...I.borrowed];
-    const peers = this.deps.peers?.() ?? [];
     const c2 = (x: number) => `${(x * 100).toFixed(1)}%`;
     for (let i = queue.length - 1; i >= 0; i--) {
       const q = queue[i];
@@ -746,26 +719,11 @@ export class Trader {
       const feats = this.featsOf(q);
       const block = (step: string, reason: string, record: boolean) => {
         q.row.state = "blocked";
-        q.row.step = step.startsWith("peer:") ? "peer" : step;
+        q.row.step = step;
         q.row.reason = reason;
         if (record) I.addBlock({ at: now, asset: q.symbol, ticker: q.ticker, side, price, step, closeMs: q.ctx.closeMs, source: "live" });
         queue.splice(i, 1);
       };
-      // 6: a check borrowed from another trader
-      let hit: string | null = null;
-      for (const u of units) {
-        const [peer, step] = u.split(":");
-        const pt = peers.find((p) => p.name === peer)?.trader;
-        if (!pt || pt === this) continue;
-        const v = pt.viewOf(q.symbol, q.ticker, side);
-        const refuses = step === "any" ? !v.agree : step === "opposite" ? v.opposite : !v.agree && v.step === step;
-        if (refuses) {
-          hit = u;
-          block("peer:" + u, `learned from ${I.peerName(peer)}: ${I.unitWords(u)} (on this trader's own bets that has been saving money). ${I.peerName(peer)}: ${v.reason.slice(0, 160)}`, true);
-          break;
-        }
-      }
-      if (hit) continue;
       // 2: its own model
       const mv = I.modelVeto(feats, price);
       if (mv) {
@@ -812,7 +770,7 @@ export class Trader {
     const I = this.insights!;
     for (const r of rows) {
       if (!r.side || !r.step || (r.state !== "blocked" && r.state !== "no-call")) continue;
-      if (STRUCTURAL.has(r.step) || r.step === "peer" || r.step === "model" || r.step === "gate") continue;
+      if (STRUCTURAL.has(r.step) || r.step === "model" || r.step === "gate") continue;
       const rt = this.deps.getAsset(r.asset);
       const m = rt?.engine.contract?.market;
       if (!rt || !m || m.ticker !== r.ticker) continue;
@@ -1705,9 +1663,8 @@ export class Trader {
       if (!fast) this.cooldown.set(cdKey, this.now() + 2000);
       this.inflight = true;
       q.row.state = "ordering";
-      // what the other traders think of this market right now, and the numbers it decided on: kept with the buy, scored when it settles
+      // the numbers it decided on: kept with the buy, scored when it settles
       const last0 = this.log[this.log.length - 1];
-      const peersNow = this.insights ? this.peerViews(q) : [];
       const feats = this.insights ? this.featsOf(q) : null;
       try {
         await this.execute(mode, q.symbol, q.ticker, q.plan, q.c.tier, q.c.reason, q.book, q.ctx, q.sn);
@@ -1716,7 +1673,7 @@ export class Trader {
       }
       const done = this.log[this.log.length - 1];
       if (this.insights && feats && done && done !== last0 && done.ticker === q.ticker && done.filled > 0 && done.avgPrice !== null) {
-        this.insights.addBuy({ id: `${done.mode}:${done.ticker}:${done.at}`, at: done.at, mode: done.mode, asset: done.asset, ticker: done.ticker, side: done.side, price: done.avgPrice, contracts: done.filled, closeMs: q.ctx.closeMs, feats: { ...feats, price: done.avgPrice }, peers: peersNow, source: "live" });
+        this.insights.addBuy({ id: `${done.mode}:${done.ticker}:${done.at}`, at: done.at, mode: done.mode, asset: done.asset, ticker: done.ticker, side: done.side, price: done.avgPrice, contracts: done.filled, closeMs: q.ctx.closeMs, feats: { ...feats, price: done.avgPrice }, source: "live" });
       }
       if (!fast) return; // one order per tick keeps the Paper trader easy to follow; the rest go out on following ticks
       cash -= q.row.costUsd ?? 0;

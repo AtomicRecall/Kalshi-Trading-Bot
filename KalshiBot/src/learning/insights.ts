@@ -4,11 +4,6 @@ import type { Snapshot } from "../analysis/snapshots.ts";
 /**
  * More ways for a trader to learn from its own bets (one Insights per trader, kept in insights-<trader>.json):
  *
- *  6. FROM THE OTHER TRADERS. Every buy remembers what each other trader thought of the same market at that moment: would it buy it too, would it
- *     buy the other side, or would it refuse it, and at which of its checks. Once the bet is settled, each "refusal" is scored: a refusal before a
- *     loss would have saved money, one before a win would have cost it. A refusal that has clearly been saving money on THIS trader's bets is
- *     borrowed: from then on this trader does not buy what that trader refuses for that reason. A borrowed check keeps being scored on the bets
- *     it blocks, and is dropped again if those bets would have paid.
  *  1. FROM THE BETS IT DID NOT MAKE. Every market one of its own checks refused (with a side and a price) is scored as if it had been bought. A
  *     check that keeps refusing winners is loosened where it has a setting (the Snipers' required chance and distance); every check's record is
  *     shown either way.
@@ -33,16 +28,6 @@ export interface Feats {
   /** Hour of day, New York time (0-23). */
   hour: number;
 }
-export interface PeerView {
-  peer: string;
-  /** It would buy (or already holds) the same side. */
-  agree: boolean;
-  /** It would buy (or holds) the other side. */
-  opposite: boolean;
-  /** Where its decision stopped when it refused (null when unknown). */
-  step: string | null;
-  reason: string;
-}
 export interface BuyRec {
   id: string;
   at: number;
@@ -54,7 +39,6 @@ export interface BuyRec {
   contracts: number;
   closeMs: number;
   feats: Feats;
-  peers: PeerView[];
   won?: boolean;
   source: "history" | "live";
 }
@@ -71,7 +55,7 @@ export interface BlockRec {
 }
 interface LogLine {
   at: number;
-  kind: "borrow" | "drop" | "loosen" | "model" | "stake" | "delay" | "seed";
+  kind: "loosen" | "model" | "stake" | "delay" | "seed" | "removed";
   text: string;
 }
 interface Saved {
@@ -79,7 +63,6 @@ interface Saved {
   seeded: boolean;
   buys: BuyRec[];
   blocks: BlockRec[];
-  borrowed: string[];
   loosenedAt: Record<string, number>;
   delays: Record<string, { d: number; n: number; gain: number }>;
   log: LogLine[];
@@ -87,12 +70,10 @@ interface Saved {
 
 const BUYS_MAX = 3000;
 const BLOCKS_MAX = 4000;
-/** Steps that are about the situation, not a judgment about the bet: never borrowed, never loosened. */
+/** Steps that are about the situation, not a judgment about the bet: never loosened. */
 export const STRUCTURAL = new Set(["data", "clock", "book", "done", "holding", "cash", "fresh", "dip", "time-left", "chart", "confirm", "brain"]);
-export const PEER_MIN = 12;
-export const PEER_T_BORROW = 1.5;
-export const PEER_T_DROP = 0.5;
-export const PEER_MAX_COVER = 0.6;
+/** How clear a record must be (its average over its spread) before a check is loosened. */
+export const T_CLEAR = 1.5;
 export const CHECK_MIN = 15;
 export const MODEL_MIN = 150;
 export const STAKE_MIN = 15;
@@ -184,15 +165,12 @@ export class Insights {
   seeded = false;
   buys: BuyRec[] = [];
   blocks: BlockRec[] = [];
-  borrowed = new Set<string>();
   loosenedAt: Record<string, number> = {};
   delays: Record<string, { d: number; n: number; gain: number }> = {};
   log: LogLine[] = [];
   model: { active: boolean; n: number; w: number[]; trainedAt: number; ll: number | null; base: number | null; rate: number | null; settled: number; vetoTest: { n: number; usd: number } | null } = { active: false, n: 0, w: [], trainedAt: 0, ll: null, base: null, rate: null, settled: -1, vetoTest: null };
   /** The trader's own knob for a check (the Snipers' required chance and distance): returns what changed, or null when it is at its limit or has none. */
   loosen: ((step: string) => string | null) | null = null;
-  /** Names of the other traders, for the words. */
-  names: Record<string, string> = {};
   private file: string | null;
   private now: () => number;
   private dirty = false;
@@ -208,10 +186,20 @@ export class Insights {
     this.seeded = !!v.seeded;
     this.buys = v.buys ?? [];
     this.blocks = v.blocks ?? [];
-    this.borrowed = new Set(v.borrowed ?? []);
     this.loosenedAt = v.loosenedAt ?? {};
     this.delays = v.delays ?? {};
     this.log = v.log ?? [];
+    // learning from the other traders was removed: forget everything it kept or learned (what the others thought, the checks borrowed from
+    // them, the bets those checks blocked, and its notes), once
+    const old = v as Saved & { borrowed?: string[] };
+    const hadPeers = (old.borrowed?.length ?? 0) > 0 || this.buys.some((b) => "peers" in b) || this.blocks.some((b) => b.step.startsWith("peer:")) || this.log.some((l) => (l.kind as string) === "borrow" || (l.kind as string) === "drop");
+    if (hadPeers) {
+      for (const b of this.buys) delete (b as BuyRec & { peers?: unknown }).peers;
+      this.blocks = this.blocks.filter((b) => !b.step.startsWith("peer:"));
+      this.log = this.log.filter((l) => (l.kind as string) !== "borrow" && (l.kind as string) !== "drop").map((l) => (l.kind === "seed" ? { ...l, text: l.text.replace(/ \(with what the other traders bought in the same windows\)/, "") } : l));
+      this.note("removed", "learning from the other traders was removed: its record of what they thought, and every check borrowed from them, were cleared");
+      this.save();
+    }
     // the model is not saved: fit it again from the saved bets
     if (this.seeded) this.train(true);
   }
@@ -220,24 +208,21 @@ export class Insights {
     this.dirty = false;
     if (!this.file) return;
     try {
-      writeAtomic(this.file, JSON.stringify({ version: 1, seeded: this.seeded, buys: this.buys.slice(-BUYS_MAX), blocks: this.blocks.slice(-BLOCKS_MAX), borrowed: [...this.borrowed], loosenedAt: this.loosenedAt, delays: this.delays, log: this.log.slice(-80) } satisfies Saved));
+      writeAtomic(this.file, JSON.stringify({ version: 1, seeded: this.seeded, buys: this.buys.slice(-BUYS_MAX), blocks: this.blocks.slice(-BLOCKS_MAX), loosenedAt: this.loosenedAt, delays: this.delays, log: this.log.slice(-80) } satisfies Saved));
     } catch {}
   }
   private note(kind: LogLine["kind"], text: string) {
     this.log.push({ at: this.now(), kind, text });
     if (this.log.length > 120) this.log.splice(0, this.log.length - 80);
   }
-  peerName(p: string) {
-    return this.names[p] ?? p;
-  }
 
-  /** Start from the trader's settled past bets (oldest first), with what the other traders bought in the same windows. Done once. */
+  /** Start from the trader's settled past bets (oldest first). Done once. */
   seed(buys: BuyRec[]) {
     if (this.seeded) return;
     const have = new Set(this.buys.map((b) => b.id));
     this.buys = [...buys.filter((b) => !have.has(b.id)), ...this.buys].sort((a, b) => a.at - b.at).slice(-BUYS_MAX);
     this.seeded = true;
-    this.note("seed", `read ${buys.length} of its past bets (with what the other traders bought in the same windows)`);
+    this.note("seed", `read ${buys.length} of its past bets`);
     this.learn(true);
     this.save();
   }
@@ -286,55 +271,9 @@ export class Insights {
   }
 
   private learn(first: boolean) {
-    this.decidePeers(first);
     this.decideChecks();
     const settled = this.buys.filter((b) => b.won !== undefined).length;
     if (settled !== this.model.settled && (first || this.now() - this.model.trainedAt > 600_000)) this.train();
-  }
-
-  // ---- 6: the other traders' checks, scored on this trader's own bets
-  peerUnits() {
-    const settled = this.buys.filter((b) => b.won !== undefined && b.peers.length);
-    const total = settled.length;
-    const vals = new Map<string, number[]>();
-    for (const b of settled) {
-      const v = -roiOf(b.won!, b.price); // positive: refusing it would have saved money
-      for (const pv of b.peers) {
-        const units: string[] = [];
-        if (!pv.agree) units.push(`${pv.peer}:any`);
-        if (!pv.agree && pv.step && !STRUCTURAL.has(pv.step)) units.push(`${pv.peer}:${pv.step}`);
-        if (pv.opposite) units.push(`${pv.peer}:opposite`);
-        for (const u of units) (vals.get(u) ?? vals.set(u, []).get(u)!).push(v);
-      }
-    }
-    // a borrowed check keeps being scored on the bets it blocks (positive mean there = it blocked winners)
-    return [...vals.entries()].map(([unit, v]) => {
-      const s = meanSd(v);
-      const blocked = this.blocks.filter((b) => b.step === "peer:" + unit && b.won !== undefined).map((b) => perContract(b.won!, b.price));
-      return { unit, ...s, cover: total ? v.length / total : 0, blocked: meanSd(blocked) };
-    });
-  }
-  unitWords(unit: string) {
-    const [peer, step] = unit.split(":");
-    const who = this.peerName(peer);
-    return step === "any" ? `only buy what ${who} would buy too` : step === "opposite" ? `do not buy what ${who} bets the other way` : `do not buy what ${who} refuses at its "${step}" check`;
-  }
-  private decidePeers(first: boolean) {
-    for (const u of this.peerUnits()) {
-      const words = this.unitWords(u.unit);
-      const facts = `${u.n} of its bets, ${pct(u.cover)} of them; refusing them would have made ${cents(u.mean)} per dollar on average`;
-      if (!this.borrowed.has(u.unit) && u.n >= PEER_MIN && u.mean > 0 && u.t > PEER_T_BORROW && u.cover <= PEER_MAX_COVER) {
-        this.borrowed.add(u.unit);
-        this.note("borrow", `borrowed: ${words} (${facts})`);
-      } else if (this.borrowed.has(u.unit)) {
-        const blockedWinners = u.blocked.n >= PEER_MIN && u.blocked.mean > 0 && u.blocked.t > PEER_T_BORROW;
-        if (blockedWinners || u.t < PEER_T_DROP || u.cover > 0.75) {
-          this.borrowed.delete(u.unit);
-          this.note("drop", `dropped: ${words} (${blockedWinners ? `the ${u.blocked.n} bets it blocked would have made ${cents(u.blocked.mean)} a contract` : facts})`);
-        }
-      }
-    }
-    if (first) for (const u of this.borrowed) if (!this.peerUnits().some((x) => x.unit === u)) this.borrowed.delete(u);
   }
 
   // ---- 1: its own checks, scored on the bets they refused
@@ -346,9 +285,9 @@ export class Insights {
   private decideChecks() {
     if (!this.loosen) return;
     for (const c of this.checkCards()) {
-      if (c.step.startsWith("peer:") || c.step === "model") continue;
+      if (c.step === "model") continue;
       const since = c.n - (this.loosenedAt[c.step] ?? 0);
-      if (since < CHECK_MIN || !(c.mean > 0 && c.t > PEER_T_BORROW)) continue;
+      if (since < CHECK_MIN || !(c.mean > 0 && c.t > T_CLEAR)) continue;
       const what = this.loosen(c.step);
       this.loosenedAt[c.step] = c.n;
       if (what) this.note("loosen", `its "${c.step}" check refused ${c.n} bets that would have made ${cents(c.mean)} a contract on average: ${what}`);
@@ -448,20 +387,16 @@ export class Insights {
   }
 
   status() {
-    const peers = this.peerUnits()
-      .map((u) => ({ unit: u.unit, peer: this.peerName(u.unit.split(":")[0]), step: u.unit.split(":")[1], n: u.n, mean: u.mean, t: u.t, cover: u.cover, borrowed: this.borrowed.has(u.unit), words: this.unitWords(u.unit), blocked: { n: u.blocked.n, mean: u.blocked.mean } }))
-      .sort((a, b) => Number(b.borrowed) - Number(a.borrowed) || b.t - a.t);
     const settled = this.buys.filter((b) => b.won !== undefined).length;
     return {
       name: this.name,
       seeded: this.seeded,
-      bets: { total: this.buys.length, settled, withPeers: this.buys.filter((b) => b.peers.length).length },
-      peers,
+      bets: { total: this.buys.length, settled },
       checks: this.checkCards(),
       model: { active: this.model.active, n: this.model.n, ll: this.model.ll, base: this.model.base, rate: this.model.rate, min: MODEL_MIN, vetoTest: this.model.vetoTest, weights: this.model.w.map((w, i) => ({ name: FEATURE_NAMES[i], w })) },
       stake: this.stakeCards(),
       delays: this.delays,
-      rules: { peerMin: PEER_MIN, peerT: PEER_T_BORROW, peerCover: PEER_MAX_COVER, checkMin: CHECK_MIN, modelMin: MODEL_MIN, stakeMin: STAKE_MIN },
+      rules: { checkMin: CHECK_MIN, modelMin: MODEL_MIN, stakeMin: STAKE_MIN },
       log: this.log.slice(-20).reverse(),
     };
   }

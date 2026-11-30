@@ -230,6 +230,76 @@ function ensureChart() {
   chart = LW.createChart($("#lgc-chart"), { autoSize: true, height: 300, layout: { background: { type: "solid", color: css("--bg") }, textColor: css("--dim"), fontSize: 11 }, grid: { vertLines: { color: "rgba(135,147,160,0.10)" }, horzLines: { color: "rgba(135,147,160,0.14)" } }, rightPriceScale: { borderVisible: false }, timeScale: { borderVisible: false, timeVisible: true, tickMarkFormatter: (t) => etDay.format(new Date(t * 1000)).replace(/:\d\d\s/, " ") }, localization: { priceFormatter: (p) => (p < 0 ? "-$" : "$") + Math.abs(p).toFixed(2), timeFormatter: (t) => etDay.format(new Date(t * 1000)) + " ET" } });
   for (const k of Object.keys(WHO)) lines[k] = chart.addLineSeries({ color: COLORS[k], lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: WHO[k] });
   lines.paper.createPriceLine({ price: 0, color: "rgba(135,147,160,.6)", lineWidth: 1, lineStyle: LW.LineStyle.Dashed, axisLabelVisible: false, title: "" });
+  // hovering a trader's line, or its value tag at the right edge, shows only that trader's line; moving off brings them all back
+  const el = $("#lgc-chart");
+  el.addEventListener("mousemove", (e) => {
+    const r = el.getBoundingClientRect();
+    setFocus(hoverAt(e.clientX - r.left, e.clientY - r.top));
+  });
+  el.addEventListener("mouseleave", () => setFocus(null));
+}
+
+// ---- one trader at a time: the line (or value tag, or name above the chart) under the mouse
+const linePts = {}; // each trader's points as drawn: [{ time, value }]
+let focusK = null;
+/** Show only trader k's line (null: every line). */
+function setFocus(k) {
+  if (k === focusK) return;
+  focusK = k;
+  // the scale stays where it was while one line shows (fitting the chart to that line alone would move it out from under the mouse)
+  if (chart) chart.priceScale("right").applyOptions({ autoScale: !k });
+  for (const [kk, s] of Object.entries(lines)) s.applyOptions({ visible: !k || kk === k });
+  for (const el of document.querySelectorAll("#lgc-legend .lgc-key[data-k]")) el.classList.toggle("dimmed", !!k && el.dataset.k !== k);
+}
+/** Where trader k's line is drawn at pixel x (its height in pixels), or null where it has no line. */
+function lineYAt(k, x) {
+  const pts = linePts[k];
+  const s = lines[k];
+  if (!chart || !s || !pts || !pts.length) return null;
+  const ts = chart.timeScale();
+  const xOf = (i) => ts.timeToCoordinate(pts[i].time);
+  const x0 = xOf(0), x1 = xOf(pts.length - 1);
+  if (x0 === null || x1 === null || x < x0 - 3 || x > x1 + 3) return null;
+  let lo = 0, hi = pts.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    const xm = xOf(mid);
+    if (xm !== null && xm <= x) lo = mid;
+    else hi = mid;
+  }
+  const xa = xOf(lo), xb = xOf(hi);
+  const ya = s.priceToCoordinate(pts[lo].value), yb = s.priceToCoordinate(pts[hi].value);
+  if (ya === null || yb === null || xa === null || xb === null) return null;
+  if (xb === xa || x <= xa) return ya;
+  if (x >= xb) return yb;
+  return ya + ((yb - ya) * (x - xa)) / (xb - xa);
+}
+/** Which trader the mouse is on at (x, y) in the chart: its line within a few pixels, or its value tag on the right-hand scale. */
+function hoverAt(x, y) {
+  if (!chart) return null;
+  const keys = Object.keys(WHO).filter((k) => linePts[k] && linePts[k].length);
+  // the value tags sit along the right edge (each trader's name and last value): over that strip, the tag at the mouse's height wins
+  const W = $("#lgc-chart").clientWidth;
+  if (x > W - 130) {
+    const tags = keys.map((k) => ({ k, y: lines[k].priceToCoordinate(linePts[k][linePts[k].length - 1].value) })).filter((t) => t.y !== null).sort((a, b) => a.y - b.y);
+    for (let i = 1; i < tags.length; i++) if (tags[i].y - tags[i - 1].y < 18) tags[i].y = tags[i - 1].y + 18;
+    let best = null;
+    for (const t of tags) if (Math.abs(t.y - y) <= 10 && (!best || Math.abs(t.y - y) < Math.abs(best.y - y))) best = t;
+    if (best) return best.k;
+    if (x > W - 75) return null; // the price scale itself: no line there
+  }
+  // on the chart: while one line shows, stay on it as long as the mouse follows it; otherwise the nearest line under the mouse
+  const near = (k) => {
+    const ly = lineYAt(k, x);
+    return ly === null ? Infinity : Math.abs(ly - y);
+  };
+  if (focusK && near(focusK) <= 12) return focusK;
+  let best = null, bd = 8;
+  for (const k of keys) {
+    const d = near(k);
+    if (d <= bd) { best = k; bd = d; }
+  }
+  return best;
 }
 async function loadGraph() {
   if (!view.env || document.hidden) return;
@@ -275,10 +345,11 @@ async function loadGraph() {
     }
     pts.sort((a, b) => a.time - b.time);
     if (lines[k]) lines[k].setData(pts);
+    linePts[k] = pts;
     if (pts.length) any = true;
     const end = pts.length ? pts[pts.length - 1].value : null;
     const kind = view.gmode === "tab" ? ` <span class="dim">(${modes[i] === "live" ? "real money" : "paper"})</span>` : "";
-    return `<span class="lgc-key"><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]}${kind} ${end == null ? '<span class="dim">no settled trades</span>' : `<b class="${cls(end)}">${sgn(end)}</b> <span class="dim">${s.summary.trades} trades</span>`}</span>`;
+    return `<span class="lgc-key" data-k="${k}"><i style="background:${COLORS[k]}"></i>${ICON[k]} ${WHO[k]}${kind} ${end == null ? '<span class="dim">no settled trades</span>' : `<b class="${cls(end)}">${sgn(end)}</b> <span class="dim">${s.summary.trades} trades</span>`}</span>`;
   }).join("");
   $("#lgc-legend").innerHTML = legend + (any ? "" : ' <span class="dim">· the lines appear once trades have settled</span>');
   if (chart) chart.timeScale().fitContent();
@@ -372,6 +443,9 @@ document.addEventListener("click", (e) => {
   const d = $("#lgc-tpick");
   if (d && d.open && !d.contains(e.target)) d.open = false;
 });
+// hovering a trader's name above the chart shows only its line too
+$("#lgc-legend").addEventListener("mouseover", (e) => { const k = e.target.closest(".lgc-key[data-k]"); if (k) setFocus(k.dataset.k); });
+$("#lgc-legend").addEventListener("mouseleave", () => setFocus(null));
 setInterval(loadGraph, 15000);
 // right after every 15-minute window closes, look again a few times: the P&L settles each trade from the bot's own feed within seconds of the close
 function afterClose() {

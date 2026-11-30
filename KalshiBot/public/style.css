@@ -744,3 +744,7 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .ln-t th, .ln-t td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .ln-t tr.on td { background: var(--card2); }
 .ln-log { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 3px; }
+
+/* P&L graph: while one trader's line is shown on its own, the other names above the chart fade */
+.lgc-key { cursor: default; transition: opacity 0.12s; }
+.lgc-key.dimmed { opacity: 0.35; }
