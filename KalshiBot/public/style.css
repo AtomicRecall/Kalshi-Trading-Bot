@@ -732,9 +732,9 @@ html.waiting, html.waiting * { cursor: progress !important; }
 .hd-clockcol .lgc-total #lgc-tmain { cursor: pointer; }
 @media (max-width: 640px) { .hd-clockcol { width: 100%; } .hd-clockcol .lgc-total { width: auto; } }
 .top > .brand { align-items: flex-start; }
-.hd-rightstack { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
-.hd-btnrow { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
-.hd-rightstack > .meta { justify-content: flex-end; font-weight: 400; font-size: 13px; }
+.hd-rightstack { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.hd-btnrow { display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center; gap: 6px; }
+.hd-rightstack > .meta { justify-content: flex-start; font-weight: 400; font-size: 13px; }
 @media (max-width: 640px) { .hd-rightstack { align-items: flex-start; } .hd-btnrow, .hd-rightstack > .meta { justify-content: flex-start; } }
 
 /* a trader's "How it learns" panel */
@@ -748,3 +748,25 @@ html.waiting, html.waiting * { cursor: progress !important; }
 /* P&L graph: while one trader's line is shown on its own, the other names above the chart fade */
 .lgc-key { cursor: default; transition: opacity 0.12s; }
 .lgc-key.dimmed { opacity: 0.35; }
+
+/* P&L graph: the details of the window under the mouse */
+.lgc-chartwrap { position: relative; }
+.lgc-tip { position: absolute; z-index: 6; pointer-events: none; max-width: min(760px, 95%); padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); }
+.lgc-tip[hidden] { display: none; }
+.lgc-tip-h { font-size: 12px; margin-bottom: 4px; }
+.lgc-tip table { border-collapse: collapse; }
+.lgc-tip td { padding: 2px 8px 2px 0; white-space: nowrap; }
+.lgc-tip td i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
+.lgc-tip .lgc-real { font-size: 9.5px; color: var(--real); }
+
+/* trades that open their journal entry, and the entry they open */
+tr.bt-jl, tr.pr-jl { cursor: pointer; }
+tr.bt-jl:hover td, tr.pr-jl:hover td { background: var(--card2); }
+.lesson.jn-focus { outline: 2px solid var(--blue); outline-offset: 2px; transition: outline-color 0.4s; }
+
+/* a decision of the picked trader */
+.toast.dec { border-left-color: var(--dim); }
+.toast.dec.dec-buy { border-left-color: var(--blue); }
+.toast.dec.dec-hold { border-left-color: var(--green); }
+.toast.dec .dec-word { letter-spacing: 0.04em; }
+.toast.dec.dec-buy .dec-word { color: var(--blue); }

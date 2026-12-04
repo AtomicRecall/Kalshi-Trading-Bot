@@ -25,8 +25,28 @@ const pool = new TrainerPool(Number(env("TRAIN_THREADS", "2")));
 function build(envName: "demo" | "prod", apiOverride?: string): Runtime {
   const r = resolveApiBase(envName, apiOverride);
   const dataDir = env("DATA_DIR", r.env === "demo" ? join(ROOT, "data") : join(ROOT, "data", r.env));
-  return new Runtime({ envName: r.env, apiBase: r.apiBase, dataDir, pool });
+  const rt = new Runtime({ envName: r.env, apiBase: r.apiBase, dataDir, pool });
+  // the price feeds are restarted during a Kalshi outage only while a browser tab is open (closing the tab is what stops the bot)
+  rt.hasTab = () => pages.open() > 0;
+  return rt;
 }
+
+// The safety net: a request to Kalshi that fails while it is down (or any other slip in a background task) is written to this window and the bot
+// keeps running; it never takes the server down with it. Only a flood of unexpected errors makes it exit, and then it is started again (supervise.ts).
+const slips: number[] = [];
+process.on("unhandledRejection", (e) => {
+  console.error("[kept running] a background task failed:", e instanceof Error ? e.message : e);
+});
+process.on("uncaughtException", (e) => {
+  console.error("[kept running] unexpected error:", e instanceof Error ? e.stack ?? e.message : e);
+  const now = Date.now();
+  while (slips.length && now - slips[0] > 60_000) slips.shift();
+  slips.push(now);
+  if (slips.length > 20) {
+    console.error("Over 20 unexpected errors in a minute: restarting the server.");
+    process.exit(1);
+  }
+});
 
 // Starts on the REAL Kalshi unless KALSHI_ENV=demo (trading still starts OFF, with no API key). The header switch changes this at runtime, no restart needed.
 const startEnv = startEnvFor(process.env);
@@ -386,3 +406,9 @@ process.on("SIGINT", () => shutdown("Stopped."));
 process.on("SIGHUP", () => shutdown("Its window was closed: stopped."));
 process.on("SIGTERM", () => shutdown("Stopped."));
 pages.onLastClosed = () => shutdown("The last browser tab was closed: the bot stopped. (Start it again with Start Kalshi Bot or npm start.)");
+// started again after a crash (supervise.ts): the open tab reconnects by itself; if none does within 2 minutes, the tab was closed meanwhile, so stop
+if (env("RESTARTED", "") && pages.autoExit) {
+  setTimeout(() => {
+    if (pages.open() === 0) shutdown("No browser tab came back after the restart (it was closed): the bot stopped.");
+  }, 120_000);
+}

@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Live Kalshi BTC chart mirror and pattern/probability analyzer (analysis only, never trades).",
   "scripts": {
-    "start": "node src/server/index.ts",
+    "start": "node src/server/supervise.ts",
     "test": "node --test --test-reporter=spec test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "probe": "node src/probe.ts"

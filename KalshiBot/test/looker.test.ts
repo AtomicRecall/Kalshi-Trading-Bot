@@ -141,3 +141,45 @@ test("scorecard arithmetic: what the cheap side's price needs and what betting t
   assert.ok(Math.abs(j.needs! - (0.2 + fee)) < 1e-9);
   assert.ok(Math.abs(j.perContract! - ((0.8 - 3 * 0.2) / 4 - fee)) < 1e-9);
 });
+
+test("The Looker's take-profit: when the cheap side's bid climbs to its target, it sells and banks the gain", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "looker-tp-"));
+  try {
+    const openMs = T0;
+    let now = openMs + 840_000; // 60 s left
+    const obs: { t: number; v: number }[] = [];
+    for (let t = openMs - 1_900_000; t <= now; t += 1000) {
+      const wob = Math.sin(t / 7000) * 0.5;
+      obs.push({ t, v: t < openMs ? 100 + wob : t < now - 60_000 ? 104 + wob * 0.2 : 104 - (2 * (t - (now - 60_000))) / 60_000 });
+    }
+    const series = { slice: (a: number, b: number) => obs.filter((o) => o.t >= a && o.t <= b), lastT: now };
+    const book = { yesBids: [{ price: 0.83, size: 500 }], noBids: [{ price: 0.16, size: 500 }], fetchedAt: now }; // YES looks safe at 84¢, NO costs 17¢
+    const asset = {
+      engine: { signal: { lean: "UP", side: "YES", p: 0.97, headline: "UP / YES", detail: [], secondsToClose: 60, sd: 1, edge: null }, contract: { market: { ticker: "KXBTC15M-LOOK", openTime: new Date(openMs).toISOString(), closeTime: new Date(openMs + 900_000).toISOString(), strike: 100 } } },
+      collector: { bookFor: (t: string) => (t === "KXBTC15M-LOOK" ? book : null), series },
+    } as any;
+    const brain = new LookerBrain(null);
+    brain.seeded = true;
+    brain.open.snapback = true;
+    const tr = new Trader({ getAsset: () => asset, listAssets: () => ["BTC"], env: "demo", logPath: join(dir, "a.jsonl"), sniperJournalPath: join(dir, "a-j.json"), now: () => now, sniper: "looker", looker: brain, takeProfit: true, takeProfitPath: join(dir, "tp.json") });
+    tr.setMode("paper");
+    await tr.tick();
+    assert.equal(tr.log.length, 1);
+    assert.equal(tr.log[0].side, "NO");
+    const entry = tr.log[0].avgPrice!;
+    assert.match(tr.log[0].note, /take-profit/); // the buy has one
+    assert.equal(tr.tp!.levelCents(), 20);
+    // the turn comes: NO's bid climbs past the price paid + 20¢
+    now += 10_000;
+    book.yesBids = [{ price: 0.5, size: 500 }];
+    book.noBids = [{ price: Math.round((entry + 0.25) * 100) / 100, size: 500 }];
+    book.fetchedAt = now;
+    await tr.tick();
+    assert.equal(tr.sells.length, 1);
+    assert.match(tr.sells[0].reason, /^take-profit/);
+    assert.ok(tr.sells[0].price >= entry + 0.2 - 1e-9);
+    assert.ok(tr.sells[0].pnlUsd! > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

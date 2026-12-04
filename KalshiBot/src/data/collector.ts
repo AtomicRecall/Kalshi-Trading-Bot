@@ -105,7 +105,30 @@ export class Collector extends EventEmitter {
     this.loopBook();
   }
 
+  /**
+   * Start over after an outage: the polling loops again from scratch (no waiting out the back-off), the gap filled from history; the data already
+   * in memory is kept. A loop still waiting on an old request ends quietly (the generation it belongs to is over).
+   */
+  async restart(): Promise<void> {
+    this.stop();
+    this.running = true;
+    this.failStreak = 0;
+    this.inflight = false;
+    this.note("start", "collector restarted after an outage");
+    const g = this.gen;
+    await this.refreshMarket().catch((e) => this.recordError(e));
+    await this.backfill().catch((e) => this.recordError(e));
+    if (!this.running || g !== this.gen) return;
+    this.loopPoll();
+    this.loopMarket();
+    this.loopBook();
+  }
+
+  /** Bumped by every stop: a loop from an earlier run does not schedule itself again. */
+  private gen = 0;
+
   stop(): void {
+    this.gen++;
     this.running = false;
     if (this.timer) clearTimeout(this.timer);
     if (this.marketTimer) clearTimeout(this.marketTimer);
@@ -221,21 +244,25 @@ export class Collector extends EventEmitter {
   /** While cfg.bookPollMs is set, keep the order book that fresh between the market polls. */
   private loopBook(): void {
     if (!this.running) return;
+    const g = this.gen;
     this.bookTimer = setTimeout(async () => {
       const every = this.cfg.bookPollMs;
       if (every && (!this.book || Date.now() - this.book.fetchedAt >= every)) await this.refreshBook().catch(() => false);
+      if (g !== this.gen) return;
       this.loopBook();
     }, 1000);
   }
 
   private loopMarket(): void {
     if (!this.running) return;
+    const g = this.gen;
     this.marketTimer = setTimeout(async () => {
       try {
         await this.refreshMarket();
       } catch (e) {
         this.recordError(e);
       }
+      if (g !== this.gen) return;
       this.loopMarket();
     }, this.cfg.marketPollMs);
   }
@@ -294,6 +321,7 @@ export class Collector extends EventEmitter {
   private loopPoll(): void {
     if (!this.running) return;
     const delay = this.failStreak ? Math.min(60_000, this.cfg.pollMs * 2 ** Math.min(this.failStreak, 5)) : this.cfg.pollMs;
+    const g = this.gen;
     this.timer = setTimeout(async () => {
       // the next poll is always scheduled, whatever happens in this one (an error anywhere here used to stop the coin's feed for good: "STALE")
       let guard: ReturnType<typeof setTimeout> | undefined;
@@ -309,7 +337,7 @@ export class Collector extends EventEmitter {
         this.recordError(e);
       } finally {
         clearTimeout(guard);
-        this.loopPoll();
+        if (g === this.gen) this.loopPoll();
       }
     }, delay);
   }

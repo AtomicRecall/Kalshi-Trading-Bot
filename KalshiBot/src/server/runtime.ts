@@ -103,6 +103,12 @@ export class Runtime {
   private stopped = false;
   /** Every coin has loaded its observations (the launcher opens the browser only then). */
   allReady = false;
+  /** Whether a browser tab is open (set by the server): the feeds are only restarted for a tab that is still watching. */
+  hasTab: () => boolean = () => true;
+  /** Kalshi outage: since when no coin's feed has worked, when the feeds were last restarted, and how many times in this outage. */
+  private outSince: number | null = null;
+  private lastFeedRestart = 0;
+  private feedRestarts = 0;
   private sockets = new Set<ServerResponse>();
   private results = new Map<string, { result: "yes" | "no" | null; last: number }>();
   private resultsInflight = 0;
@@ -201,7 +207,7 @@ export class Runtime {
     this.lookerBrain.seed(this.snaps.all());
     const lookerSettings = join(o.dataDir, "looker-settings.json");
     const lookerNew = !existsSync(lookerSettings);
-    this.looker = new Trader({ ...common(), paperStartUsd: () => this.startFor("looker"), insightsPath: join(o.dataDir, "insights-looker.json"), insightsName: "looker", dipGuard: false, sniper: "looker", looker: this.lookerBrain, paperSince: () => this.resets.looker, paperAccount: () => this.paperAcct(this.lookerLedger), liveAccount: () => this.lookerLedger.account("live"), logPath: join(o.dataDir, "trades-looker.jsonl"), settingsPath: lookerSettings, sniperJournalPath: join(o.dataDir, "lookerjournal.json"), warnGatePath: join(o.dataDir, "warngate-looker.json") });
+    this.looker = new Trader({ ...common(), takeProfit: true, takeProfitPath: join(o.dataDir, "takeprofit-looker.json"), paperStartUsd: () => this.startFor("looker"), insightsPath: join(o.dataDir, "insights-looker.json"), insightsName: "looker", dipGuard: false, sniper: "looker", looker: this.lookerBrain, paperSince: () => this.resets.looker, paperAccount: () => this.paperAcct(this.lookerLedger), liveAccount: () => this.lookerLedger.account("live"), logPath: join(o.dataDir, "trades-looker.jsonl"), settingsPath: lookerSettings, sniperJournalPath: join(o.dataDir, "lookerjournal.json"), warnGatePath: join(o.dataDir, "warngate-looker.json") });
     // its bets are cheap and meant to be held to the end: no stop-loss unless you switch it on
     if (lookerNew) this.looker.setStopLoss(false);
     // every trader's P&L settles a window from the bot's own price feed the moment it closes; Kalshi's official result replaces it when published
@@ -548,6 +554,7 @@ export class Runtime {
   /** Heartbeat doubles as the staleness clock: the UI must not show "live" when observations stopped. */
   private heartbeat() {
     this.retune();
+    this.outageWatch();
     for (const L of [this.ledger, this.sniperLedger, this.sniper2Ledger, this.spicyLedger, this.gamblerLedger, this.lookerLedger]) L.estimateTick();
     for (const t of [this.sniper, this.sniper2, this.spicy, this.gambler, this.looker]) if (t.client && !this.trader.client) t.setClient(null); // key forgotten: every real-money trader stops with it
     for (const rt of this.rts.values()) {
@@ -669,6 +676,31 @@ export class Runtime {
     }
   }
 
+  /**
+   * When Kalshi stops answering (every coin's feed disconnected or stale) for 45 s while a browser tab is open, restart the price feeds, and again
+   * every 45 s until data flows again. The traders, their positions and settings are untouched; only the feeds start over (and fill the gap).
+   */
+  private outageWatch(now = Date.now()) {
+    const rts = [...this.rts.values()].filter((r) => r.ready);
+    if (!rts.length || this.stopped) return;
+    const out = rts.every((r) => r.collector.state === "disconnected" || r.collector.state === "stale");
+    if (!out) {
+      if (this.outSince !== null) console.log(`[${this.envName}] Kalshi is answering again: data is flowing (${this.feedRestarts} feed restart${this.feedRestarts === 1 ? "" : "s"}).`);
+      this.outSince = null;
+      this.feedRestarts = 0;
+      return;
+    }
+    if (this.outSince === null) {
+      this.outSince = now;
+      console.log(`[${this.envName}] Kalshi stopped answering (${rts[0].collector.lastError ?? "no new data"}): waiting a little before restarting the price feeds.`);
+    }
+    if (!this.hasTab() || now - this.outSince < 45_000 || now - this.lastFeedRestart < 45_000) return;
+    this.lastFeedRestart = now;
+    this.feedRestarts++;
+    console.log(`[${this.envName}] Kalshi has not answered for ${Math.round((now - this.outSince) / 1000)} s: restarting the price feeds (attempt ${this.feedRestarts}).`);
+    for (const r of rts) void r.collector.restart().catch((e) => console.error(`[${this.envName}:${r.symbol}] feed restart failed:`, e instanceof Error ? e.message : e));
+  }
+
   /** The P&L's instant settlement of a closed window: our own feed's result when it is clear (too close to call: null, wait for Kalshi). */
   private estimateResult(ticker: string, closeMs: number): "yes" | "no" | null {
     const official = this.results.get(ticker)?.result;
@@ -783,7 +815,7 @@ export class Runtime {
     if (p === "/api/algo/journal") {
       const a = this.algo(url.searchParams.get("which") ?? "sniper");
       if (!a || a.trader === this.trader) return json({ error: "no journal for this trader" }, 404), true;
-      const sj = a.trader.snj.snapshot();
+      const sj = a.trader.snj.snapshot(Number(url.searchParams.get("n")) || 30);
       // a trader with a take-profit (Spicy Sniper): each trade also carries the take-profit part of "what to think about next time"
       const tp = a.trader.tp;
       const withLesson = (e: (typeof sj.entries)[number]) => {
@@ -844,7 +876,7 @@ export class Runtime {
         ["sniper", "Sniper", this.sniper],
         ["sniper2", "Sniper 2", this.sniper2],
         ["spicy", "Spicy Sniper", this.spicy],
-                  ["gambler", "Default Gambler", this.gambler, this.looker],
+                  ["gambler", "Default Gambler", this.gambler],
         ["looker", "The Looker", this.looker],
       ] as const;
       const rows: Record<string, unknown>[] = [];
@@ -867,7 +899,7 @@ export class Runtime {
           ["sniper", "Sniper", this.sniper],
           ["sniper2", "Sniper 2", this.sniper2],
           ["spicy", "Spicy Sniper", this.spicy],
-                    ["gambler", "Default Gambler", this.gambler, this.looker],
+                    ["gambler", "Default Gambler", this.gambler],
         ["looker", "The Looker", this.looker],
         ] as const
       ).filter(([k]) => which === "all" || which === k);
@@ -903,7 +935,7 @@ export class Runtime {
           ["sniper", "Sniper", this.sniper],
           ["sniper2", "Sniper 2", this.sniper2],
           ["spicy", "Spicy Sniper", this.spicy],
-                    ["gambler", "Default Gambler", this.gambler, this.looker],
+                    ["gambler", "Default Gambler", this.gambler],
         ["looker", "The Looker", this.looker],
         ] as const
       ).map(([key, name, t]) => {
@@ -931,7 +963,7 @@ export class Runtime {
     if (p === "/api/learning/state") {
       // Default's learning record, or (?which=gambler) Default Gambler's journal
       const gj = url.searchParams.get("which") === "gambler";
-      const sm = (gj ? this.gamblerJournal : this.learner).summary();
+      const sm = (gj ? this.gamblerJournal : this.learner).summary(Number(url.searchParams.get("n")) || 40);
       const led = new Map((gj ? this.gamblerLedger : this.ledger).entries().map((e) => [e.id, e] as const));
       const c2 = (x: number) => `${Math.round(x * 100)}¢`;
       const m2 = (x: number) => `${x < 0 ? "-" : "+"}$${Math.abs(x).toFixed(2)}`;

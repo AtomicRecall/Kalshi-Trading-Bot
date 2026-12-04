@@ -317,6 +317,7 @@ const ABOUT = {
 <li>Signs of a turn it watches for: the coin snapping back toward the line in the last minute; turning back in the last 30 seconds while other coins had run the same way; turning back after a sharp run its way.</li>
 <li>When a sign shows up, it buys the cheap side: a small stake (1% of its account at Cautious, 2% at Balanced, 3% at Aggressive), held to the end. Most of these bets lose; one that wins pays several times its cost.</li>
 <li>It only bets on a sign while that sign has been paying: each sign keeps a scorecard of every setup it fired on (bought or only watched), started from the chart snapshots of every past buy of the other traders, and it stops betting a sign whose scorecard turns bad.</li>
+<li>Every buy gets a take-profit: when the cheap side's bid climbs to a target above the price paid (5-60¢, it starts at 20¢: a 15¢ buy sells at 35¢), it sells and banks the gain before the turn can fade. The target is learned by replaying each buy at other targets, and moves up where holding to the end paid more.</li>
 <li>No stop-loss unless you switch one on: a turn usually comes in the last seconds.</li></ul>`,
 };
 
@@ -465,7 +466,7 @@ function render() {
     const done = t.entries.filter((e) => e.result);
     const recent = done.length ? '<div class="dim small" style="margin-top:6px">Every watched buy (' + done.length + ' finished, newest first; scroll for more):</div><div class="hd-scroll tp-recent">' + done.map(rowOf).join("") + "</div>" : "";
     setHtml($("#tp-live"),
-      '<div>Right now: <b class="tp-now">+' + lv + "¢</b> above the price paid " + (t.params.on ? (t.params.auto ? '<span class="dim">(learned automatically; started at +' + t.defaults.learnedCents + "¢, learned value is +" + t.params.learnedCents + "¢)</span>" : '<span class="dim">(your own value; the learned one is +' + t.params.learnedCents + "¢)</span>") : '<b class="down">(take-profit is OFF)</b>') + (R.clamp ? (" · a 90¢ buy sells at <b>" + Math.min(capC, 90 + lv) + "¢</b>, a 96¢ buy at <b>" + Math.min(capC, 96 + lv) + "¢</b>.</div>") : ' · a 60¢ buy would sell at <b>' + Math.min(99, 60 + lv) + "¢</b>, a 90¢ buy has no room for one.</div>") +
+      '<div>Right now: <b class="tp-now">+' + lv + "¢</b> above the price paid " + (t.params.on ? (t.params.auto ? '<span class="dim">(learned automatically; started at +' + t.defaults.learnedCents + "¢, learned value is +" + t.params.learnedCents + "¢)</span>" : '<span class="dim">(your own value; the learned one is +' + t.params.learnedCents + "¢)</span>") : '<b class="down">(take-profit is OFF)</b>') + (R.clamp ? (who === "looker" ? " · a 10¢ buy sells at <b>" + Math.min(capC, 10 + lv) + "¢</b>, a 20¢ buy at <b>" + Math.min(capC, 20 + lv) + "¢</b>, a 30¢ buy at <b>" + Math.min(capC, 30 + lv) + "¢</b>.</div>" : " · a 90¢ buy sells at <b>" + Math.min(capC, 90 + lv) + "¢</b>, a 96¢ buy at <b>" + Math.min(capC, 96 + lv) + "¢</b>.</div>") : ' · a 60¢ buy would sell at <b>' + Math.min(99, 60 + lv) + "¢</b>, a 90¢ buy has no room for one.</div>") +
       '<div class="dim">' + (t.learning.trades >= t.learning.needs ? "Learning from the last " + t.learning.trades + " watched buys: average profit per contract if each had sold at that target (after fees):" : "Watched " + t.summary.watched + " buys, " + t.summary.reviewed + " finished. It starts adjusting after " + t.learning.needs + " finished buys; until then it uses +" + t.defaults.learnedCents + "¢.") + "</div>" + bars +
       (t.learning.holdAvgCents != null ? '<div class="dim">Holding every one to the end: ' + (t.learning.holdAvgCents >= 0 ? "+" : "") + t.learning.holdAvgCents.toFixed(1) + "¢ a contract.</div>" : "") +
       (t.log.length ? '<div class="small">Latest changes: ' + t.log.slice(0, 3).map((x) => "+" + x.from + "→+" + x.to + "¢ (" + esc(x.why) + ")").join(" · ") + "</div>" : "") + recent);
@@ -551,7 +552,7 @@ function renderPaper() {
   }
   const t = b ? b.all : { trades: 0, pnlUsd: 0, wins: 0, losses: 0, open: 0, pending: 0, winRate: null };
   const today = b ? b.today.pnlUsd : 0;
-  const rowOf = (e) => `<tr><td class="mono">${etTime.format(new Date(e.at))}</td><td><b>${esc(e.asset)}</b></td><td class="${e.side === "YES" ? "up" : "down"}">${e.side} ×${e.contracts} @ ${Math.round(e.avgPrice * 100)}¢</td><td class="num">${usd(e.costUsd)}<div class="dim small">+${usd(e.feeUsd)} fee</div></td><td>${paperBadge(e)}${e.sold ? `<div class="dim small">${soldLabel(e.sold.reason)} at ${Math.round(e.sold.price * 100)}¢</div>` : e.result ? `<div class="dim small">ended ${e.result.toUpperCase()}</div>` : ""}</td><td class="num"><b class="${e.pnlUsd > 0 ? "up" : e.pnlUsd < 0 ? "down" : "dim"}">${e.pnlUsd == null ? "" : (e.pnlUsd > 0 ? "+" : "") + usd(e.pnlUsd)}</b></td><td>${copyBtn({ who, mode: e.mode, ticker: e.ticker, side: e.side, contracts: e.contracts, at: e.at, closeMs: e.closeMs })}</td></tr>`;
+  const rowOf = (e) => `<tr class="pr-jl" data-jm="${esc(e.mode)}" data-jt="${esc(e.ticker)}" data-ja="${e.at}" title="Open this trade's journal entry"><td class="mono">${etTime.format(new Date(e.at))}</td><td><b>${esc(e.asset)}</b></td><td class="${e.side === "YES" ? "up" : "down"}">${e.side} ×${e.contracts} @ ${Math.round(e.avgPrice * 100)}¢</td><td class="num">${usd(e.costUsd)}<div class="dim small">+${usd(e.feeUsd)} fee</div></td><td>${paperBadge(e)}${e.sold ? `<div class="dim small">${soldLabel(e.sold.reason)} at ${Math.round(e.sold.price * 100)}¢</div>` : e.result ? `<div class="dim small">ended ${e.result.toUpperCase()}</div>` : ""}</td><td class="num"><b class="${e.pnlUsd > 0 ? "up" : e.pnlUsd < 0 ? "down" : "dim"}">${e.pnlUsd == null ? "" : (e.pnlUsd > 0 ? "+" : "") + usd(e.pnlUsd)}</b></td><td>${copyBtn({ who, mode: e.mode, ticker: e.ticker, side: e.side, contracts: e.contracts, at: e.at, closeMs: e.closeMs })}</td></tr>`;
   const WIN = 900000;
   // the market's own close, also for a trade sold early (its closeMs is the sale time, which would put it in a window of its own)
   const winOf = (e) => (Number.isFinite(e.windowCloseMs) ? e.windowCloseMs : (Math.floor(e.at / WIN) + 1) * WIN);
@@ -580,6 +581,12 @@ function renderPaper() {
   if (link) link.onclick = (e) => { e.preventDefault(); document.getElementById("tr-ledger")?.scrollIntoView({ behavior: "smooth" }); };
 }
 paperBox.addEventListener("click", (e) => {
+  // a trade: open its journal entry (not when the click was on a button in the row)
+  const tr = e.target.closest("tr.pr-jl");
+  if (tr && !e.target.closest("button, a")) {
+    window.dispatchEvent(new CustomEvent("openjournal", { detail: { who, mode: tr.dataset.jm, ticker: tr.dataset.jt, at: Number(tr.dataset.ja) } }));
+    return;
+  }
   const b = e.target.closest("button[data-sec]");
   if (!b) return;
   secPick[who] = { sec: b.dataset.sec, mode: S[who] ? S[who].mode : "off" };

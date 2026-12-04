@@ -10,7 +10,7 @@ import { TradeClient, TradeError, type AccountSnapshot, CRYPTO_SHARD } from "./t
 import { orderFee } from "../kalshi/fees.ts";
 import { settlementPrice, tradeProfit } from "../ledger/profit.ts";
 import { SniperJournal, type SniperCheck } from "./sniperjournal.ts";
-import { TakeProfit, PAPER_TP, SPICY_TP } from "./takeprofit.ts";
+import { TakeProfit, PAPER_TP, SPICY_TP, LOOKER_TP } from "./takeprofit.ts";
 import { WarnGate, LATE_SECS, HIGH_PRICE, judge } from "./warngate.ts";
 import { signAt, minuteMove, SHARP_SD, BROAD_MIN } from "../analysis/snapshots.ts";
 import { windowGate } from "../windowclock.ts";
@@ -389,7 +389,7 @@ export class Trader {
 
   constructor(deps: TraderDeps) {
     this.deps = deps;
-    const tpRules = deps.sniper === "spicy" ? SPICY_TP : !deps.sniper ? PAPER_TP : null;
+    const tpRules = deps.sniper === "spicy" ? SPICY_TP : deps.sniper === "looker" ? LOOKER_TP : !deps.sniper ? PAPER_TP : null;
     this.tp = deps.takeProfit && tpRules ? new TakeProfit(deps.takeProfitPath ?? null, () => this.now(), tpRules) : null;
     this.snj = new SniperJournal(deps.sniperJournalPath ?? null, () => this.now(), deps.sniper === "sniper2" ? "sniper2" : deps.sniper === "looker" ? "looker" : "sniper");
     if (deps.sniper === "spicy") this.snj.capP = SPICY_CONF;
@@ -870,7 +870,7 @@ export class Trader {
       { name: "the bet", ok: true, detail: `${side} at ${c(ask)}: wins ${c(1 - ask)} a contract if the turn comes, loses ${c(ask)} if not` },
       { name: "profit possible after the fee", ok: true, detail: `+${((1 - ask - fee) * 100).toFixed(1)}¢ a contract if the turn comes` },
     ];
-    const reason = `THE LOOKER: ${fav} looks safe at ${c(favAsk)} with ${Math.round(secs)}s left, but ${open.map((s) => s.words(f)).join(", and ")}. Betting on the turn: ${side} at ${c(ask)} (wins ${c(1 - ask)}, risks ${c(ask)}). Scorecard: ${L.words(ids[0])}. Stake ${spend.toFixed(2)}, ${Math.round(share * 100)}% of its account, held to the end.`;
+    const reason = `THE LOOKER: ${fav} looks safe at ${c(favAsk)} with ${Math.round(secs)}s left, but ${open.map((s) => s.words(f)).join(", and ")}. Betting on the turn: ${side} at ${c(ask)} (wins ${c(1 - ask)}, risks ${c(ask)}). Scorecard: ${L.words(ids[0])}. Stake ${spend.toFixed(2)}, ${Math.round(share * 100)}% of its account, ${this.tp && this.tp.params.on ? `with a take-profit ${this.tp.levelCents()}¢ above the price paid (or held to the end)` : "held to the end"}.`;
     this.queueSniper(rows, queue, { symbol, m, book, ask, side, n, spend, pSide, pUse, secs, sig, note0, closeMs, reason, checks, stopBid: 0.01, strike: m.strike ?? 0, tightest: 0, fav: sig.favSigma ?? null, noThesis: true });
   }
 

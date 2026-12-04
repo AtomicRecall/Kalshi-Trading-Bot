@@ -156,6 +156,7 @@ function toast(r) {
 
 function showToast(r, ms) {
   if (r.kind === "fold") return showFold(r.rows, ms);
+  if (r.kind === "decision") return showDecision(r, ms);
   if (r.kind === "finished") return showFinished(r, ms);
   const real = r.mode !== "paper";
   const sell = r.kind === "sell";
@@ -205,6 +206,28 @@ function showFinished(r, ms) {
   setTimeout(close, Math.max(ms, 10_000)); // a result stays a little longer than a fill
 }
 
+/** A decision of the picked trader: what it decided about one coin, at which step, and why. */
+const DEC_WORDS = { "will-buy": ["BUY", "buy"], ordering: ["BUY", "buy"], cooling: ["BUY (paced)", "buy"], "at-target": ["HOLDING", "hold"], blocked: ["NOT NOW", "no"], "no-call": ["NO CALL", "no"], waiting: ["WAITING", "wait"] };
+function showDecision(r, ms) {
+  const el = document.createElement("div");
+  const [word, kind] = DEC_WORDS[r.state] || [String(r.state || "").toUpperCase(), "no"];
+  el.className = "toast dec dec-" + kind;
+  el.title = "Click to close";
+  const step = r.stepLabel ? `<div class="dim small">${r.step === "buy" ? "Through every check" : "Stopped at: " + esc(r.stepLabel)}</div>` : "";
+  const side = r.side ? ` <span class="${r.side === "YES" ? "up" : "down"}">${esc(r.side)}</span>` : "";
+  const sure = r.winProb != null ? ` <span class="dim">${Math.round(r.winProb * 100)}% sure</span>` : "";
+  const reason = String(r.reason || "");
+  el.innerHTML =
+    `<div class="toast-h">🧠 <b>${esc(LABEL[r.bot] || r.botName || r.bot)}</b> decided · <b>${esc(r.asset)}</b>${side}${sure}</div>` +
+    `<div><b class="dec-word">${word}</b></div>` + step +
+    `<div class="small">${esc(reason.length > 170 ? reason.slice(0, 167) + "…" : reason)}</div>`;
+  const close = () => { el.classList.add("out"); setTimeout(() => el.remove(), 300); };
+  el.addEventListener("click", close);
+  box.prepend(el);
+  while (box.children.length > 6) box.lastElementChild.remove();
+  setTimeout(close, ms);
+}
+
 /** One pop-up for the rest of a burst: how many fills and sales, by whom. */
 function showFold(rows, ms) {
   const el = document.createElement("div");
@@ -216,10 +239,11 @@ function showFold(rows, ms) {
   const buys = rows.filter((r) => r.kind === "buy").length;
   const fins = rows.filter((r) => r.kind === "finished");
   if (fins.length) finShown(fins);
-  const sells = rows.length - buys - fins.length;
+  const decs = rows.filter((r) => r.kind === "decision").length;
+  const sells = rows.length - buys - fins.length - decs;
   const wonN = fins.filter((r) => r.won).length;
   const net = fins.reduce((a, r) => a + r.pnlUsd, 0);
-  const what = [buys ? `${buys} more fill${buys === 1 ? "" : "s"}` : "", sells ? `${sells} more sale${sells === 1 ? "" : "s"}` : "", fins.length ? `${fins.length} more finished (${wonN} won, ${fins.length - wonN} lost, ${sgn(net)})` : ""].filter(Boolean).join(" and ");
+  const what = [buys ? `${buys} more fill${buys === 1 ? "" : "s"}` : "", sells ? `${sells} more sale${sells === 1 ? "" : "s"}` : "", fins.length ? `${fins.length} more finished (${wonN} won, ${fins.length - wonN} lost, ${sgn(net)})` : "", decs ? `${decs} more decision${decs === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ");
   el.innerHTML = `<div class="toast-h"><b>… and ${what}</b></div><div class="dim small">${Object.entries(by).map(([k, n]) => `${esc(LABEL[k] || k)} ${n}`).join(" · ")}</div><div class="dim small">every trade is in each trader's tab and journal</div>`;
   const close = () => { el.classList.add("out"); setTimeout(() => el.remove(), 300); };
   el.addEventListener("click", close);
@@ -266,6 +290,36 @@ const pollFinished = () => getJson("/api/positions/finished").then((j) => {
 }).catch(() => {});
 pollFinished();
 setInterval(pollFinished, 3000);
+
+// decisions: every new decision of the trader whose tab is picked (one already made when the page opened, or before the trader was picked, does not pop up)
+let decWho = (() => { try { return sessionStorage.getItem("hdWho") || "paper"; } catch { return "paper"; } })();
+let decLast = null; // the newest decision id seen for decWho (null: not read yet)
+let decBusy = false;
+const pollDecisions = () => {
+  if (decBusy || document.hidden) return;
+  decBusy = true;
+  const k = decWho;
+  getJson("/api/bots/decisions?which=" + encodeURIComponent(k) + "&outcome=all&limit=80").then((j) => {
+    if (k !== decWho) return;
+    const steps = Object.fromEntries(((j.trees && j.trees[k]) || []).map((s) => [s.id, s.label]));
+    const rows = (j.rows || []).filter((r) => r.kind === "decision" && typeof r.id === "number").sort((a, b) => a.id - b.id);
+    const top = rows.length ? rows[rows.length - 1].id : 0;
+    if (decLast === null) { decLast = top; return; }
+    for (const r of rows) if (r.id > decLast) enqueue({ ...r, kind: "decision", stepLabel: r.step ? steps[r.step] || r.step : "" });
+    decLast = Math.max(decLast, top);
+  }).catch(() => {}).finally(() => { decBusy = false; });
+};
+// another trader picked: its decisions from now on
+window.addEventListener("traderfocus", (e) => {
+  const w = e.detail && e.detail.who;
+  if (!w || w === decWho) return;
+  decWho = w;
+  decLast = null;
+  for (let i = queue.length - 1; i >= 0; i--) if (queue[i].kind === "decision") queue.splice(i, 1); // the old trader's waiting ones are dropped
+  pollDecisions();
+});
+pollDecisions();
+setInterval(pollDecisions, 2000);
 
 pollTrade();
 pollAlgos();

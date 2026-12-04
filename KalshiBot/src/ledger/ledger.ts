@@ -342,9 +342,17 @@ export class Ledger {
   view(mode: "all" | "paper" | "live", now = Date.now()) {
     const all = this.entries(now);
     const rows = mode === "all" ? all : all.filter((e) => e.mode === mode);
-    const settled = rows.filter((e) => e.pnlUsd !== null).sort((a, b) => (a.closeMs ?? a.at) - (b.closeMs ?? b.at));
+    // every trade sits at the close of its own 15-minute window (the time shared by every trade of that window), also one sold early, whose
+    // result is the sale; each point carries the trade itself, for the graph's markers and its details on hover
+    const winOf = (e: LedgerEntry) => e.windowCloseMs ?? (Math.floor(e.at / 900_000) + 1) * 900_000;
+    const settled = rows.filter((e) => e.pnlUsd !== null).sort((a, b) => winOf(a) - winOf(b) || a.at - b.at);
     let cum = 0;
-    const curve = settled.map((e) => ({ t: e.closeMs ?? e.at, pnl: e.pnlUsd as number, cum: (cum += e.pnlUsd as number) }));
+    const curve = settled.map((e) => ({
+      t: winOf(e),
+      pnl: e.pnlUsd as number,
+      cum: (cum += e.pnlUsd as number),
+      trade: { at: e.at, mode: e.mode, asset: e.asset, ticker: e.ticker, side: e.side, contracts: e.contracts, price: e.avgPrice, costUsd: e.costUsd + e.feeUsd, won: e.status === "won", result: e.result, sold: e.sold ?? null, estimated: !!e.estimated },
+    }));
     const group = (key: (e: LedgerEntry) => string) => {
       const m = new Map<string, LedgerEntry[]>();
       for (const e of rows) (m.get(key(e)) ?? m.set(key(e), []).get(key(e))!).push(e);

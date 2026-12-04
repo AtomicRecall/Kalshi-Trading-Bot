@@ -656,7 +656,8 @@ export class Learner {
     return { veto: hit.length > 0, reasons: hit.map((b) => `learned lesson: ${b.label} has lost ${(-b.meanPnl).toFixed(2)} per contract on average over ${b.n} past cases (${(b.winRate * 100).toFixed(0)}% won)`) };
   }
 
-  summary() {
+  /** `n`: how many of the newest trades the journal part carries (40 unless asked for more). */
+  summary(n = 40) {
     this.ensure();
     const settledTrades = this.trades.filter((t) => t.settled);
     const lost = settledTrades.filter((t) => !t.settled!.won);
@@ -681,7 +682,7 @@ export class Learner {
       watching: this.buckets.filter((b) => !b.veto && b.n >= 8 && b.meanPnl < 0).slice(0, 6),
       bestSituations: this.buckets.filter((b) => b.meanPnl > 0 && b.n >= 8).slice(-4).reverse(),
       localResolution: { ...this.localChecks, waiting: this.localOnly.size },
-      journal: this.trades.slice(-40).reverse().map((t) => ({ id: t.id, at: t.at, mode: t.mode, asset: t.asset, ticker: t.ticker, side: t.side, contracts: t.contracts, requested: t.requested, avgPrice: t.avgPrice, feeUsd: t.feeUsd * t.contracts, limitPrice: t.limitPrice, tier: t.tier, winCal: t.winCal, secs: t.secs, entry: t.entry ?? null, settled: t.settled ?? null, review: t.review ?? null })),
+      journal: this.trades.slice(-Math.max(1, Math.min(3000, n))).reverse().map((t) => ({ id: t.id, at: t.at, mode: t.mode, asset: t.asset, ticker: t.ticker, side: t.side, contracts: t.contracts, requested: t.requested, avgPrice: t.avgPrice, feeUsd: t.feeUsd * t.contracts, limitPrice: t.limitPrice, tier: t.tier, winCal: t.winCal, secs: t.secs, entry: t.entry ?? null, settled: t.settled ?? null, review: t.review ?? null })),
       rules: this.rules.slice().reverse().map((r) => ({ id: r.id, text: r.text, because: r.because, action: r.action, when: r.when, strikes: r.strikes, active: r.active, retiredReason: r.retiredReason ?? null, createdAt: r.createdAt, stats: r.stats })),
     };
   }

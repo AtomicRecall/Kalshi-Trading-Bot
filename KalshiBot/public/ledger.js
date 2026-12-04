@@ -23,10 +23,10 @@ box.innerHTML = `<div class="lgc-h"><b>💰 P&amp;L and balances</b> <span class
     <div class="lgc-bar small" style="border-top:0;margin-top:0;padding-top:0">
       <label>Environment <select id="lgc-genv"><option value="demo">DEMO</option><option value="prod">REAL</option></select></label>
       <label>Trades <select id="lgc-gmode"><option value="tab">as in each trader's tab</option><option value="all">paper and real</option><option value="paper">paper only</option><option value="live">real money only</option></select></label>
-      <span class="dim">running profit / loss of each trader's settled trades, after fees (since its last P&amp;L reset)</span>
+      <span class="dim">running profit / loss of each trader's settled trades, after fees (since its last P&amp;L reset); every trade sits at its 15-minute window's close. Hover a point for that window's trades; zoom in (mouse wheel) for a dot on each window: green made money, red lost</span>
     </div>
     <div id="lgc-legend" class="lgc-legend small"></div>
-    <div id="lgc-chart"></div>
+    <div class="lgc-chartwrap"><div id="lgc-chart"></div><div id="lgc-tip" class="lgc-tip" hidden></div></div>
   </div>
   <div id="lgc-tableview" hidden>
   <div id="lgc-table"><span class="dim small">loading…</span></div>
@@ -62,7 +62,8 @@ top.parentNode.insertBefore(box, top);
       row.className = "hd-btnrow";
       for (const el of [...brand.children]) if (el !== col) row.append(el);
       stack.append(row, meta);
-      brand.append(stack);
+      // the buttons and status on the left of this section, the clock and the overall P&L on its right
+      brand.insertBefore(stack, col);
     }
   } else if (tEl && head) head.insertBefore(tEl, head.querySelector(".brand"));
   // a click on the figure (not its dropdown) opens the P&L graph in the TRADERS tab
@@ -236,11 +237,86 @@ function ensureChart() {
     const r = el.getBoundingClientRect();
     setFocus(hoverAt(e.clientX - r.left, e.clientY - r.top));
   });
-  el.addEventListener("mouseleave", () => setFocus(null));
+  el.addEventListener("mouseleave", () => { setFocus(null); showTrades(null); });
+  chart.subscribeCrosshairMove((p) => showTrades(p && p.point && p.time != null ? p : null));
+  chart.timeScale().subscribeVisibleLogicalRangeChange(() => paintDots());
+}
+
+// ---- the details of the window under the mouse: every trade in it (of the line shown alone, or of every trader), what it was and what it made
+const etTime = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const c0 = (x) => (x == null ? "—" : Math.round(x * 100) + "¢");
+function showTrades(p) {
+  const tip = $("#lgc-tip");
+  if (!tip) return;
+  if (!p) { tip.hidden = true; return; }
+  const keys = focusK ? [focusK] : Object.keys(WHO);
+  // the window under the mouse, or the nearest one these traders traded in (within a few pixels): the mouse snaps to any trader's point
+  const ts = chart.timeScale();
+  let t = Number(p.time);
+  const has = (tt) => keys.some((k) => winTrades[k] && winTrades[k].has(tt));
+  if (!has(t)) {
+    let best = null, bd = 24;
+    for (const k of keys) {
+      const pts = linePts[k];
+      if (!pts || !pts.length) continue;
+      let lo = 0, hi = pts.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (pts[mid].time <= t) lo = mid;
+        else hi = mid;
+      }
+      for (const i of [lo, hi]) {
+        const x = ts.timeToCoordinate(pts[i].time);
+        if (x !== null && Math.abs(x - p.point.x) <= bd) { bd = Math.abs(x - p.point.x); best = pts[i].time; }
+      }
+    }
+    if (best === null) { tip.hidden = true; return; }
+    t = best;
+  }
+  const trades = [];
+  for (const k of keys) for (const x of (winTrades[k] && winTrades[k].get(t)) || []) trades.push(x);
+  if (!trades.length) { tip.hidden = true; return; }
+  const net = trades.reduce((a, x) => a + x.pnl, 0);
+  const won = trades.filter((x) => x.won).length;
+  const from = new Date((t - 900) * 1000), to = new Date(t * 1000);
+  const rows = trades
+    .sort((a, b) => a.k.localeCompare(b.k) || a.at - b.at)
+    .slice(0, 14)
+    .map((x) => {
+      const how = x.sold ? `sold at ${c0(x.sold.price)}${x.sold.reason ? " (" + esc(String(x.sold.reason).split(":")[0]) + ")" : ""}` : `window ended ${x.result ? String(x.result).toUpperCase() : "?"}`;
+      return `<tr><td><i style="background:${COLORS[x.k]}"></i>${ICON[x.k]} ${esc(WHO[x.k])}${x.mode === "live" ? ' <b class="lgc-real">REAL</b>' : ""}</td><td><b>${esc(x.asset)}</b> <span class="${x.side === "YES" ? "up" : "down"}">${esc(x.side)}</span> ×${x.contracts} @ ${c0(x.price)}</td><td class="dim">cost ${sgn(-x.costUsd).replace("-", "")}</td><td>${x.won ? '<b class="up">WON</b>' : '<b class="down">LOST</b>'}${x.estimated ? ' <span class="dim">(est.)</span>' : ""}</td><td class="${cls(x.pnl)}"><b>${sgn(x.pnl)}</b></td><td class="dim">${how}</td></tr>`;
+    })
+    .join("");
+  tip.innerHTML =
+    `<div class="lgc-tip-h"><b>${etTime.format(from)} – ${etTime.format(to).split(", ").pop()} ET window</b> · ${trades.length} trade${trades.length === 1 ? "" : "s"} · ${won} won, ${trades.length - won} lost · <b class="${cls(net)}">${sgn(net)}</b></div>` +
+    `<table class="small">${rows}</table>` +
+    (trades.length > 14 ? `<div class="dim small">and ${trades.length - 14} more in this window</div>` : "");
+  tip.hidden = false;
+  // beside the mouse, kept inside the chart
+  const box = $("#lgc-chart").getBoundingClientRect();
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let left = p.point.x + 16, top = p.point.y + 12;
+  if (left + w > box.width) left = Math.max(0, p.point.x - w - 16);
+  if (top + h > box.height) top = Math.max(0, box.height - h);
+  tip.style.left = left + "px";
+  tip.style.top = top + "px";
 }
 
 // ---- one trader at a time: the line (or value tag, or name above the chart) under the mouse
 const linePts = {}; // each trader's points as drawn: [{ time, value }]
+const winTrades = {}; // each trader's trades by window (the point's time, in seconds)
+const dots = {}; // each trader's dots, one per window it traded
+const DOT_PX = 3; // shown once each window on screen gets at least this many pixels (zoomed further out, they would cover the lines)
+let dotsOn = null;
+function paintDots(force) {
+  if (!chart) return;
+  const r = chart.timeScale().getVisibleLogicalRange();
+  const on = !!r && $("#lgc-chart").clientWidth / Math.max(1, r.to - r.from) >= DOT_PX;
+  if (on === dotsOn && !force) return;
+  dotsOn = on;
+  for (const [k, s] of Object.entries(lines)) s.setMarkers(on ? dots[k] || [] : []);
+}
+const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 let focusK = null;
 /** Show only trader k's line (null: every line). */
 function setFocus(k) {
@@ -335,17 +411,28 @@ async function loadGraph() {
   const legend = Object.keys(WHO).map((k, i) => {
     const s = got[i];
     const curve = s ? s.curve : [];
-    const seen = new Set();
-    const pts = [];
+    // every trade sits at the close of its 15-minute window: one point per window (where the running P&L stands after it), its trades kept
+    const byWin = new Map();
     for (const p of curve) {
-      let t = Math.round(p.t / 1000);
-      while (seen.has(t)) t++;
-      seen.add(t);
-      pts.push({ time: t, value: p.cum });
+      const t = Math.round(p.t / 1000);
+      const w = byWin.get(t) ?? { time: t, value: 0, trades: [] };
+      w.value = p.cum;
+      w.trades.push({ ...(p.trade || {}), pnl: p.pnl, k });
+      byWin.set(t, w);
     }
-    pts.sort((a, b) => a.time - b.time);
-    if (lines[k]) lines[k].setData(pts);
+    const wins = [...byWin.values()].sort((a, b) => a.time - b.time);
+    const pts = wins.map((w) => ({ time: w.time, value: w.value }));
+    if (lines[k]) {
+      lines[k].setData(pts);
+      // a dot on every window it traded: green when that window made money, red when it lost
+      const up = css("--green") || "#0ac285", down = css("--red") || "#f0616d";
+      dots[k] = wins.map((w) => {
+        const net = w.trades.reduce((a, x) => a + x.pnl, 0);
+        return { time: w.time, position: "inBar", shape: "circle", size: 0.5, color: net >= 0 ? up : down };
+      });
+    }
     linePts[k] = pts;
+    winTrades[k] = new Map(wins.map((w) => [w.time, w.trades]));
     if (pts.length) any = true;
     const end = pts.length ? pts[pts.length - 1].value : null;
     const kind = view.gmode === "tab" ? ` <span class="dim">(${modes[i] === "live" ? "real money" : "paper"})</span>` : "";
@@ -353,6 +440,7 @@ async function loadGraph() {
   }).join("");
   $("#lgc-legend").innerHTML = legend + (any ? "" : ' <span class="dim">· the lines appear once trades have settled</span>');
   if (chart) chart.timeScale().fitContent();
+  paintDots(true);
 }
 
 // ---- the overall figure: every included trader's line added up (so it is exactly what the graph shows); the dropdown picks which traders count

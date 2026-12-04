@@ -37,11 +37,12 @@ async function poll() {
   const k = who;
   try {
     if (k === "paper" || k === "gambler") {
-      const r = await fetch("/api/learning/state" + (k === "gambler" ? "?which=gambler" : ""), { cache: "no-store" });
+      // the newest 60 entries (as many as it shows), or up to 300 while it looks for a trade that was clicked
+      const r = await fetch("/api/learning/state?n=" + (focusReq ? 300 : Math.max(60, keepN)) + (k === "gambler" ? "&which=gambler" : ""), { cache: "no-store" });
       if (!r.ok) throw new Error(r.status === 404 ? "The running server is older than this version. Stop it (Ctrl+C) and run npm start again." : "HTTP " + r.status);
       learnBy[k] = await r.json();
     } else {
-      const r = await fetch("/api/algo/journal?which=" + k, { cache: "no-store" });
+      const r = await fetch("/api/algo/journal?which=" + k + "&n=" + (focusReq ? 300 : Math.max(60, keepN)), { cache: "no-store" });
       if (r.ok) sn[k] = await r.json();
     }
   } catch (e) { err = e.message; }
@@ -179,7 +180,9 @@ const BUTTON_LABELS = /^(📋 Copy for Claude|✅ Copied|Copy with real money|Co
 /** Put the copy button on a journal card and remember the entry's data for it. */
 function withCopy(html, key, raw) {
   copyData.set(key, { who, raw });
-  return html.replace(/^(<div class="lesson kd[^"]*">)/, `$1<button class="btn sm jn-copy" data-jcopy="${esc(key)}" title="Copy everything about this trade, ready to paste to Claude">📋 Copy for Claude</button>`);
+  // which trade it is (paper / real money, market, time of the buy): a click on a trade elsewhere on the page scrolls here
+  const tag = raw ? ` data-jm="${esc(raw.mode)}" data-jt="${esc(raw.ticker)}" data-ja="${Number(raw.at) || 0}"` : "";
+  return html.replace(/^(<div class="lesson kd[^"]*")>/, `$1${tag}>`).replace(/^(<div class="lesson kd[^"]*"[^>]*>)/, `$1<button class="btn sm jn-copy" data-jcopy="${esc(key)}" title="Copy everything about this trade, ready to paste to Claude">📋 Copy for Claude</button>`);
 }
 /** Arrays longer than this are cut in the raw data (price samples and the like add nothing to read). */
 const trimArrays = (k, v) => (Array.isArray(v) && v.length > 30 ? [...v.slice(0, 30), `… ${v.length - 30} more`] : v);
@@ -229,17 +232,20 @@ function render() {
   const items = [];
   const ids = [];
   if ((who === "paper" || who === "gambler") && learn) for (const j of learn.journal || []) {
-    items.push({ at: j.at, html: withCopy(paperCard(j), who + ":" + j.mode + ":" + j.ticker + ":" + j.at, j) });
+    items.push({ at: j.at, mode: j.mode, ticker: j.ticker, html: withCopy(paperCard(j), who + ":" + j.mode + ":" + j.ticker + ":" + j.at, j) });
     if (j.settled && j.snapId) ids.push(j.snapId);
   }
   const name = (SN.find(([k]) => k === who) || [])[1];
   if (name && sn[who]) for (const e of sn[who].entries || []) {
     const id = who + ":" + e.mode + ":" + e.ticker + ":" + e.at;
     const closed = e.status !== "open";
-    items.push({ at: e.at, html: withCopy(sniperCard(e, snapBlock(id, closed), who), id, e) });
+    items.push({ at: e.at, mode: e.mode, ticker: e.ticker, html: withCopy(sniperCard(e, snapBlock(id, closed), who), id, e) });
     if (closed) ids.push(id);
   }
   items.sort((a, b) => b.at - a.at);
+  // a trade clicked elsewhere: show at least as far down as its entry (the buy itself, or for a sale the buy it closed)
+  const fi = focusReq ? findItem(items, focusReq) : -1;
+  const showN = Math.max(60, keepN, fi + 1);
   // a Sniper's own requirements and record so far
   let knobs = "";
   if (name && sn[who] && sn[who].summary && sn[who].params) {
@@ -253,10 +259,58 @@ function render() {
     '<div class="hd-warn small">Every trade of this trader, newest first. Profit is what a trade ended for minus what it cost, after fees; a loss is the whole cost: contracts × price + fee.' + (who === "gambler" ? " Default Gambler keeps this journal on its own: it follows Default's lessons but never changes them." : "") + "</div>" +
     (who === "gambler" ? "" : patternBox()) +
     knobs +
-    (items.length ? items.slice(0, 60).map((x) => x.html).join("") : '<div class="small dim" style="margin-top:8px">' + (loading ? "loading…" : "No trades yet. Start this trader (FAKE MONEY or REAL MONEY) and each trade appears here.") + "</div>") +
+    (items.length ? items.slice(0, showN).map((x) => x.html).join("") : '<div class="small dim" style="margin-top:8px">' + (loading ? "loading…" : "No trades yet. Start this trader (FAKE MONEY or REAL MONEY) and each trade appears here.") + "</div>") +
     (learn && learn.saved ? '<div class="small dim" style="margin-top:8px">💾 saved to data/' + esc(learn.saved.rulesFile || "learning.jsonl") + "</div>" : "");
   if (html !== last) { last = html; host.innerHTML = html; }
   void loadSnaps(ids.slice(0, 120));
+  if (focusReq) scrollToFocus(items, fi, loading);
+}
+
+// ---- open one trade's entry: from a click on a trade in "Every decision" or in the trades list
+let focusReq = null; // { mode, ticker, at, tries }
+let keepN = 60; // after one was opened, the journal keeps showing down to it (until another trader is picked)
+/** The entry of a trade: the buy at that time, or (a sale, or a time a little off) the latest buy of that market at or before it. */
+function findItem(items, q) {
+  let best = -1;
+  for (let i = 0; i < items.length; i++) {
+    const x = items[i];
+    if (x.ticker !== q.ticker || (q.mode && x.mode !== q.mode)) continue;
+    if (Math.abs(x.at - q.at) <= 3000) return i;
+    if (x.at <= q.at + 3000 && (best < 0 || x.at > items[best].at)) best = i;
+  }
+  return best;
+}
+function scrollToFocus(items, fi, loading) {
+  const q = focusReq;
+  const it = fi >= 0 ? items[fi] : null;
+  const card = it ? [...host.querySelectorAll(".lesson[data-jt]")].find((c) => c.dataset.jt === it.ticker && c.dataset.jm === it.mode && Number(c.dataset.ja) === it.at) : null;
+  if (card) {
+    focusReq = null;
+    keepN = Math.max(keepN, fi + 1);
+    // bring it to just below the page's sticky header: first inside a panel that scrolls on its own (on wide screens), then the page
+    const head = document.querySelector("header.top");
+    const gap = (head ? head.getBoundingClientRect().height : 0) + 12;
+    for (let p = card.parentElement; p && p !== document.body; p = p.parentElement) {
+      if (/(auto|scroll)/.test(getComputedStyle(p).overflowY) && p.scrollHeight > p.clientHeight + 5) {
+        p.scrollTop += card.getBoundingClientRect().top - p.getBoundingClientRect().top - 8;
+        break;
+      }
+    }
+    window.scrollTo({ top: Math.max(0, window.scrollY + card.getBoundingClientRect().top - gap), behavior: "smooth" });
+    card.classList.add("jn-focus");
+    setTimeout(() => card.classList.remove("jn-focus"), 2600);
+    return;
+  }
+  // not there yet: wait for the journal to load (a few times), then say so
+  if (loading || ++q.tries < 4) return;
+  focusReq = null;
+  const note = document.createElement("div");
+  note.className = "warnbox small";
+  note.textContent = "That trade has no journal entry here yet (its entry is written when the buy is made, and the journal keeps its newest entries).";
+  host.prepend(note);
+  const head = document.querySelector("header.top");
+  window.scrollTo({ top: Math.max(0, window.scrollY + host.getBoundingClientRect().top - (head ? head.getBoundingClientRect().height : 0) - 12), behavior: "smooth" });
+  setTimeout(() => note.remove(), 5000);
 }
 
 /** Draw the journal into `el`; bots.js says whose journal to show and whether its tab is open. */
@@ -284,9 +338,17 @@ export function mountJournal(el) {
   });
   host.addEventListener("toggle", (e) => { if (e.target.id === "jn-pattern") patOpen = e.target.open; }, true);
   return {
+    /** Scroll to one trade's entry (and briefly highlight it), once the journal has it. */
+    focus(q) {
+      focusReq = { mode: q.mode || null, ticker: q.ticker, at: Number(q.at) || 0, tries: 0 };
+      last = "";
+      render();
+      if (shown) void poll();
+    },
     setTrader(k) {
       if (k === who) return;
       who = k;
+      keepN = 60;
       last = "";
       render();
       if (shown) void poll();

@@ -426,7 +426,8 @@ export class SniperJournal {
     return { trades: done.length, open: this.entries.filter((e) => e.status === "open").length, wins: done.filter((e) => e.result!.verdict === "good").length, netUsd: done.reduce((a, e) => a + e.result!.netUsd, 0) };
   }
 
-  snapshot() {
-    return { summary: this.summary(), params: this.params, defaults: this.defaults, kind: this.kind, entries: this.entries.slice(-30).reverse().map(({ samples, ...e }) => e), persist: { restored: this.restored, savedAt: this.savedAt } };
+  /** `n`: how many of the newest entries it carries (30 unless asked for more; at most the 300 kept). */
+  snapshot(n = 30) {
+    return { summary: this.summary(), params: this.params, defaults: this.defaults, kind: this.kind, entries: this.entries.slice(-Math.max(1, Math.min(300, n))).reverse().map(({ samples, ...e }) => e), persist: { restored: this.restored, savedAt: this.savedAt } };
   }
 }

@@ -249,7 +249,9 @@ function logRow(r) {
   const side = r.side ? ` <span class="${r.side === "YES" ? "up" : "down"}">${r.side}</span>` : "";
   const what = r.kind === "order" ? ` ${r.contracts || 0}/${r.requested} @ ${r.price != null ? cents(r.price) : "limit " + cents(r.limitPrice)}` : r.kind === "sell" ? ` ${r.contracts} @ ${cents(r.price)}` : r.step === "buy" && r.contracts ? ` ${r.contracts} up to ${cents(r.limitPrice)}` : "";
   const mode = r.mode === "live" ? ' <span class="lm live">REAL</span>' : r.mode === "paper" ? ' <span class="lm paper">PAPER</span>' : "";
-  return `<tr class="bt-lr ${r.kind}"><td class="mono">${when}${mode}</td><td><b>${esc(r.asset)}</b>${side}</td><td>${outcomeOf(r)}${what}</td><td>${stepLabel(r)}</td><td>${esc(r.reason)}${r.votes ? votesHtml(r) : ""}</td></tr>`;
+  // a trade (a buy that filled, or a sale) opens its journal entry when clicked
+  const jl = (r.kind === "order" && (r.contracts || 0) > 0) || r.kind === "sell" ? ` data-jm="${esc(r.mode || "")}" data-jt="${esc(r.ticker || "")}" data-ja="${Number(r.at) || 0}" title="Open this trade's journal entry"` : "";
+  return `<tr class="bt-lr ${r.kind}${jl ? " bt-jl" : ""}"${jl}><td class="mono">${when}${mode}</td><td><b>${esc(r.asset)}</b>${side}</td><td>${outcomeOf(r)}${what}</td><td>${stepLabel(r)}</td><td>${esc(r.reason)}${r.votes ? votesHtml(r) : ""}</td></tr>`;
 }
 async function loadLog() {
   if ($("#bt-f-pause").checked) return;
@@ -276,6 +278,19 @@ function fillCoins() {
   if (have.join() !== coins.join()) sel.innerHTML = '<option value="">all</option>' + coins.map((c) => `<option>${esc(c)}</option>`).join("");
   sel.value = logF.coin;
 }
+// open a trade's journal entry: the Journal tab of this panel, scrolled to it
+function openJournal(q) {
+  if (q.who && q.who !== focus) window.dispatchEvent(new CustomEvent("traderfocus", { detail: { who: q.who, on: true } }));
+  pane = "journal";
+  try { localStorage.setItem("btPane", pane); } catch {}
+  showPane();
+  journal.focus(q); // the journal scrolls to the entry itself once it has it
+}
+$("#bt-log-body").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr.bt-jl");
+  if (tr) openJournal({ mode: tr.dataset.jm, ticker: tr.dataset.jt, at: Number(tr.dataset.ja) });
+});
+window.addEventListener("openjournal", (e) => openJournal(e.detail || {}));
 $("#bt-f-coin").addEventListener("change", (e) => { logF.coin = e.target.value; picked = logF.coin || null; logHtml = ""; lastHtml = ""; render(); loadLog(); });
 $("#bt-f-out").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-out]");

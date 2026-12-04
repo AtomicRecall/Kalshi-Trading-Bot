@@ -48,6 +48,12 @@ export interface TpRules {
 export const PAPER_TP: TpRules = { min: TP_MIN, max: TP_MAX, start: TP_DEFAULT, manualMin: 5, manualMax: 90, earlySecs: TP_EARLY_SECS, cap: 0.97, clamp: false, stopLearning: true };
 /** Spicy Sniper: every buy gets a target 1-20¢ above the price paid, never above 99¢. It starts at 20¢, which for its 80-99¢ buys means selling at 99¢. */
 export const SPICY_TP: TpRules = { min: 1, max: 20, start: 20, manualMin: 1, manualMax: 20, earlySecs: 0, cap: 0.99, clamp: true, stopLearning: false };
+/**
+ * The Looker: it buys the cheap side (35¢ or less) betting on a turn, so every buy gets a target 5-60¢ above the price paid (it starts at 20¢: a
+ * 15¢ buy sells at 35¢), never above 95¢ (a higher target sells at 95¢). When the turn starts but may not last to the close, the gain is banked;
+ * where holding to the end would have paid more, the replays move the target up.
+ */
+export const LOOKER_TP: TpRules = { min: 5, max: 60, start: 20, manualMin: 2, manualMax: 90, earlySecs: 0, cap: 0.95, clamp: true, stopLearning: false };
 
 /** The chart check's part of a stop lesson: it held off the stop while the chart turned back; did that pay against selling when the stop was first hit? */
 export function chartCheckLine(e: { contracts: number; entry: number; side: "YES" | "NO"; held?: { bid: number; move: number; times: number } }, net: number, after: string, fmt: (usd: number) => string): string {

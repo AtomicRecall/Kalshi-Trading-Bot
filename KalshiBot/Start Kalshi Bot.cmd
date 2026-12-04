@@ -28,5 +28,5 @@ if not exist node_modules (
 
 rem The bot runs in a window of its own, with no batch file around it: Ctrl+C there stops it and the window closes at once
 rem (no "Terminate batch job (Y/N)?" question), and its browser tab closes too. If it stops with an error, the window stays open to read it.
-start "Kalshi Trading Bot" "%ComSpec%" /c "echo Starting the Kalshi bot on http://localhost:%PORT% & echo The browser opens once every coin has loaded. Press Ctrl+C or close this window to stop it, and its tab closes too. Closing the tab also stops it. & echo. & node src/server/index.ts || (echo. & echo The server stopped with an error. & pause)"
+start "Kalshi Trading Bot" "%ComSpec%" /c "echo Starting the Kalshi bot on http://localhost:%PORT% & echo The browser opens once every coin has loaded. Press Ctrl+C or close this window to stop it, and its tab closes too. Closing the tab also stops it. & echo. & node src/server/supervise.ts || (echo. & echo The server stopped with an error. & pause)"
 exit /b 0

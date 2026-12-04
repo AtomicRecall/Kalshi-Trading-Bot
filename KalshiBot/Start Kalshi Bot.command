@@ -76,7 +76,7 @@ echo "Starting the Kalshi bot on http://localhost:$PORT"
 echo "The browser opens once every coin has loaded. Press Ctrl+C or close this window to stop it, and its tab closes too. Closing the tab also stops it."
 echo
 # the server opens the browser tab itself, and stops by itself when that tab is closed
-node src/server/index.ts
+node src/server/supervise.ts
 code=$?
 # stopped normally (Ctrl+C, the tab closed): done. Stopped by an error: keep the window open so the message can be read.
 if [ "$code" -ne 0 ] && [ "$code" -ne 130 ]; then
