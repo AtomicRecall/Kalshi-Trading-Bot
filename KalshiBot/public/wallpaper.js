@@ -1,5 +1,6 @@
 // Wallpaper mode: the whole screen (the browser goes fullscreen) shows only what matters at a glance, blown up to fill it:
-// the time left in this 15-minute window, the clock, every trader's P&L added up, each trader's balance, and every open position.
+// the time left in this 15-minute window, the clock, every trader's P&L added up, each trader's balance, P&L and starting amount, every open
+// position, and a slideshow of every coin's 15-minute chart with the model's prediction lines (one coin at a time, a new one every 12 s).
 // Open it with the 🖼 Wallpaper button in the header or the W key; leave it with Esc, W, the ✕ in its corner, or a double-click.
 // It reads what the page already fetches (header.js sends every trader's state as "traderstates", ledger.js the overall P&L as "pnltotal").
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -11,7 +12,7 @@ const cents = (x) => (x == null || !isFinite(x) ? "—" : Math.round(x * 100) + 
 const TRADERS = [["paper", "📝", "Default"], ["sniper", "🎯", "Sniper"], ["sniper2", "🎯", "Sniper 2"], ["spicy", "🌶️", "Spicy Sniper"], ["gambler", "🎲", "Default Gambler"], ["looker", "👀", "The Looker"]];
 const WIN = 900_000;
 // the most position tiles on screen at once (the rest are counted in a "+N more" tile)
-const MAX_TILES = 16;
+const MAX_TILES = 12;
 
 let states = {};
 let total = window.__pnlTotal || null;
@@ -42,8 +43,24 @@ root.innerHTML = `
     </div>
   </div>
   <div class="wp-traders" id="wp-traders"></div>
-  <div class="wp-pos-h"><span class="wp-label">OPEN POSITIONS</span> <span id="wp-pos-count" class="wp-count"></span></div>
-  <div class="wp-pos" id="wp-pos"></div>`;
+  <div class="wp-main">
+    <div class="wp-chartbox">
+      <div class="wp-ch-h">
+        <b class="wp-ch-coin" id="wp-ch-coin">—</b>
+        <span class="wp-ch-price mono" id="wp-ch-price"></span>
+        <span class="wp-ch-vs" id="wp-ch-vs"></span>
+        <span class="wp-ch-lean" id="wp-ch-lean"></span>
+        <span class="wp-ch-dots" id="wp-ch-dots" title="Every coin in turn (← → to step)"></span>
+      </div>
+      <div class="wp-ch-mine" id="wp-ch-mine"></div>
+      <div class="wp-ch-area"><div class="wp-chart" id="wp-chart"></div><div class="wp-ch-key"><span class="k-price">━ price</span><span class="k-target">┅ target</span><span class="k-med">╍ predicted path</span><span class="k-mid">┈ middle half</span><span class="k-ext">╌ extremes</span></div></div>
+      <div class="wp-ch-prog"><i id="wp-ch-prog"></i></div>
+    </div>
+    <div class="wp-poscol">
+      <div class="wp-pos-h"><span class="wp-label">OPEN POSITIONS</span> <span id="wp-pos-count" class="wp-count"></span></div>
+      <div class="wp-pos" id="wp-pos"></div>
+    </div>
+  </div>`;
 document.body.appendChild(root);
 const $ = (s) => root.querySelector(s);
 
@@ -101,8 +118,12 @@ function paintTraders() {
     const open = ((s && s.positions) || []).filter((p) => p.phase === "open").length;
     const badge = mode === "live" ? `<span class="wp-badge real">REAL</span>` : mode === "paper" ? `<span class="wp-badge paper">PAPER</span>` : `<span class="wp-badge off">OFF</span>`;
     const bal = ac ? usd(ac.cashUsd) : "—";
-    const sub = ac ? `total ${usd(ac.equityUsd)}${open ? ` · ${open} open` : ""}` : s ? "no account" : "loading…";
-    return `<div class="wp-tr${running ? "" : " off"}"><div class="wp-tr-h"><span class="wp-tr-name">${icon} ${esc(name)}</span>${badge}</div><div class="wp-tr-bal mono">${esc(bal)}</div><div class="wp-tr-sub">${esc(sub)}</div></div>`;
+    // its P&L: what its total is now against the amount it started with (what its trades made or lost after fees)
+    const start = ac && ac.startUsd != null ? ac.startUsd : null;
+    const pnl = ac ? (start != null ? ac.equityUsd - start : ac.realizedUsd ?? null) : null;
+    const pnlTxt = pnl == null ? "" : `<div class="wp-tr-pnl mono ${cls(pnl)}">${esc(sgn(pnl))}${start ? ` <small>${pnl >= 0 ? "+" : "-"}${Math.abs((pnl / start) * 100).toFixed(1)}%</small>` : ""}</div>`;
+    const sub = ac ? `${start != null ? `started at ${usd(start)}` : `total ${usd(ac.equityUsd)}`}${open ? ` · ${open} open` : ""}` : s ? "no account" : "loading…";
+    return `<div class="wp-tr${running ? "" : " off"}"><div class="wp-tr-h"><span class="wp-tr-name">${icon} ${esc(name)}</span>${badge}</div><div class="wp-tr-bal mono">${esc(bal)}</div>${pnlTxt}<div class="wp-tr-sub">${esc(sub)}</div></div>`;
   }).join("");
   if (cards !== lastTraders) {
     lastTraders = cards;
@@ -139,12 +160,11 @@ function paintPositions() {
     el.innerHTML = html;
     // fewer tiles, bigger tiles: the size steps down as more positions open so they all fit on the screen
     const c = tiles.length;
-    const cols = c <= 1 ? 1 : c <= 2 ? 2 : c <= 6 ? 3 : 4;
-    el.style.setProperty("--wp-cols", String(Math.max(1, cols)));
-    el.style.setProperty("--wp-ps", String(c <= 2 ? 1 : c <= 3 ? 0.9 : 0.78));
-    // past 6, each tile turns sideways (the coin on the left, the figures on the right) so 4 rows still fit
-    el.classList.toggle("compact", c > 6);
-    el.style.setProperty("--wp-cs", String(c <= 8 ? 1.3 : c <= 12 ? 1.1 : 0.95));
+    el.style.setProperty("--wp-cols", c <= 3 ? "1" : "2");
+    el.style.setProperty("--wp-ps", String(c <= 1 ? 0.95 : c <= 2 ? 0.78 : 0.62));
+    // past 3, each tile turns sideways (the coin on the left, the figures on the right) in two columns, so up to 12 still fit
+    el.classList.toggle("compact", c > 3);
+    el.style.setProperty("--wp-cs", String(c <= 6 ? 1 : c <= 8 ? 0.92 : 0.78));
   }
 }
 
@@ -171,6 +191,207 @@ setInterval(() => {
   if (on) paintClock();
 }, 1000);
 
+// ---- the chart slideshow: one coin at a time, its price in this window, the target, and the model's projection to the close
+const LW = window.LightweightCharts;
+const SLIDE_MS = 12_000;
+const decFor = (p) => (p >= 100 ? 2 : p >= 10 ? 3 : p >= 1 ? 4 : p >= 0.1 ? 5 : 6);
+const etT = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", hour12: true });
+const jget = async (u) => {
+  const r = await fetch(u, { cache: "no-store" });
+  if (!r.ok) throw new Error(String(r.status));
+  return r.json();
+};
+const slides = (() => {
+  let coins = [];
+  let idx = 0;
+  let chart = null;
+  let ser = null;
+  let targetLine = null;
+  let coin = null;
+  let pts = [];
+  let state = null;
+  let dec = 2;
+  let slideAt = 0;
+  let timers = [];
+  let gen = 0;
+
+  function build() {
+    if (chart || !LW) return;
+    const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+    const fs = Math.max(11, Math.round(Math.min(innerWidth, innerHeight) * 0.015));
+    chart = LW.createChart($("#wp-chart"), {
+      autoSize: true,
+      layout: { background: { type: "solid", color: css("--card") }, textColor: css("--dim"), fontSize: fs },
+      grid: { vertLines: { color: "rgba(135,147,160,0.08)" }, horzLines: { color: "rgba(135,147,160,0.08)" } },
+      rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.08, bottom: 0.08 } },
+      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 2, tickMarkFormatter: (t) => etT.format(new Date(t * 1000)) },
+      crosshair: { vertLine: { visible: false, labelVisible: false }, horzLine: { visible: false, labelVisible: false } },
+      handleScroll: false,
+      handleScale: false,
+    });
+    const st = { priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
+    ser = {
+      xhi: chart.addLineSeries({ ...st, color: "rgba(240,97,109,.75)", lineWidth: 1, lineStyle: LW.LineStyle.LargeDashed }),
+      xlo: chart.addLineSeries({ ...st, color: "rgba(240,97,109,.75)", lineWidth: 1, lineStyle: LW.LineStyle.LargeDashed }),
+      hi: chart.addLineSeries({ ...st, color: "rgba(90,162,255,.6)", lineWidth: 2, lineStyle: LW.LineStyle.Dotted }),
+      lo: chart.addLineSeries({ ...st, color: "rgba(90,162,255,.6)", lineWidth: 2, lineStyle: LW.LineStyle.Dotted }),
+      med: chart.addLineSeries({ ...st, color: "#5aa2ff", lineWidth: 3, lineStyle: LW.LineStyle.Dashed }),
+      price: chart.addLineSeries({ color: "#F7931A", lineWidth: 3, priceLineVisible: false, lastValueVisible: true }),
+    };
+  }
+
+  // a coin's price since two minutes before this window, one point per second
+  async function loadPoints(c) {
+    const from = Math.floor(Date.now() / WIN) * WIN - 120_000;
+    const j = await jget(`/api/series?asset=${encodeURIComponent(c)}&from=${from}&max=2000`);
+    const seen = new Set();
+    const out = [];
+    for (const [t, v] of j.points) {
+      const sec = Math.floor(t / 1000);
+      if (seen.has(sec) || !isFinite(v)) continue;
+      seen.add(sec);
+      out.push({ time: sec, value: v });
+    }
+    return out.sort((a, b) => a.time - b.time);
+  }
+  const strikeOf = (s) => { const c = s && s.contract; return c ? (c.strikeGraph ?? (c.market && c.market.strike) ?? null) : null; };
+  function projRows(s) {
+    const pr = s && s.projection;
+    if (!pr || pr.insufficient || !pr.pts || !pr.pts.length) return [];
+    return pr.pts.map((q) => ({ t: Math.floor(pr.issuedAt / 1000) + Math.round(q.s), q })).filter((x, i, a) => i === 0 || x.t > a[i - 1].t);
+  }
+
+  function paintLines(fit) {
+    if (!chart) return;
+    const pf = pts.length ? { type: "price", precision: dec, minMove: Math.pow(10, -dec) } : null;
+    if (pf) for (const k in ser) ser[k].applyOptions({ priceFormat: pf });
+    ser.price.setData(pts);
+    // the projection starts where the price is now, so it is never drawn over the price already seen
+    const lastT = pts.length ? pts[pts.length - 1].time : 0;
+    const rows = projRows(state).filter((x) => x.t >= lastT);
+    const line = (f) => rows.map((x) => ({ time: x.t, value: f(x.q) }));
+    ser.med.setData(line((q) => q.med));
+    ser.hi.setData(line((q) => q.hi));
+    ser.lo.setData(line((q) => q.lo));
+    ser.xhi.setData(line((q) => q.xhi));
+    ser.xlo.setData(line((q) => q.xlo));
+    const strike = strikeOf(state);
+    if (targetLine) { try { ser.price.removePriceLine(targetLine); } catch {} targetLine = null; }
+    if (strike != null) targetLine = ser.price.createPriceLine({ price: strike, color: "#f2b33d", lineWidth: 2, lineStyle: LW.LineStyle.Dashed, axisLabelVisible: true, title: "target" });
+    if (fit) chart.timeScale().fitContent();
+  }
+
+  function paintHead() {
+    const last = pts[pts.length - 1];
+    const strike = strikeOf(state);
+    $("#wp-ch-coin").textContent = coin || "—";
+    $("#wp-ch-price").textContent = last ? "$" + last.value.toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec }) : "";
+    const vs = $("#wp-ch-vs");
+    if (last && strike != null) {
+      const up = last.value >= strike;
+      vs.className = "wp-ch-vs " + (up ? "up" : "down");
+      vs.textContent = `${up ? "▲ above" : "▼ below"} the target by $${Math.abs(last.value - strike).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })}`;
+    } else vs.textContent = "";
+    const sig = state && state.signal;
+    const lean = $("#wp-ch-lean");
+    if (sig && sig.lean) {
+      lean.className = "wp-ch-lean " + (sig.lean === "UP" ? "up" : sig.lean === "DOWN" ? "down" : "dim");
+      lean.textContent = `model leans ${sig.lean} ${Math.round(Math.max(sig.p, 1 - sig.p) * 100)}%`;
+    } else {
+      lean.className = "wp-ch-lean dim";
+      lean.textContent = state && state.projection && state.projection.insufficient ? "no prediction yet" : "";
+    }
+    // our open positions on this coin
+    const mine = [];
+    for (const [k, icon, name] of TRADERS) for (const p of (states[k] && states[k].positions) || []) {
+      if (p.phase !== "open" || p.asset !== coin) continue;
+      mine.push(`<span class="wp-ch-pos"><span class="${p.side === "YES" ? "up" : "down"}">${p.side === "YES" ? "▲" : "▼"} ${esc(p.side)}</span> ×${Math.round(p.contracts * 100) / 100} @ ${cents(p.avgPrice)} <span class="dim">${icon} ${esc(name)}</span></span>`);
+    }
+    $("#wp-ch-mine").innerHTML = mine.length ? mine.join("") : `<span class="dim">no position on ${esc(coin || "")} · YES wins if it ends above the target</span>`;
+    $("#wp-ch-dots").innerHTML = coins.map((c, i) => `<i class="${i === idx ? "on" : ""}" data-i="${i}" title="${esc(c)}"></i>`).join("");
+  }
+
+  async function show(i) {
+    if (!coins.length) return;
+    idx = ((i % coins.length) + coins.length) % coins.length;
+    const g = ++gen;
+    const c = coins[idx];
+    slideAt = Date.now();
+    try {
+      const [p, s] = await Promise.all([loadPoints(c), jget(`/api/state?asset=${encodeURIComponent(c)}`)]);
+      if (g !== gen || !on) return;
+      coin = c;
+      pts = p;
+      state = s;
+      dec = pts.length ? decFor(pts[pts.length - 1].value) : 2;
+      paintLines(true);
+      paintHead();
+    } catch {}
+  }
+  // the shown coin: new prices every 2 s, a fresh projection every 6 s
+  async function tick() {
+    if (!on || !coin || !pts.length) return;
+    const g = gen;
+    try {
+      const last = pts[pts.length - 1].time;
+      // a new 15-minute window started: load the coin again from the start of it
+      if (Math.floor(Date.now() / WIN) * WIN - 120_000 > pts[0].time * 1000 + 60_000) return void show(idx);
+      const j = await jget(`/api/series?asset=${encodeURIComponent(coin)}&from=${last * 1000 - 3000}&max=300`);
+      if (g !== gen) return;
+      for (const [t, v] of j.points) {
+        const sec = Math.floor(t / 1000);
+        if (sec > pts[pts.length - 1].time && isFinite(v)) pts.push({ time: sec, value: v });
+      }
+      paintLines(false);
+      paintHead();
+    } catch {}
+  }
+  async function tickState() {
+    if (!on || !coin) return;
+    const g = gen;
+    try {
+      const s = await jget(`/api/state?asset=${encodeURIComponent(coin)}`);
+      if (g !== gen) return;
+      state = s;
+      paintLines(false);
+      paintHead();
+    } catch {}
+  }
+  function progress() {
+    const el = $("#wp-ch-prog");
+    if (el) el.style.width = `${Math.min(100, ((Date.now() - slideAt) / SLIDE_MS) * 100).toFixed(1)}%`;
+    if (Date.now() - slideAt >= SLIDE_MS) void show(idx + 1);
+  }
+
+  $("#wp-ch-dots").addEventListener("click", (e) => {
+    const d = e.target.closest("[data-i]");
+    if (d) void show(Number(d.dataset.i));
+  });
+
+  return {
+    async start() {
+      build();
+      if (!coins.length) {
+        try { coins = (await jget("/api/assets")).assets.map((a) => a.symbol); } catch { coins = []; }
+      }
+      if (!on) return;
+      // start on a coin we hold, if any
+      const held = coins.findIndex((c) => TRADERS.some(([k]) => ((states[k] && states[k].positions) || []).some((p) => p.phase === "open" && p.asset === c)));
+      await show(held >= 0 ? held : idx);
+      timers.forEach(clearInterval);
+      timers = [setInterval(tick, 2000), setInterval(tickState, 6000), setInterval(progress, 200)];
+    },
+    stop() {
+      timers.forEach(clearInterval);
+      timers = [];
+      gen++;
+    },
+    step(d) {
+      void show(idx + d);
+    },
+  };
+})();
+
 // ---- on and off
 let wake = null;
 let idle = 0;
@@ -181,6 +402,7 @@ async function enter() {
   document.body.classList.add("wp-on");
   lastTraders = lastPos = "";
   paint();
+  void slides.start();
   // fullscreen (the browser lets a page do this only right after a click or key press, which is how this is opened)
   try {
     if (!document.fullscreenElement) await document.documentElement.requestFullscreen({ navigationUI: "hide" });
@@ -197,6 +419,7 @@ function leave() {
   root.hidden = true;
   document.body.classList.remove("wp-on", "wp-idle");
   clearTimeout(idle);
+  slides.stop();
   try { wake?.release(); } catch {}
   wake = null;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -231,6 +454,11 @@ document.addEventListener("keydown", (e) => {
   const typing = t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
   if (e.key === "Escape" && on) {
     leave();
+    return;
+  }
+  if (on && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+    e.preventDefault();
+    slides.step(e.key === "ArrowRight" ? 1 : -1);
     return;
   }
   if (typing || document.querySelector("dialog[open]")) return;
