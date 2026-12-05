@@ -11,6 +11,7 @@ import { tradeGuard } from "./tradeRoutes.ts";
 import { Pages } from "./pages.ts";
 import { Ledger } from "../ledger/ledger.ts";
 import { PaperResets, type PaperAccountName } from "../persist/resets.ts";
+import { startPublicApi } from "./public-api.ts";
 
 const env = (k: string, d: string) => process.env[k] ?? d;
 const PORT = Number(env("PORT", "5173"));
@@ -370,6 +371,10 @@ const server = createServer(async (req, res) => {
 // Loopback only: nothing else on the network can reach the dashboard, the environment switch or the trading endpoints.
 server.listen(PORT, "127.0.0.1", () => console.log(`Kalshi 15-minute crypto analyzer [${current.envName.toUpperCase()} ${current.apiBase}]: http://localhost:${PORT}  (${[...current.rts.keys()].join(", ")})`));
 current.start();
+
+// The read-only network API for other devices on this network (PUBLIC-API.md): its own port, GET only, no controls. PUBLIC_API=0 turns it off;
+// PUBLIC_CODE=... makes every request need ?code=...; PUBLIC_HOST=127.0.0.1 keeps it on this computer only.
+if (env("PUBLIC_API", "1") !== "0") startPublicApi(() => current, { port: Number(env("PUBLIC_PORT", "5174")), host: env("PUBLIC_HOST", "0.0.0.0"), code: env("PUBLIC_CODE", "") || undefined });
 
 // The server opens its own browser tab once every coin has loaded (after 10 minutes it opens anyway), however it was started. A tab opened this way has
 // only this page in its history, which is what lets it close itself when the server stops. NO_BROWSER=1 skips it.

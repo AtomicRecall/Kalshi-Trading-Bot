@@ -296,7 +296,8 @@ const slides = (() => {
     const lean = $("#wp-ch-lean");
     if (sig && sig.lean) {
       lean.className = "wp-ch-lean " + (sig.lean === "UP" ? "up" : sig.lean === "DOWN" ? "down" : "dim");
-      lean.textContent = `model leans ${sig.lean} ${Math.round(Math.max(sig.p, 1 - sig.p) * 100)}%`;
+      // the model's chance it ends above the target, and the side it thinks is worth buying at these prices (it can be the less likely one, when cheap)
+      lean.textContent = `${Math.round(sig.p * 100)}% chance UP · best buy ${sig.side || (sig.lean === "UP" ? "YES" : "NO")}`;
     } else {
       lean.className = "wp-ch-lean dim";
       lean.textContent = state && state.projection && state.projection.insufficient ? "no prediction yet" : "";
