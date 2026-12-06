@@ -1,6 +1,7 @@
 // Wallpaper mode: the whole screen (the browser goes fullscreen) shows only what matters at a glance, blown up to fill it:
 // the time left in this 15-minute window, the clock, every trader's P&L added up, each trader's balance, P&L and starting amount, every open
-// position, and a slideshow of every coin's 15-minute chart with the model's prediction lines (one coin at a time, a new one every 12 s).
+// position, and a slideshow (a new slide every 12 s): the P&L graph (every trader's running P&L and all of them added up), then every coin's
+// 15-minute chart with the model's prediction lines.
 // Open it with the 🖼 Wallpaper button in the header or the W key; leave it with Esc, W, the ✕ in its corner, or a double-click.
 // It reads what the page already fetches (header.js sends every trader's state as "traderstates", ledger.js the overall P&L as "pnltotal").
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -50,10 +51,11 @@ root.innerHTML = `
         <span class="wp-ch-price mono" id="wp-ch-price"></span>
         <span class="wp-ch-vs" id="wp-ch-vs"></span>
         <span class="wp-ch-lean" id="wp-ch-lean"></span>
-        <span class="wp-ch-dots" id="wp-ch-dots" title="Every coin in turn (← → to step)"></span>
+        <span class="wp-ch-dots" id="wp-ch-dots" title="The P&amp;L graph, then every coin in turn (← → to step)"></span>
       </div>
       <div class="wp-ch-mine" id="wp-ch-mine"></div>
-      <div class="wp-ch-area"><div class="wp-chart" id="wp-chart"></div><div class="wp-ch-key"><span class="k-price">━ price</span><span class="k-target">┅ target</span><span class="k-med">╍ predicted path</span><span class="k-mid">┈ middle half</span><span class="k-ext">╌ extremes</span></div></div>
+      <div class="wp-pnl-keys" id="wp-pnl-keys"></div>
+      <div class="wp-ch-area"><div class="wp-chart" id="wp-chart"></div><div class="wp-chart" id="wp-pnl-chart"></div><div class="wp-ch-key"><span class="k-price">━ price</span><span class="k-target">┅ target</span><span class="k-med">╍ predicted path</span><span class="k-mid">┈ middle half</span><span class="k-ext">╌ extremes</span></div></div>
       <div class="wp-ch-prog"><i id="wp-ch-prog"></i></div>
     </div>
     <div class="wp-poscol">
@@ -185,7 +187,15 @@ window.addEventListener("traderstates", (e) => {
 });
 window.addEventListener("pnltotal", (e) => {
   total = e.detail;
-  if (on) paintTotal();
+  if (on) {
+    paintTotal();
+    // a trader taken out of (or put back into) the overall figure: the graph follows
+    pnlGraph.paint();
+    slides.pnlHead();
+  }
+});
+window.addEventListener("pnllines", () => {
+  if (on) pnlGraph.paint();
 });
 setInterval(() => {
   if (on) paintClock();
@@ -194,6 +204,8 @@ setInterval(() => {
 // ---- the chart slideshow: one coin at a time, its price in this window, the target, and the model's projection to the close
 const LW = window.LightweightCharts;
 const SLIDE_MS = 12_000;
+// the slideshow's first slide: the P&L graph
+const PNL = "P&L";
 const decFor = (p) => (p >= 100 ? 2 : p >= 10 ? 3 : p >= 1 ? 4 : p >= 0.1 ? 5 : 6);
 const etT = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", hour12: true });
 const jget = async (u) => {
@@ -285,6 +297,7 @@ const slides = (() => {
     const last = pts[pts.length - 1];
     const strike = strikeOf(state);
     $("#wp-ch-coin").textContent = coin || "—";
+    $("#wp-ch-price").className = "wp-ch-price mono";
     $("#wp-ch-price").textContent = last ? "$" + last.value.toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec }) : "";
     const vs = $("#wp-ch-vs");
     if (last && strike != null) {
@@ -309,18 +322,46 @@ const slides = (() => {
       mine.push(`<span class="wp-ch-pos"><span class="${p.side === "YES" ? "up" : "down"}">${p.side === "YES" ? "▲" : "▼"} ${esc(p.side)}</span> ×${Math.round(p.contracts * 100) / 100} @ ${cents(p.avgPrice)} <span class="dim">${icon} ${esc(name)}</span></span>`);
     }
     $("#wp-ch-mine").innerHTML = mine.length ? mine.join("") : `<span class="dim">no position on ${esc(coin || "")} · YES wins if it ends above the target</span>`;
-    $("#wp-ch-dots").innerHTML = coins.map((c, i) => `<i class="${i === idx ? "on" : ""}" data-i="${i}" title="${esc(c)}"></i>`).join("");
+    paintDots();
   }
+  // one dot per slide: the P&L graph (a square), then each coin
+  function paintDots() {
+    $("#wp-ch-dots").innerHTML = [PNL, ...coins].map((c, i) => `<i class="${i === idx ? "on" : ""}${c === PNL ? " pnl" : ""}" data-i="${i}" title="${esc(c)}"></i>`).join("");
+  }
+  // the P&L slide's heading: the overall figure, its trades, and which traders it adds up
+  function pnlHead() {
+    if (coin !== null || !$("#wallpaper .wp-chartbox.pnl")) return;
+    const t = total;
+    $("#wp-ch-coin").textContent = "P&L";
+    const pr = $("#wp-ch-price");
+    pr.className = "wp-ch-price mono " + (t && t.lines ? cls(t.all) : "dim");
+    pr.textContent = t && t.lines ? sgn(t.all) : "—";
+    const vs = $("#wp-ch-vs");
+    vs.className = "wp-ch-vs dim";
+    vs.textContent = t && t.lines ? `${t.counted < t.of ? `${t.counted} of ${t.of} traders` : "all traders"} added up · ${t.trades} trades · ${t.wins}W–${t.losses}L` : "no settled trades yet";
+  }
+  const setPnl = (yes) => root.querySelector(".wp-chartbox").classList.toggle("pnl", yes);
 
   async function show(i) {
-    if (!coins.length) return;
-    idx = ((i % coins.length) + coins.length) % coins.length;
+    const list = [PNL, ...coins];
+    idx = ((i % list.length) + list.length) % list.length;
     const g = ++gen;
-    const c = coins[idx];
+    const c = list[idx];
     slideAt = Date.now();
+    // the P&L slide: every trader's running P&L and all of them added up
+    if (c === PNL) {
+      coin = null;
+      pts = [];
+      setPnl(true);
+      pnlGraph.show();
+      pnlHead();
+      paintDots();
+      return;
+    }
     try {
       const [p, s] = await Promise.all([loadPoints(c), jget(`/api/state?asset=${encodeURIComponent(c)}`)]);
       if (g !== gen || !on) return;
+      setPnl(false);
       coin = c;
       pts = p;
       state = s;
@@ -376,9 +417,9 @@ const slides = (() => {
         try { coins = (await jget("/api/assets")).assets.map((a) => a.symbol); } catch { coins = []; }
       }
       if (!on) return;
-      // start on a coin we hold, if any
+      // start on a coin we hold, if any (slide 0 is the P&L graph)
       const held = coins.findIndex((c) => TRADERS.some(([k]) => ((states[k] && states[k].positions) || []).some((p) => p.phase === "open" && p.asset === c)));
-      await show(held >= 0 ? held : idx);
+      await show(held >= 0 ? held + 1 : idx);
       timers.forEach(clearInterval);
       timers = [setInterval(tick, 2000), setInterval(tickState, 6000), setInterval(progress, 200)];
     },
@@ -390,6 +431,79 @@ const slides = (() => {
     step(d) {
       void show(idx + d);
     },
+    pnlHead,
+  };
+})();
+
+// ---- the P&L graph: each counted trader's running P&L (its colour, as on the TRADERS tab's graph) and all of them added up (the bold line)
+const pnlGraph = (() => {
+  let chart = null;
+  let overall = null;
+  const lines = {};
+  let zero = null;
+  let lastKey = "";
+  const dayT = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
+  function build() {
+    if (chart || !LW) return;
+    const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+    const fs = Math.max(10, Math.round(Math.min(innerWidth, innerHeight) * 0.013));
+    chart = LW.createChart($("#wp-pnl-chart"), {
+      autoSize: true,
+      layout: { background: { type: "solid", color: css("--card") }, textColor: css("--dim"), fontSize: fs },
+      grid: { vertLines: { visible: false }, horzLines: { color: "rgba(135,147,160,0.08)" } },
+      rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.1, bottom: 0.1 } },
+      // dates for days, clock times within a day (Eastern time, like Kalshi)
+      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 1, tickMarkFormatter: (t, type) => (type <= 2 ? dayT : etT).format(new Date(t * 1000)) },
+      crosshair: { vertLine: { visible: false, labelVisible: false }, horzLine: { visible: false, labelVisible: false } },
+      handleScroll: false,
+      handleScale: false,
+    });
+    const money = { type: "custom", minMove: 0.01, formatter: (v) => sgn(v) };
+    for (const [k] of TRADERS) lines[k] = chart.addLineSeries({ lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, priceFormat: money });
+    overall = chart.addLineSeries({ color: css("--text") || "#e7eaee", lineWidth: 4, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false, priceFormat: money });
+    zero = overall.createPriceLine({ price: 0, color: "rgba(135,147,160,0.45)", lineWidth: 1, lineStyle: LW.LineStyle.Dashed, axisLabelVisible: false });
+  }
+  function paint() {
+    if (!chart) return;
+    const all = window.__pnlLines || [];
+    const excluded = new Set((total && total.excluded) || []);
+    const shown = all.filter((l) => !excluded.has(l.k) && l.pts.length);
+    const key = JSON.stringify([shown.map((l) => [l.k, l.color, l.pts]), [...excluded]]);
+    if (key === lastKey) return;
+    lastKey = key;
+    for (const [k] of TRADERS) {
+      const l = shown.find((x) => x.k === k);
+      lines[k].applyOptions({ color: l ? l.color : "transparent" });
+      lines[k].setData(l ? l.pts : []);
+    }
+    // all of them added up: at every window any of them traded, each trader's total so far (0 before its first trade)
+    const times = [...new Set(shown.flatMap((l) => l.pts.map((p) => p.time)))].sort((a, b) => a - b);
+    const at = shown.map(() => 0);
+    const cur = shown.map(() => 0);
+    const sum = times.map((t) => {
+      shown.forEach((l, i) => {
+        while (at[i] < l.pts.length && l.pts[at[i]].time <= t) cur[i] = l.pts[at[i]++].value;
+      });
+      return { time: t, value: Math.round(cur.reduce((a, b) => a + b, 0) * 100) / 100 };
+    });
+    overall.setData(sum);
+    chart.timeScale().fitContent();
+    // the key: the bold line, then each trader on the graph with where its line ends
+    const end = (pts) => (pts.length ? pts[pts.length - 1].value : 0);
+    const chip = (color, label, v, bold) => `<span class="wp-pk${bold ? " all" : ""}"><i style="background:${color}"></i>${esc(label)} <b class="${cls(v)}">${esc(sgn(v))}</b></span>`;
+    $("#wp-pnl-keys").innerHTML = shown.length
+      ? chip("var(--text)", "All", sum.length ? sum[sum.length - 1].value : 0, true) + shown.map((l) => chip(l.color, `${l.icon} ${l.name}`, end(l.pts), false)).join("")
+      : "";
+  }
+  return {
+    show() {
+      build();
+      lastKey = "";
+      paint();
+      // not loaded yet (or never): ask the page for them
+      if (!window.__pnlLines && window.__reloadPnlLines) window.__reloadPnlLines();
+    },
+    paint,
   };
 })();
 
@@ -403,6 +517,7 @@ async function enter() {
   document.body.classList.add("wp-on");
   lastTraders = lastPos = "";
   paint();
+  pnlGraph.show();
   void slides.start();
   // fullscreen (the browser lets a page do this only right after a click or key press, which is how this is opened)
   try {

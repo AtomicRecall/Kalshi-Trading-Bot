@@ -794,6 +794,14 @@ body.wp-idle .wp-exit { opacity: 0; }
 .wp-clock.last { border-color: #e5534b; }
 .wp-clock.last .wp-left { color: #ff6b63; }
 .wp-clock.last .wp-bar i { background: #ff6b63; }
+/* the slideshow's P&L slide: its key in place of the coin's positions, its graph in place of the coin chart */
+.wp-pnl-keys { display: flex; flex-wrap: wrap; gap: 0.4vmin 1.8vmin; font-size: 1.8vmin; color: var(--dim); min-height: 2.4vmin; }
+.wp-chartbox:not(.pnl) .wp-pnl-keys, .wp-chartbox.pnl .wp-ch-mine, .wp-chartbox.pnl .wp-ch-lean { display: none; }
+.wp-chartbox:not(.pnl) #wp-pnl-chart, .wp-chartbox.pnl #wp-chart, .wp-chartbox.pnl .wp-ch-key { visibility: hidden; }
+.wp-ch-dots i.pnl { border-radius: 0.2vmin; }
+.wp-pk { white-space: nowrap; display: inline-flex; align-items: center; gap: 0.5vmin; }
+.wp-pk i { width: 1.3vmin; height: 1.3vmin; border-radius: 50%; display: inline-block; }
+.wp-pk.all { color: var(--text); font-weight: 700; }
 .wp-pnl-main { font-size: 9vmin; font-weight: 800; line-height: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wp-pnl-word { font-size: 0.42em; letter-spacing: 0.08em; margin-right: 0.35em; vertical-align: 0.45em; }
 .wp-pnl-main.up { color: var(--green); }

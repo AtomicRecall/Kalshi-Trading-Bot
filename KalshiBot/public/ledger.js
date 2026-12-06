@@ -377,6 +377,24 @@ function hoverAt(x, y) {
   }
   return best;
 }
+/** Each trader's running P&L: one point per 15-minute window it traded in (where its total stands after that window). */
+function linePoints(curve) {
+  const byWin = new Map();
+  for (const p of curve || []) byWin.set(Math.round(p.t / 1000), p.cum);
+  return [...byWin.entries()].sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+}
+let pubKey = "";
+function publishLines(got, modes) {
+  const lines = Object.keys(WHO).map((k, i) => ({ k, name: WHO[k], icon: ICON[k], color: COLORS[k], kind: modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all", pts: linePoints(got[i] ? got[i].curve : []) }));
+  const key = JSON.stringify(lines);
+  if (key === pubKey) return;
+  pubKey = key;
+  window.__pnlLines = lines;
+  window.dispatchEvent(new CustomEvent("pnllines", { detail: lines }));
+}
+// the wallpaper asks for the lines when it opens (they load with the page, and again after every window closes)
+window.__reloadPnlLines = () => { pubKey = ""; loadGraph(); };
+
 async function loadGraph() {
   if (!view.env || document.hidden) return;
   // the graph is drawn only while it is on screen; the overall figure in the page header is kept up to date on every tab
@@ -398,6 +416,8 @@ async function loadGraph() {
     const fresh = s && Array.isArray(s.entries) ? s.entries.filter((e) => e.pnlUsd != null && !e.sold && (e.status === "won" || e.status === "lost") && (e.windowCloseMs ?? e.closeMs ?? 0) >= recent).map((e) => ({ id: `${k}:${e.mode}:${e.ticker}:${e.side}`, pnl: e.pnlUsd, won: e.status === "won" })) : [];
     return { k, end, fresh, kind: modes[i] === "live" ? "live" : modes[i] === "paper" ? "paper" : "all", trades: s ? s.summary.trades || 0 : 0, wins: s ? s.summary.wins || 0 : 0, losses: s ? s.summary.losses || 0 : 0 };
   });
+  // the wallpaper (wallpaper.js) draws the same lines, whether or not the graph is on screen here
+  publishLines(got, modes);
   const tk = JSON.stringify([rows, view.gmode]);
   if (tk !== totKey) {
     totKey = tk;
@@ -489,7 +509,7 @@ function renderTotal() {
     : "";
   $("#lgc-tstats").innerHTML = tot.lines ? `<div>${tot.trades} trades · ${tot.wins}W–${tot.losses}L</div>${split}` : `<div>${n === 0 ? "no trader picked" : "no settled trades yet"}</div>`;
   // wallpaper mode (wallpaper.js) shows the same figure
-  window.__pnlTotal = { all: tot.all, paper: tot.paper, live: tot.live, trades: tot.trades, wins: tot.wins, losses: tot.losses, lines: tot.lines, kinds: [...tot.kinds], counted: n, of: keys.length };
+  window.__pnlTotal = { all: tot.all, paper: tot.paper, live: tot.live, trades: tot.trades, wins: tot.wins, losses: tot.losses, lines: tot.lines, kinds: [...tot.kinds], counted: n, of: keys.length, excluded: [...excluded] };
   window.dispatchEvent(new CustomEvent("pnltotal", { detail: window.__pnlTotal }));
   const what = view.gmode === "paper" ? "paper trades" : view.gmode === "live" ? "real-money trades" : view.gmode === "all" ? "paper and real trades" : "trades as in each trader's tab";
   $("#lgc-total").title = tot.lines ? `Every trader's P&L added up: the sum of ${tot.lines} line${tot.lines === 1 ? "" : "s"} of the P&L graph (${what}), after fees. Click the figure to open the graph${n < keys.length ? `; left out: ${keys.filter((k) => excluded.has(k)).map((k) => WHO[k]).join(", ")}` : ""}` : "";
