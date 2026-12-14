@@ -664,6 +664,7 @@ html.waiting, html.waiting * { cursor: progress !important; }
 
 /* paper balance: the "shared by all traders" switch; real money: the trader's own balance */
 .hd-bal-share { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; padding-right: 6px; cursor: pointer; }
+.hd-bal-share[hidden] { display: none; }
 .hd-own #c-own-left { white-space: nowrap; padding-right: 6px; }
 #hd-buttons .hd-own { margin-left: 4px; align-self: center; }
 
@@ -822,9 +823,9 @@ body.wp-idle .wp-exit { opacity: 0; }
 .wp-main { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 1.6vmin; min-height: 0; }
 .wp-chartbox { background: var(--card); border: 1px solid var(--line); border-radius: 1.6vmin; padding: 1.2vmin 1.6vmin 0; display: flex; flex-direction: column; gap: 0.6vmin; min-height: 0; overflow: hidden; }
 .wp-ch-h { display: flex; align-items: baseline; gap: 1.6vmin; min-width: 0; }
-.wp-ch-coin { font-size: 4.4vmin; font-weight: 800; line-height: 1; }
+.wp-ch-coin { font-size: 4.4vmin; font-weight: 800; line-height: 1; white-space: nowrap; flex-shrink: 0; }
 .wp-ch-price { font-size: 3vmin; font-weight: 700; }
-.wp-ch-vs, .wp-ch-lean { font-size: 2vmin; font-weight: 700; white-space: nowrap; }
+.wp-ch-vs, .wp-ch-lean { font-size: 2vmin; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .wp-ch-lean { padding: 0.2vmin 1vmin; border-radius: 0.8vmin; background: var(--card2); }
 .wp-ch-dots { margin-left: auto; display: flex; gap: 0.7vmin; align-self: center; }
 .wp-ch-dots i { width: 1.1vmin; height: 1.1vmin; border-radius: 50%; background: var(--line); cursor: pointer; }
@@ -872,3 +873,9 @@ body.wp-idle .wp-exit { opacity: 0; }
 /* the trade pop-ups stay on top of the wallpaper, bigger */
 body.wp-on #toasts { top: 2vmin; right: 2vmin; width: min(34vw, 560px); }
 body.wp-on .toast { font-size: max(13px, 1.7vmin); }
+/* wallpaper: a position opens its coin's chart, a trader picks out its P&L line */
+#wallpaper .wp-tr[data-k], #wallpaper .wp-p[data-asset], #wallpaper .wp-pk[data-k] { cursor: pointer; transition: border-color 0.15s, opacity 0.15s; }
+#wallpaper .wp-tr[data-k]:hover, #wallpaper .wp-p[data-asset]:hover { border-color: var(--dim); }
+#wallpaper .wp-tr.focus { border-color: var(--text); box-shadow: 0 0 0 0.25vmin var(--text) inset; opacity: 1; }
+.wp-pk.faded { opacity: 0.35; }
+.wp-pk.on { color: var(--text); font-weight: 700; }

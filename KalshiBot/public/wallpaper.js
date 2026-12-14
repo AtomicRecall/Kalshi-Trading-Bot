@@ -110,6 +110,24 @@ function paintTotal() {
   $("#wp-pnl-label").textContent = t && t.of && t.counted < t.of ? `OVERALL P&L · ${t.counted} OF ${t.of} TRADERS` : "OVERALL P&L · ALL TRADERS";
 }
 
+// is the paper balance one account the traders share? (the TRADERS tab's "shared paper balance" switch), and which traders were kept out of it
+let paperShared = false;
+let paperSolo = [];
+async function loadPaperShared() {
+  try {
+    const r = await fetch("/api/paper/state", { cache: "no-store" });
+    if (!r.ok) return;
+    const st = (await r.json()).start || {};
+    const was = paperShared + ":" + paperSolo.join();
+    paperShared = !!st.shared;
+    paperSolo = Array.isArray(st.solo) ? st.solo : [];
+    if (was !== paperShared + ":" + paperSolo.join() && on) paintTraders();
+  } catch {}
+}
+setInterval(() => {
+  if (on) void loadPaperShared();
+}, 30_000);
+
 function paintTraders() {
   const cards = TRADERS.map(([k, icon, name]) => {
     const s = states[k];
@@ -120,12 +138,25 @@ function paintTraders() {
     const open = ((s && s.positions) || []).filter((p) => p.phase === "open").length;
     const badge = mode === "live" ? `<span class="wp-badge real">REAL</span>` : mode === "paper" ? `<span class="wp-badge paper">PAPER</span>` : `<span class="wp-badge off">OFF</span>`;
     const bal = ac ? usd(ac.cashUsd) : "—";
-    // its P&L: what its total is now against the amount it started with (what its trades made or lost after fees)
     const start = ac && ac.startUsd != null ? ac.startUsd : null;
-    const pnl = ac ? (start != null ? ac.equityUsd - start : ac.realizedUsd ?? null) : null;
-    const pnlTxt = pnl == null ? "" : `<div class="wp-tr-pnl mono ${cls(pnl)}">${esc(sgn(pnl))}${start ? ` <small>${pnl >= 0 ? "+" : "-"}${Math.abs((pnl / start) * 100).toFixed(1)}%</small>` : ""}</div>`;
-    const sub = ac ? `${start != null ? `started at ${usd(start)}` : `total ${usd(ac.equityUsd)}`}${open ? ` · ${open} open` : ""}` : s ? "no account" : "loading…";
-    return `<div class="wp-tr${running ? "" : " off"}"><div class="wp-tr-h"><span class="wp-tr-name">${icon} ${esc(name)}</span>${badge}</div><div class="wp-tr-bal mono">${esc(bal)}</div>${pnlTxt}<div class="wp-tr-sub">${esc(sub)}</div></div>`;
+    // an account it shares with other traders (the shared paper balance, or the one real Kalshi account): the account's change is everyone's,
+    // so its P&L is its own trades only (the figure its line on the P&L graph ends at)
+    const shared = !!ac && ((mode === "live" && !s.ownAccount) || (mode !== "live" && paperShared && !paperSolo.includes(k)));
+    const own = total && total.per ? total.per[k] : null;
+    let pnl, pct, sub;
+    if (shared) {
+      pnl = own ? own.pnl : null;
+      pct = null;
+      const rec = own && own.trades ? `${own.wins}W–${own.losses}L` : "no trades yet";
+      sub = `${rec} · shared balance${open ? ` · ${open} open` : ""}`;
+    } else {
+      // its own account: what its total is now against the amount it started with (what its trades made or lost after fees)
+      pnl = ac ? (start != null ? ac.equityUsd - start : ac.realizedUsd ?? null) : null;
+      pct = start && pnl != null ? (pnl / start) * 100 : null;
+      sub = ac ? `${start != null ? `started at ${usd(start)}` : `total ${usd(ac.equityUsd)}`}${open ? ` · ${open} open` : ""}` : s ? "no account" : "loading…";
+    }
+    const pnlTxt = pnl == null ? "" : `<div class="wp-tr-pnl mono ${cls(pnl)}">${esc(sgn(pnl))}${pct != null ? ` <small>${pnl >= 0 ? "+" : "-"}${Math.abs(pct).toFixed(1)}%</small>` : ""}</div>`;
+    return `<div class="wp-tr${running ? "" : " off"}${pnlGraph.focused() === k ? " focus" : ""}" data-k="${k}" title="Show ${esc(name)}'s P&L line"><div class="wp-tr-h"><span class="wp-tr-name">${icon} ${esc(name)}</span>${badge}</div><div class="wp-tr-bal mono">${esc(bal)}</div>${pnlTxt}<div class="wp-tr-sub">${esc(sub)}</div></div>`;
   }).join("");
   if (cards !== lastTraders) {
     lastTraders = cards;
@@ -146,7 +177,7 @@ function paintPositions() {
     const st = bid == null || net == null ? "" : net > 0 ? "win" : "lose";
     const n = Math.round(p.contracts * 100) / 100;
     const yes = p.side === "YES";
-    return `<div class="wp-p ${st}">
+    return `<div class="wp-p ${st}" data-asset="${esc(p.asset)}" title="Show the ${esc(p.asset)} chart">
       <div class="wp-p-top"><b class="wp-p-asset">${esc(p.asset)}</b><span class="wp-p-side ${yes ? "up" : "down"}">${yes ? "▲" : "▼"} ${esc(p.side)}</span></div>
       <div class="wp-p-mid mono">×${n} @ ${cents(p.avgPrice)}${p.costUsd != null ? ` <span class="dim">(${esc(usd(p.costUsd))})</span>` : ""}</div>
       <div class="wp-p-now mono">${bid == null ? `<span class="dim">no bid right now</span>` : `now ${cents(bid)} · <b class="${cls(net)}">${esc(sgn(net))}</b>`}</div>
@@ -189,6 +220,8 @@ window.addEventListener("pnltotal", (e) => {
   total = e.detail;
   if (on) {
     paintTotal();
+    // with a shared balance the cards show each trader's own figure, which comes with the overall one
+    paintTraders();
     // a trader taken out of (or put back into) the overall figure: the graph follows
     pnlGraph.paint();
     slides.pnlHead();
@@ -204,6 +237,8 @@ setInterval(() => {
 // ---- the chart slideshow: one coin at a time, its price in this window, the target, and the model's projection to the close
 const LW = window.LightweightCharts;
 const SLIDE_MS = 12_000;
+// a slide picked by a click (a position, a trader, a dot) stays up this long before the slideshow moves on
+const PICKED_MS = 45_000;
 // the slideshow's first slide: the P&L graph
 const PNL = "P&L";
 const decFor = (p) => (p >= 100 ? 2 : p >= 10 ? 3 : p >= 1 ? 4 : p >= 0.1 ? 5 : 6);
@@ -224,6 +259,7 @@ const slides = (() => {
   let state = null;
   let dec = 2;
   let slideAt = 0;
+  let dur = SLIDE_MS;
   let timers = [];
   let gen = 0;
 
@@ -332,6 +368,21 @@ const slides = (() => {
   function pnlHead() {
     if (coin !== null || !$("#wallpaper .wp-chartbox.pnl")) return;
     const t = total;
+    // one trader picked: its own figure, the other lines faded
+    const fk = pnlGraph.focused();
+    if (fk) {
+      const tr = TRADERS.find(([k]) => k === fk) || [fk, "", fk];
+      const l = (window.__pnlLines || []).find((x) => x.k === fk);
+      const v = l && l.pts.length ? l.pts[l.pts.length - 1].value : null;
+      $("#wp-ch-coin").textContent = `${tr[1]} ${tr[2]}`;
+      const pr = $("#wp-ch-price");
+      pr.className = "wp-ch-price mono " + (v == null ? "dim" : cls(v));
+      pr.textContent = v == null ? "—" : sgn(v);
+      const vs = $("#wp-ch-vs");
+      vs.className = "wp-ch-vs dim";
+      vs.textContent = v == null ? "no settled trades yet" : `its P&L · ${l.pts.length} windows traded · click it again for all traders`;
+      return;
+    }
     $("#wp-ch-coin").textContent = "P&L";
     const pr = $("#wp-ch-price");
     pr.className = "wp-ch-price mono " + (t && t.lines ? cls(t.all) : "dim");
@@ -342,12 +393,16 @@ const slides = (() => {
   }
   const setPnl = (yes) => root.querySelector(".wp-chartbox").classList.toggle("pnl", yes);
 
-  async function show(i) {
+  // picked: shown because of a click, so it stays longer; trader: on the P&L slide, the one line to pick out
+  async function show(i, picked = false, trader = null) {
     const list = [PNL, ...coins];
     idx = ((i % list.length) + list.length) % list.length;
     const g = ++gen;
     const c = list[idx];
     slideAt = Date.now();
+    dur = picked ? PICKED_MS : SLIDE_MS;
+    pnlGraph.focus(c === PNL ? trader : null);
+    paintTraders();
     // the P&L slide: every trader's running P&L and all of them added up
     if (c === PNL) {
       coin = null;
@@ -401,13 +456,13 @@ const slides = (() => {
   }
   function progress() {
     const el = $("#wp-ch-prog");
-    if (el) el.style.width = `${Math.min(100, ((Date.now() - slideAt) / SLIDE_MS) * 100).toFixed(1)}%`;
-    if (Date.now() - slideAt >= SLIDE_MS) void show(idx + 1);
+    if (el) el.style.width = `${Math.min(100, ((Date.now() - slideAt) / dur) * 100).toFixed(1)}%`;
+    if (Date.now() - slideAt >= dur) void show(idx + 1);
   }
 
   $("#wp-ch-dots").addEventListener("click", (e) => {
     const d = e.target.closest("[data-i]");
-    if (d) void show(Number(d.dataset.i));
+    if (d) void show(Number(d.dataset.i), true);
   });
 
   return {
@@ -431,6 +486,16 @@ const slides = (() => {
     step(d) {
       void show(idx + d);
     },
+    // a position clicked: its coin's chart
+    coin(c) {
+      const i = coins.indexOf(c);
+      if (i >= 0) void show(i + 1, true);
+    },
+    // a trader clicked: the P&L graph with only its line picked out; the same trader again shows them all
+    trader(k) {
+      const again = coin === null && pnlGraph.focused() === k;
+      void show(0, true, again ? null : k);
+    },
     pnlHead,
   };
 })();
@@ -442,6 +507,9 @@ const pnlGraph = (() => {
   const lines = {};
   let zero = null;
   let lastKey = "";
+  let focusK = null;
+  // a colour faded right back, for the lines that are not the picked trader's
+  const fade = (c, a) => (/^#[0-9a-f]{6}$/i.test(c) ? `rgba(${parseInt(c.slice(1, 3), 16)},${parseInt(c.slice(3, 5), 16)},${parseInt(c.slice(5, 7), 16)},${a})` : c);
   const dayT = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
   function build() {
     if (chart || !LW) return;
@@ -468,14 +536,18 @@ const pnlGraph = (() => {
     const all = window.__pnlLines || [];
     const excluded = new Set((total && total.excluded) || []);
     const shown = all.filter((l) => !excluded.has(l.k) && l.pts.length);
-    const key = JSON.stringify([shown.map((l) => [l.k, l.color, l.pts]), [...excluded]]);
+    const key = JSON.stringify([shown.map((l) => [l.k, l.color, l.pts]), [...excluded], focusK]);
     if (key === lastKey) return;
     lastKey = key;
+    // the picked trader is drawn even when it is left out of the overall figure
+    const picked = focusK ? all.find((x) => x.k === focusK && x.pts.length) : null;
     for (const [k] of TRADERS) {
-      const l = shown.find((x) => x.k === k);
-      lines[k].applyOptions({ color: l ? l.color : "transparent" });
+      const l = shown.find((x) => x.k === k) || (picked && picked.k === k ? picked : null);
+      const hi = focusK === k;
+      lines[k].applyOptions({ color: !l ? "transparent" : focusK && !hi ? fade(l.color, 0.16) : l.color, lineWidth: hi ? 5 : focusK ? 1 : 2, lastValueVisible: hi });
       lines[k].setData(l ? l.pts : []);
     }
+    overall.applyOptions({ color: focusK ? fade("#e7eaee", 0.2) : getComputedStyle(document.documentElement).getPropertyValue("--text").trim() || "#e7eaee", lineWidth: focusK ? 2 : 4, lastValueVisible: !focusK });
     // all of them added up: at every window any of them traded, each trader's total so far (0 before its first trade)
     const times = [...new Set(shown.flatMap((l) => l.pts.map((p) => p.time)))].sort((a, b) => a - b);
     const at = shown.map(() => 0);
@@ -490,9 +562,10 @@ const pnlGraph = (() => {
     chart.timeScale().fitContent();
     // the key: the bold line, then each trader on the graph with where its line ends
     const end = (pts) => (pts.length ? pts[pts.length - 1].value : 0);
-    const chip = (color, label, v, bold) => `<span class="wp-pk${bold ? " all" : ""}"><i style="background:${color}"></i>${esc(label)} <b class="${cls(v)}">${esc(sgn(v))}</b></span>`;
-    $("#wp-pnl-keys").innerHTML = shown.length
-      ? chip("var(--text)", "All", sum.length ? sum[sum.length - 1].value : 0, true) + shown.map((l) => chip(l.color, `${l.icon} ${l.name}`, end(l.pts), false)).join("")
+    const chip = (k, color, label, v, bold) => `<span class="wp-pk${bold ? " all" : ""}${focusK && k !== focusK ? " faded" : ""}${k === focusK ? " on" : ""}" data-k="${k}"><i style="background:${color}"></i>${esc(label)} <b class="${cls(v)}">${esc(sgn(v))}</b></span>`;
+    const keyed = picked && !shown.includes(picked) ? [...shown, picked] : shown;
+    $("#wp-pnl-keys").innerHTML = keyed.length
+      ? chip("", "var(--text)", "All", sum.length ? sum[sum.length - 1].value : 0, true) + keyed.map((l) => chip(l.k, l.color, `${l.icon} ${l.name}`, end(l.pts), false)).join("")
       : "";
   }
   return {
@@ -504,8 +577,30 @@ const pnlGraph = (() => {
       if (!window.__pnlLines && window.__reloadPnlLines) window.__reloadPnlLines();
     },
     paint,
+    focus(k) {
+      if (focusK === k) return;
+      focusK = k;
+      paint();
+    },
+    focused: () => focusK,
   };
 })();
+
+// clicking a position tile shows its coin's chart; clicking a trader (a card, or its name in the graph's key) picks out its P&L line
+$("#wp-pos").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-asset]");
+  if (t) slides.coin(t.dataset.asset);
+});
+$("#wp-traders").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-k]");
+  if (t) slides.trader(t.dataset.k);
+});
+$("#wp-pnl-keys").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-k]");
+  if (!t) return;
+  if (t.dataset.k) slides.trader(t.dataset.k);
+  else if (pnlGraph.focused()) slides.trader(pnlGraph.focused());
+});
 
 // ---- on and off
 let wake = null;
@@ -517,6 +612,7 @@ async function enter() {
   document.body.classList.add("wp-on");
   lastTraders = lastPos = "";
   paint();
+  void loadPaperShared();
   pnlGraph.show();
   void slides.start();
   // fullscreen (the browser lets a page do this only right after a click or key press, which is how this is opened)
@@ -550,7 +646,10 @@ function poke() {
   if (on) idle = setTimeout(() => document.body.classList.add("wp-idle"), 3000);
 }
 root.addEventListener("mousemove", poke);
-root.addEventListener("dblclick", leave);
+// a double-click on empty space leaves; on the things that can be clicked it does not (two quick clicks there are just clicks)
+root.addEventListener("dblclick", (e) => {
+  if (!e.target.closest("[data-k], [data-asset], [data-i]")) leave();
+});
 $("#wp-exit").addEventListener("click", leave);
 // Esc leaves fullscreen in the browser itself: leaving fullscreen leaves wallpaper mode too
 document.addEventListener("fullscreenchange", () => {

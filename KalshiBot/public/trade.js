@@ -133,6 +133,12 @@ $("#traders-body").innerHTML = `
   share.title = "On: every trader's paper (FAKE MONEY) trades draw on ONE paper account, so together they can never spend more than this amount. Off: each trader gets its own paper account of this amount.";
   share.innerHTML = `<input type="checkbox" id="c-bal-shared"> 🤝 Shared by all traders`;
   bal.append(share);
+  // while it is shared: keep the picked trader out of it, so it trades on its own paper account (of its own amount) instead
+  const solo = document.createElement("label");
+  solo.className = "hd-bal-share";
+  solo.hidden = true;
+  solo.innerHTML = `<input type="checkbox" id="c-bal-solo"> <span id="c-bal-solo-txt">🚪 Keep this trader out of it</span>`;
+  bal.append(solo);
   // real money: this trader's own balance, or (empty) it shares the Kalshi account with the other real-money traders
   const own = document.createElement("span");
   own.className = "hd-bal hd-own small";
@@ -375,16 +381,28 @@ function render() {
   // the picked trader's own paper starting amount, or the shared one while the balance is shared
   if (paperInfo && paperInfo.start) {
     const ps = paperInfo.start;
-    const mine = ps.shared ? ps.usd : (ps.per && ps.per[who]) || ps.usd;
-    const tag = who + ":" + mine + ":" + !!ps.shared;
+    // kept out of the shared balance: it has its own paper account, as when nothing is shared
+    const isSolo = !!ps.shared && (ps.solo || []).includes(who);
+    const inShared = !!ps.shared && !isSolo;
+    const mine = inShared ? ps.usd : (ps.per && ps.per[who]) || ps.usd;
+    const tag = who + ":" + mine + ":" + inShared;
     if (bal !== document.activeElement && bal.dataset.tag !== tag) {
       bal.value = String(mine);
       bal.dataset.tag = tag;
     }
     const labTxt = lab0();
-    if (labTxt) labTxt.textContent = ps.shared ? "📝 Shared paper balance $ " : `📝 ${NAMES[who]}'s paper starting balance $ `;
+    if (labTxt) labTxt.textContent = inShared ? "📝 Shared paper balance $ " : `📝 ${NAMES[who]}'s paper starting balance $ `;
     const box = bal.closest(".hd-bal");
-    if (box) box.title = ps.shared ? "The one paper (FAKE MONEY) account every trader shares starts with this amount. Changing it does not delete trades; use Reset to start the P&L over." : `What ${NAMES[who]}'s paper (FAKE MONEY) account starts with; every other trader keeps its own. Changing it does not delete trades; use Reset to start the P&L over.`;
+    if (box) box.title = inShared ? "The one paper (FAKE MONEY) account the sharing traders use starts with this amount. Changing it does not delete trades; use Reset to start the P&L over." : `What ${NAMES[who]}'s paper (FAKE MONEY) account starts with${isSolo ? "; it is kept out of the shared balance" : "; every other trader keeps its own"}. Changing it does not delete trades; use Reset to start the P&L over.`;
+    const soloEl = $("#c-bal-solo");
+    if (soloEl) {
+      const wrap = soloEl.closest("label");
+      wrap.hidden = !ps.shared;
+      if (soloEl !== document.activeElement) soloEl.checked = isSolo;
+      const out = (ps.solo || []).filter((k) => k in NAMES);
+      $("#c-bal-solo-txt").textContent = `🚪 Keep ${NAMES[who]} out of it`;
+      wrap.title = `On: ${NAMES[who]} does not use the shared balance; it trades on its own paper account (its own starting amount, set in the box) and its trades do not touch the shared one. Off: it shares the balance with the others.${out.length ? ` Kept out now: ${out.map((k) => NAMES[k]).join(", ")}.` : ""}`;
+    }
   }
   const shEl = $("#c-bal-shared");
   if (shEl && shEl !== document.activeElement && paperInfo && paperInfo.start) shEl.checked = !!paperInfo.start.shared;
@@ -687,6 +705,9 @@ function lab0() {
 $("#c-bal").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#c-bal-set").click(); });
 $("#c-bal-shared").addEventListener("change", async (e) => {
   try { await postJson("/api/paper/shared", { shared: e.target.checked }); say(""); await pollAll(); } catch (err) { say(err.message); }
+});
+$("#c-bal-solo").addEventListener("change", async (e) => {
+  try { await postJson("/api/paper/solo", { which: who, solo: e.target.checked }); say(""); $("#c-bal").dataset.tag = ""; await pollAll(); } catch (err) { say(err.message); }
 });
 // real money: the picked trader's own balance
 async function setOwn(v) {

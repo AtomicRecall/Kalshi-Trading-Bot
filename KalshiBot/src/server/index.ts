@@ -230,6 +230,19 @@ const server = createServer(async (req, res) => {
       current.setPaperShared(body.shared);
       return json(200, current.paperStart);
     }
+    // keep one trader out of the shared paper balance (solo: true, it gets its own paper account) or put it back in (false)
+    if (url.pathname === "/api/paper/solo" && req.method === "POST") {
+      const bad = tradeGuard(req, true, SWITCH_TOKEN);
+      if (bad) return json(403, { error: bad });
+      const body = await readJson(req);
+      if (typeof body.which !== "string" || typeof body.solo !== "boolean") return json(400, { error: "which must name a trader and solo must be true or false" });
+      try {
+        current.setPaperSolo(body.which, body.solo);
+      } catch (e) {
+        return json(400, { error: e instanceof Error ? e.message : String(e) });
+      }
+      return json(200, current.paperStart);
+    }
     if (url.pathname === "/api/paper/start" && req.method === "POST") {
       const bad = tradeGuard(req, true, SWITCH_TOKEN);
       if (bad) return json(403, { error: bad });

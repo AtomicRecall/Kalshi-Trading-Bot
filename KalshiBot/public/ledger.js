@@ -509,7 +509,9 @@ function renderTotal() {
     : "";
   $("#lgc-tstats").innerHTML = tot.lines ? `<div>${tot.trades} trades · ${tot.wins}W–${tot.losses}L</div>${split}` : `<div>${n === 0 ? "no trader picked" : "no settled trades yet"}</div>`;
   // wallpaper mode (wallpaper.js) shows the same figure
-  window.__pnlTotal = { all: tot.all, paper: tot.paper, live: tot.live, trades: tot.trades, wins: tot.wins, losses: tot.losses, lines: tot.lines, kinds: [...tot.kinds], counted: n, of: keys.length, excluded: [...excluded] };
+  // per: each trader's own figure (its own trades only, whatever account it shares), for its card in wallpaper mode
+  const per = Object.fromEntries(rowsNow.map((r) => [r.k, { pnl: r.end, trades: r.trades, wins: r.wins, losses: r.losses, kind: r.kind }]));
+  window.__pnlTotal = { all: tot.all, paper: tot.paper, live: tot.live, trades: tot.trades, wins: tot.wins, losses: tot.losses, lines: tot.lines, kinds: [...tot.kinds], counted: n, of: keys.length, excluded: [...excluded], per };
   window.dispatchEvent(new CustomEvent("pnltotal", { detail: window.__pnlTotal }));
   const what = view.gmode === "paper" ? "paper trades" : view.gmode === "live" ? "real-money trades" : view.gmode === "all" ? "paper and real trades" : "trades as in each trader's tab";
   $("#lgc-total").title = tot.lines ? `Every trader's P&L added up: the sum of ${tot.lines} line${tot.lines === 1 ? "" : "s"} of the P&L graph (${what}), after fees. Click the figure to open the graph${n < keys.length ? `; left out: ${keys.filter((k) => excluded.has(k)).map((k) => WHO[k]).join(", ")}` : ""}` : "";

@@ -49,6 +49,10 @@ const BG_POLL_MS = Number(env("BG_POLL_MS", "5000")); // every other asset
 const MARKET_MS = Number(env("MARKET_POLL_MS", "3000"));
 const BG_MARKET_MS = Number(env("BG_MARKET_POLL_MS", "15000"));
 const TRADE_SIZE = Number(env("TRADE_SIZE", "10"));
+// each trader's name and the Runtime field holding its ledger (the paper accounts the shared balance can add up)
+/** Does this trader draw on the shared paper balance? (the balance is shared, and it was not kept out of it) */
+const sharesPaper = (ps: { shared: boolean; solo?: string[] }, name: string) => !!ps.shared && !(ps.solo ?? []).includes(name);
+const PAPER_LEDGERS: [string, string][] = [["paper", "ledger"], ["sniper", "sniperLedger"], ["sniper2", "sniper2Ledger"], ["spicy", "spicyLedger"], ["gambler", "gamblerLedger"], ["looker", "lookerLedger"]];
 const MAX_SLIPPAGE = Number(env("MAX_SLIPPAGE", "0.05"));
 const FAST_BOOK_MS = Number(env("FAST_BOOK_MS", "3000")); // order book of a market where prices must be fresh (a trader holds a position there)
 
@@ -74,7 +78,8 @@ export class Runtime {
   private delayTimer: ReturnType<typeof setInterval> | null = null;
   // What paper accounts start with. usd: what the shared paper account starts with (and any trader without its own amount). shared: every trader's paper trades draw on ONE paper
   // account of that amount. per: each trader's own starting amount while not shared (by trader name: paper, sniper, sniper2, spicy, gambler, looker)
-  paperStart: { usd: number; shared: boolean; per: Record<string, number> } = { usd: 1000, shared: false, per: {} };
+  // solo: the traders kept out of the shared balance (each keeps its own paper account, of its own amount) while it is on
+  paperStart: { usd: number; shared: boolean; per: Record<string, number>; solo: string[] } = { usd: 1000, shared: false, per: {}, solo: [] };
   private paperStartFile: string;
   /** "Sniper": last minutes, contracts hovering at 87-98¢, every projection line agreeing. Paper or real money, own account. */
   sniper: Trader;
@@ -152,11 +157,12 @@ export class Runtime {
 
     this.resets = new PaperResets(o.dataDir);
     this.paperStartFile = join(o.dataDir, "paper-start.json");
-    const ps = readJsonSafe<{ usd?: number; shared?: boolean; per?: Record<string, number> }>(this.paperStartFile)?.value;
+    const ps = readJsonSafe<{ usd?: number; shared?: boolean; per?: Record<string, number>; solo?: unknown }>(this.paperStartFile)?.value;
     if (ps && Number(ps.usd) > 0) {
       const per: Record<string, number> = {};
       for (const [k, v] of Object.entries(ps.per ?? {})) if (Number(v) > 0) per[k] = Number(v);
-      this.paperStart = { usd: Number(ps.usd), shared: !!ps.shared, per };
+      const solo = Array.isArray(ps.solo) ? ps.solo.filter((k): k is string => typeof k === "string" && PAPER_LEDGERS.some(([n]) => n === k)) : [];
+      this.paperStart = { usd: Number(ps.usd), shared: !!ps.shared, per, solo };
     }
     this.mlFile = join(o.dataDir, "ml.json");
     this.ml = !!readJsonSafe<{ on?: boolean }>(this.mlFile)?.value.on;
@@ -270,10 +276,12 @@ export class Runtime {
     }
   }
 
-  /** A trader's paper account: its own trades, or (shared balance on) every trader's paper trades together. */
+  /** A trader's paper account: its own trades, or (shared balance on) the paper trades of every trader that shares it, together. */
   paperAcct(own: Ledger) {
-    if (!this.paperStart.shared) return own.account("paper");
-    const all = [this.ledger, this.sniperLedger, this.sniper2Ledger, this.spicyLedger, this.gamblerLedger, this.lookerLedger].filter(Boolean);
+    const self = this as unknown as Record<string, Ledger | undefined>;
+    const mine = PAPER_LEDGERS.find(([, f]) => self[f] === own);
+    if (!this.paperStart.shared || (mine && !sharesPaper(this.paperStart, mine[0]))) return own.account("paper");
+    const all = PAPER_LEDGERS.filter(([n]) => sharesPaper(this.paperStart, n)).map(([, f]) => self[f]).filter((l): l is Ledger => !!l);
     const sum = { realizedUsd: 0, atWorkUsd: 0, open: 0, pending: 0 };
     for (const l of all) {
       const a = l.account("paper");
@@ -329,7 +337,17 @@ export class Runtime {
 
   /** What a trader's paper account starts with: the shared amount while the balance is shared, else its own (the shared amount until you set one). */
   startFor(name: string): number {
-    return this.paperStart.shared ? this.paperStart.usd : this.paperStart.per[name] ?? this.paperStart.usd;
+    return sharesPaper(this.paperStart, name) ? this.paperStart.usd : this.paperStart.per[name] ?? this.paperStart.usd;
+  }
+
+  /** Keep a trader out of the shared paper balance (true: it gets its own paper account again) or put it back in (false). */
+  setPaperSolo(name: string, solo: boolean) {
+    if (!PAPER_LEDGERS.some(([n]) => n === name)) throw new Error("unknown trader");
+    const rest = (this.paperStart.solo ?? []).filter((k) => k !== name);
+    this.paperStart = { ...this.paperStart, solo: solo ? [...rest, name] : rest };
+    try {
+      writeAtomic(this.paperStartFile, JSON.stringify(this.paperStart));
+    } catch {}
   }
 
   /** One paper balance shared by every trader (true), or one each (false). */
@@ -345,7 +363,7 @@ export class Runtime {
   setPaperStart(usd: number, name?: string) {
     if (!(usd >= 1 && usd <= 100_000_000)) throw new Error("the paper balance must be between $1 and $100,000,000");
     const v = Math.round(usd * 100) / 100;
-    if (name && !this.paperStart.shared) {
+    if (name && !sharesPaper(this.paperStart, name)) {
       if (!this.algo(name)) throw new Error("unknown trader");
       this.paperStart = { ...this.paperStart, per: { ...this.paperStart.per, [name]: v } };
     } else this.paperStart = { ...this.paperStart, usd: v };

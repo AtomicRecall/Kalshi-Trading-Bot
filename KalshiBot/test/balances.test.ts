@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Trader } from "../src/trading/trader.ts";
@@ -77,6 +77,45 @@ test("paper starting balance: setting it changes only the picked trader's; while
     assert.equal(startFor("sniper"), 250); // back to their own
     assert.equal(startFor("paper"), 400);
     assert.equal(startFor("spicy"), 5000); // no amount of its own: the shared one
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("paper: a trader kept out of the shared balance trades on its own paper account, and the others share without it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "solo-"));
+  try {
+    const led = (a: ReturnType<typeof acct>) => ({ account: (m: string) => (m === "paper" ? a : acct(0, 0)) });
+    const self: any = { paperStart: { usd: 1000, shared: true, per: { sniper2: 50 }, solo: [] }, paperStartFile: join(dir, "paper-start.json"), ledger: led(acct(5, 2)), sniperLedger: led(acct(-1, 0)), sniper2Ledger: led(acct(0, 3)), spicyLedger: led(acct(2, 0)), gamblerLedger: led(acct(-3, 1)) };
+    const P = Runtime.prototype as any;
+    const paperAcct = (l: unknown) => P.paperAcct.call(self, l);
+    const startFor = P.startFor.bind(self);
+    const solo = P.setPaperSolo.bind(self);
+    // everyone shares: all of them together
+    assert.equal(paperAcct(self.sniperLedger).realizedUsd, 3);
+    // Sniper 2 kept out: its own trades and its own amount; the rest share without it
+    solo("sniper2", true);
+    assert.deepEqual(paperAcct(self.sniper2Ledger), acct(0, 3));
+    assert.equal(startFor("sniper2"), 50);
+    assert.equal(startFor("sniper"), 1000);
+    const rest = paperAcct(self.sniperLedger);
+    assert.equal(rest.realizedUsd, 3);
+    assert.equal(rest.atWorkUsd, 3);
+    // its amount is set on its own, the shared one is left alone
+    P.setPaperStart.call(Object.assign(self, { algo: () => ({}) }), 75, "sniper2");
+    assert.equal(startFor("sniper2"), 75);
+    assert.equal(self.paperStart.usd, 1000);
+    // kept across restarts (it is saved with the rest)
+    assert.deepEqual(JSON.parse(readFileSync(self.paperStartFile, "utf8")).solo, ["sniper2"]);
+    // back in: it shares again
+    solo("sniper2", false);
+    assert.equal(paperAcct(self.sniper2Ledger).realizedUsd, 3);
+    assert.equal(startFor("sniper2"), 1000);
+    assert.throws(() => solo("nobody", true));
+    // the shared balance off: everyone has their own, whatever the list says
+    solo("spicy", true);
+    self.paperStart.shared = false;
+    assert.deepEqual(paperAcct(self.sniperLedger), acct(-1, 0));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
